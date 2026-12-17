@@ -1,9 +1,11 @@
 import {
   ContractValidationError,
   SCHEMA_VERSION_V1,
+  UtcTimestampSchema,
   canonicalJson,
   parseLambdaObservations,
   parsePriceCatalog,
+  parseWithBoundary,
   type CoverageStatus,
   type Freshness,
   type LambdaMeter,
@@ -500,6 +502,8 @@ export interface PricingBatchResult {
   readonly durationCostUsd: Money;
   readonly totalCostUsd: Money;
   readonly unpricedObservationIds: readonly string[];
+  readonly unestablishedConfigObservationIds: readonly string[];
+  readonly configEffectiveSinceUtc: string | null | undefined;
   readonly missingPrices: readonly string[];
   readonly coverageStatus: CoverageStatus;
   readonly meterCoverage: MeterCoverageSummary;
@@ -660,19 +664,46 @@ export function evaluateLambdaMeterCoverage(
   };
 }
 
+export function buildConfigEffectiveTimeReasons(pricing: PricingBatchResult): string[] {
+  if (pricing.unestablishedConfigObservationIds.length === 0) {
+    return [];
+  }
+  const count = pricing.unestablishedConfigObservationIds.length;
+  if (pricing.configEffectiveSinceUtc === null) {
+    return [
+      `Lambda configuration LastModified effective time is missing; historic meter pricing window cannot be established for ${count} observation(s).`,
+    ];
+  }
+  return [
+    `Lambda configuration effective time (${String(pricing.configEffectiveSinceUtc)}) falls after usage bucket start for ${count} observation(s); historic meter pricing is incomplete.`,
+  ];
+}
+
 export function priceLambdaObservations(params: {
   readonly observations: unknown;
   readonly catalog?: unknown;
   readonly referenceUtc: string;
   readonly maxObservationAgeSeconds?: number;
+  readonly configEffectiveSinceUtc?: string | null;
 }): PricingBatchResult {
   const catalog = parsePriceCatalog(params.catalog ?? PRICE_CATALOG_V1);
   const deduplication = deduplicateObservations(params.observations);
   const maxAgeSeconds = params.maxObservationAgeSeconds ?? 900;
+  const configEffectiveSinceUtc =
+    params.configEffectiveSinceUtc === undefined || params.configEffectiveSinceUtc === null
+      ? params.configEffectiveSinceUtc
+      : parseWithBoundary(
+          'configEffectiveSinceUtc',
+          UtcTimestampSchema,
+          params.configEffectiveSinceUtc,
+        );
+  const configEffectiveMs =
+    typeof configEffectiveSinceUtc === 'string' ? Date.parse(configEffectiveSinceUtc) : null;
   const meterCoverage = evaluateLambdaMeterCoverage(deduplication.accepted);
 
   const lines: PricedObservationLine[] = [];
   const unpricedObservationIds: string[] = [];
+  const unestablishedConfigObservationIds: string[] = [];
   const missingPriceSet = new Set<string>();
 
   let totalRequests = 0;
@@ -706,6 +737,25 @@ export function priceLambdaObservations(params: {
       Date.parse(obs.interval.endUtc) > Date.parse(latestObservationEndUtc)
     ) {
       latestObservationEndUtc = obs.interval.endUtc;
+    }
+
+    const configUnestablished =
+      configEffectiveSinceUtc !== undefined &&
+      (configEffectiveMs === null || Date.parse(obs.interval.startUtc) < configEffectiveMs);
+
+    if (configUnestablished) {
+      unestablishedConfigObservationIds.push(obs.observationId);
+      unpricedObservationIds.push(obs.observationId);
+      lines.push({
+        observation: obs,
+        rateId: null,
+        billableQuantity: billable.quantity,
+        billableUnit: billable.unit,
+        costRational: ZERO_USD,
+        costUsd: toMoney(ZERO_USD),
+        isIncomplete: false,
+      });
+      continue;
     }
 
     if (obs.meter === 'lambda-requests') {
@@ -791,6 +841,8 @@ export function priceLambdaObservations(params: {
     durationCostUsd: toMoney(durationCostRational),
     totalCostUsd: toMoney(totalCostRational),
     unpricedObservationIds,
+    unestablishedConfigObservationIds,
+    configEffectiveSinceUtc,
     missingPrices,
     coverageStatus,
     meterCoverage,

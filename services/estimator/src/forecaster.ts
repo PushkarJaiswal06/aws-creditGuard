@@ -40,6 +40,7 @@ import {
   type RationalUsd,
 } from './money.js';
 import {
+  buildConfigEffectiveTimeReasons,
   collectCollectionCoverageIssues,
   evaluateFreshness,
   priceLambdaObservations,
@@ -67,6 +68,7 @@ export interface ForecastInputParams {
   readonly referenceUtc: string;
   readonly horizon: UtcInterval;
   readonly collectionCoverage?: unknown;
+  readonly configEffectiveSinceUtc?: string | null;
   readonly scenario?: 'baseline' | 'proposed-cap';
   readonly overrideHourlyBurnRational?: RationalUsd;
   readonly baselineCounterpartNetRational?: RationalUsd;
@@ -547,6 +549,7 @@ export function computeFundingForecast(params: ForecastInputParams): Forecast {
     catalog,
     referenceUtc,
     maxObservationAgeSeconds,
+    configEffectiveSinceUtc: params.configEffectiveSinceUtc,
   });
 
   const observations = pricing.deduplication.accepted;
@@ -569,9 +572,11 @@ export function computeFundingForecast(params: ForecastInputParams): Forecast {
       (b) => `${b.interval.startUtc}::${b.interval.endUtc}`,
     ),
   );
+  const unestablishedConfigSet = new Set(pricing.unestablishedConfigObservationIds);
   const completeLines = pricing.lines.filter(
     (line) =>
       !line.isIncomplete &&
+      !unestablishedConfigSet.has(line.observation.observationId) &&
       !partialBucketKeys.has(
         `${line.observation.interval.startUtc}::${line.observation.interval.endUtc}`,
       ),
@@ -595,6 +600,11 @@ export function computeFundingForecast(params: ForecastInputParams): Forecast {
   }
   if (pricing.missingPrices.length > 0) {
     staleReasons.push(`Missing price rates: ${pricing.missingPrices.join(', ')}.`);
+  }
+  for (const reason of buildConfigEffectiveTimeReasons(pricing)) {
+    if (!staleReasons.includes(reason)) {
+      staleReasons.push(reason);
+    }
   }
   if (pricing.meterCoverage.status !== 'complete') {
     const missingStr =

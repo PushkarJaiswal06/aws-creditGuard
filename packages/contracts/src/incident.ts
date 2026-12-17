@@ -91,6 +91,7 @@ export const WorkloadIntentSchema = z
         reservedConcurrentExecutions: z.number().int().nonnegative().nullable(),
         configVersion: NonEmptyIdSchema,
         observedAtUtc: UtcTimestampSchema,
+        lastModifiedUtc: UtcTimestampSchema.nullable().optional(),
         maxAgeSeconds: z.number().int().positive(),
       })
       .strict(),

@@ -16,6 +16,7 @@
     "demo": "node ./dist/cli.js"
   },
   "dependencies": {
+    "@credit-guard/collectors": "workspace:*",
     "@credit-guard/contracts": "workspace:*",
     "zod": "^3.24.2"
   },

@@ -42,6 +42,7 @@ import {
   type RationalUsd,
 } from './money.js';
 import {
+  buildConfigEffectiveTimeReasons,
   collectCollectionCoverageIssues,
   evaluateFreshness,
   findEffectiveRate,
@@ -270,6 +271,7 @@ export interface EvaluateSpikeParams {
   readonly referenceUtc: string;
   readonly collectionCoverage?: unknown;
   readonly additionalEvidence?: readonly unknown[];
+  readonly configEffectiveSinceUtc?: string | null;
   readonly horizonHours?: number;
   readonly maxObservationAgeSeconds?: number;
   readonly policyVersion?: string;
@@ -328,11 +330,17 @@ export function evaluateLambdaSpikeScenario(params: EvaluateSpikeParams): SpikeE
     return parsed;
   });
 
+  const effectiveConfigSinceUtc =
+    params.configEffectiveSinceUtc !== undefined
+      ? params.configEffectiveSinceUtc
+      : intent.currentConfig.lastModifiedUtc;
+
   const pricing = priceLambdaObservations({
     observations: params.observations,
     catalog,
     referenceUtc,
     maxObservationAgeSeconds,
+    configEffectiveSinceUtc: effectiveConfigSinceUtc,
   });
 
   for (const obs of pricing.deduplication.accepted) {
@@ -356,9 +364,11 @@ export function evaluateLambdaSpikeScenario(params: EvaluateSpikeParams): SpikeE
       (b) => `${b.interval.startUtc}::${b.interval.endUtc}`,
     ),
   );
+  const unestablishedConfigSet = new Set(pricing.unestablishedConfigObservationIds);
   const completeLines = pricing.lines.filter(
     (line) =>
       !line.isIncomplete &&
+      !unestablishedConfigSet.has(line.observation.observationId) &&
       !partialBucketKeys.has(
         `${line.observation.interval.startUtc}::${line.observation.interval.endUtc}`,
       ),
@@ -527,6 +537,19 @@ export function evaluateLambdaSpikeScenario(params: EvaluateSpikeParams): SpikeE
     ),
   };
 
+  const configTimeReasons = buildConfigEffectiveTimeReasons(pricing);
+  const priceEvidenceSummary =
+    pricing.coverageStatus === 'complete'
+      ? `All usage priced via catalog ${catalog.priceVersion}`
+      : [
+          pricing.missingPrices.length > 0
+            ? `Missing regional/architecture rates: ${pricing.missingPrices.join(', ')}`
+            : '',
+          ...configTimeReasons,
+        ]
+          .filter((part) => part.length > 0)
+          .join(' ') || `Price coverage is ${pricing.coverageStatus}`;
+
   evidenceItems.push(
     parseEvidence({
       schemaVersion: SCHEMA_VERSION_V1,
@@ -536,6 +559,7 @@ export function evaluateLambdaSpikeScenario(params: EvaluateSpikeParams): SpikeE
           priceVersion: catalog.priceVersion,
           region: intent.region,
           missingPrices: pricing.missingPrices,
+          unestablishedConfigObservationIds: pricing.unestablishedConfigObservationIds,
         },
         sha256,
       ),
@@ -544,10 +568,7 @@ export function evaluateLambdaSpikeScenario(params: EvaluateSpikeParams): SpikeE
       resourceId: intent.resourceId,
       kind: 'pricing-catalog',
       sourceObservationIds: [],
-      summary:
-        pricing.coverageStatus === 'complete'
-          ? `All usage priced via catalog ${catalog.priceVersion}`
-          : `Missing regional/architecture rates: ${pricing.missingPrices.join(', ')}`,
+      summary: priceEvidenceSummary,
       measuredValue: pricing.coverageStatus,
       unit: 'coverage-status',
       window: null,
@@ -578,7 +599,7 @@ export function evaluateLambdaSpikeScenario(params: EvaluateSpikeParams): SpikeE
       resourceId: intent.resourceId,
       kind: 'lambda-config',
       sourceObservationIds: [],
-      summary: `Trigger=${intent.triggerType}, reservedConcurrency=${String(intent.currentConfig.reservedConcurrentExecutions)}`,
+      summary: `Trigger=${intent.triggerType}, reservedConcurrency=${String(intent.currentConfig.reservedConcurrentExecutions)}, observedAt=${intent.currentConfig.observedAtUtc}, effectiveSince=${String(effectiveConfigSinceUtc ?? 'unspecified')}`,
       measuredValue: String(intent.currentConfig.reservedConcurrentExecutions ?? 'unreserved'),
       unit: 'concurrent-executions',
       window: null,
@@ -740,9 +761,19 @@ export function evaluateLambdaSpikeScenario(params: EvaluateSpikeParams): SpikeE
       );
     }
     if (pricing.coverageStatus !== 'complete') {
-      blockedReasons.push(
-        `Price coverage is ${pricing.coverageStatus}; missing prices: ${pricing.missingPrices.join(', ') || 'none'}.`,
-      );
+      if (pricing.missingPrices.length > 0) {
+        blockedReasons.push(
+          `Price coverage is ${pricing.coverageStatus}; missing prices: ${pricing.missingPrices.join(', ')}.`,
+        );
+      }
+      for (const reason of configTimeReasons) {
+        if (!blockedReasons.includes(reason)) {
+          blockedReasons.push(reason);
+        }
+      }
+      if (pricing.missingPrices.length === 0 && configTimeReasons.length === 0) {
+        blockedReasons.push(`Price coverage is ${pricing.coverageStatus}.`);
+      }
     }
     if (effectiveMeterCoverage.status !== 'complete') {
       const missingStr =
@@ -784,6 +815,16 @@ export function evaluateLambdaSpikeScenario(params: EvaluateSpikeParams): SpikeE
       status = 'open';
       blockedReasons.push('Workload is not opted into set-lambda-concurrency-cap.');
       explanation = `Lambda spike exceeds threshold ($${baselineComparison.observedHourlyCostUsd.displayUsd}/hr), but target has not opted into concurrency capping.`;
+    } else if (
+      intent.currentConfig.reservedConcurrentExecutions !== null &&
+      intent.currentConfig.reservedConcurrentExecutions <= intent.proposedCapConcurrency
+    ) {
+      status = 'open';
+      const currentCap = intent.currentConfig.reservedConcurrentExecutions;
+      blockedReasons.push(
+        `Existing reserved concurrency (${currentCap}) is already at or below proposed cap (${intent.proposedCapConcurrency}); preserving existing setting without raising concurrency.`,
+      );
+      explanation = `Lambda spike observed ($${baselineComparison.observedHourlyCostUsd.displayUsd}/hr), but existing reserved concurrency (${currentCap}) is already at or below proposed cap (${intent.proposedCapConcurrency}) and is preserved unchanged.`;
     } else {
       status = 'awaiting-approval';
       cappedHourlyCostRational = estimateCappedHourlyCostRational({

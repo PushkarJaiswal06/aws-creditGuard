@@ -55,6 +55,9 @@ importers:
 
   services/estimator:
     dependencies:
+      '@credit-guard/collectors':
+        specifier: workspace:*
+        version: link:../collectors
       '@credit-guard/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts

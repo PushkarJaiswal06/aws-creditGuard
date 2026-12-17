@@ -5,3 +5,4 @@ export * from './forecaster.js';
 export * from './safety.js';
 export * from './fixtures.js';
 export * from './replay.js';
+export * from './incident-entry.js';

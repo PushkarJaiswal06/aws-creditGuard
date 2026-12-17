@@ -1,5 +1,9 @@
 import { SCHEMA_VERSION_V1, type LambdaCollectorTarget } from '@credit-guard/contracts';
 import type { GetMetricDataOutput } from './cloudwatch-client.js';
+import type {
+  GetFunctionConcurrencyOutput,
+  GetFunctionConfigurationOutput,
+} from './lambda-config-client.js';
 
 export const WINTER_FEST_REHEARSAL_TARGET: LambdaCollectorTarget = {
   schemaVersion: SCHEMA_VERSION_V1,
@@ -11,6 +15,40 @@ export const WINTER_FEST_REHEARSAL_TARGET: LambdaCollectorTarget = {
   allocatedMemoryMb: 1024,
   triggerType: 'sqs',
 };
+
+export function buildLambdaConfigFixture(params?: {
+  readonly functionName?: string;
+  readonly region?: string;
+  readonly accountId?: string;
+  readonly architecture?: 'x86_64' | 'arm64';
+  readonly memorySize?: number;
+  readonly revisionId?: string;
+  readonly lastModified?: string | null;
+  readonly reservedConcurrentExecutions?: number;
+}): {
+  readonly configuration: GetFunctionConfigurationOutput;
+  readonly concurrency: GetFunctionConcurrencyOutput;
+} {
+  const functionName = params?.functionName ?? WINTER_FEST_REHEARSAL_TARGET.functionName;
+  const region = params?.region ?? WINTER_FEST_REHEARSAL_TARGET.region;
+  const accountId = params?.accountId ?? '000000000000';
+  const lastModified =
+    params?.lastModified === undefined ? '2026-12-18T15:00:00.000+0000' : params.lastModified;
+  return {
+    configuration: {
+      FunctionName: functionName,
+      FunctionArn: `arn:aws:lambda:${region}:${accountId}:function:${functionName}`,
+      MemorySize: params?.memorySize ?? WINTER_FEST_REHEARSAL_TARGET.allocatedMemoryMb,
+      Architectures: [params?.architecture ?? WINTER_FEST_REHEARSAL_TARGET.architecture],
+      RevisionId: params?.revisionId ?? 'cfg-rev-12',
+      ...(lastModified !== null ? { LastModified: lastModified } : {}),
+    },
+    concurrency:
+      params?.reservedConcurrentExecutions !== undefined
+        ? { ReservedConcurrentExecutions: params.reservedConcurrentExecutions }
+        : {},
+  };
+}
 
 export function buildPaginatedSpikeGetMetricDataPages(params: {
   readonly baseHourUtc: string;

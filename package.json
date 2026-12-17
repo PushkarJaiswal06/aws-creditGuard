@@ -11,7 +11,9 @@
     "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
     "test": "vitest run",
     "demo": "pnpm build && node services/estimator/dist/cli.js",
-    "demo:json": "tsc -b && node services/estimator/dist/cli.js --json"
+    "demo:json": "tsc -b && node services/estimator/dist/cli.js --json",
+    "demo:collector": "pnpm build && node services/estimator/dist/cli.js --collector",
+    "demo:collector:json": "tsc -b && node services/estimator/dist/cli.js --collector --json"
   },
   "devDependencies": {
     "@credit-guard/collectors": "workspace:*",

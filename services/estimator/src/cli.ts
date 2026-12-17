@@ -1,16 +1,33 @@
 #!/usr/bin/env node
+import {
+  formatCollectorComparisonMarkdown,
+  runCollectorIncidentComparison,
+} from './incident-entry.js';
 import { formatReplayReportMarkdown, runLocalReplay } from './replay.js';
 
-function main(): void {
+async function main(): Promise<void> {
   const args = process.argv.slice(2);
-  const report = runLocalReplay();
+  const useJson = args.includes('--json');
 
-  if (args.includes('--json')) {
-    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  if (args.includes('--collector')) {
+    const comparison = await runCollectorIncidentComparison();
+    if (useJson) {
+      process.stdout.write(`${JSON.stringify(comparison, null, 2)}\n`);
+      return;
+    }
+    process.stdout.write(`${formatCollectorComparisonMarkdown(comparison)}\n`);
     return;
   }
 
+  const report = runLocalReplay();
+  if (useJson) {
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    return;
+  }
   process.stdout.write(`${formatReplayReportMarkdown(report)}\n`);
 }
 
-main();
+main().catch((err: unknown) => {
+  process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+  process.exitCode = 1;
+});
