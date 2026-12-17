@@ -149,6 +149,14 @@ export async function evaluateReadOnlyLambdaIncident(
   );
   const proposalHorizonHours = params.proposalHorizonHours ?? 12;
   const maxObservationAgeSeconds = params.maxObservationAgeSeconds ?? 900;
+  if (!Number.isFinite(proposalHorizonHours) || proposalHorizonHours <= 0) {
+    throw new ContractValidationError(
+      'INVALID_CONTRACT',
+      'EvaluateReadOnlyIncidentParams',
+      'proposalHorizonHours must be a positive finite number',
+      [{ path: 'proposalHorizonHours', message: 'Expected positive finite number' }],
+    );
+  }
   const isSynthetic = params.isSynthetic ?? true;
 
   if (intent.accountAlias !== funding.accountAlias) {
@@ -333,6 +341,7 @@ export async function evaluateReadOnlyLambdaIncident(
     incident: spike.incident,
     evidence: spike.evidence,
     proposal: spike.proposal,
+    proposalHorizonHours,
     proposalDecisionReason,
     dryRunCheck,
     forecast,

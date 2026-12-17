@@ -125,12 +125,24 @@ function buildFreeRunwayForecast(params: {
   readonly funding: FreeFunding;
   readonly pricing: PricingBatchResult;
   readonly lambdaHourlyBurn: RationalUsd;
+  readonly additionalUsage: readonly AdditionalServiceUsage[];
   readonly referenceUtc: string;
   readonly coverageIncomplete: boolean;
   readonly staleReasons: string[];
-}): FreeRunwayForecast {
-  const { funding, pricing, lambdaHourlyBurn, referenceUtc, coverageIncomplete, staleReasons } =
-    params;
+}): {
+  readonly freeRunway: FreeRunwayForecast;
+  readonly totalHourlyBurn: RationalUsd;
+  readonly additionalUncoveredTotal: RationalUsd;
+} {
+  const {
+    funding,
+    pricing,
+    lambdaHourlyBurn,
+    additionalUsage,
+    referenceUtc,
+    coverageIncomplete,
+    staleReasons,
+  } = params;
 
   const refMs = Date.parse(referenceUtc);
   const expiryMs = Date.parse(funding.planExpiresAtUtc);
@@ -146,6 +158,23 @@ function buildFreeRunwayForecast(params: {
     staleReasons.push('Overlap between Free-plan credit snapshot and recent usage is unknown.');
   }
 
+  let additionalEligibleHourly = ZERO_USD;
+  let additionalIneligibleHourly = ZERO_USD;
+  let additionalUncoveredEligible = ZERO_USD;
+  let additionalUncoveredIneligible = ZERO_USD;
+
+  for (const extra of additionalUsage) {
+    const extraBurn = rationalFromDecimal(extra.projectedHourlyBurnUsd);
+    const extraUncovered = rationalFromDecimal(extra.uncoveredEstimatedUsd);
+    if (funding.eligibleServices.includes(extra.service)) {
+      additionalEligibleHourly = addRational(additionalEligibleHourly, extraBurn);
+      additionalUncoveredEligible = addRational(additionalUncoveredEligible, extraUncovered);
+    } else {
+      additionalIneligibleHourly = addRational(additionalIneligibleHourly, extraBurn);
+      additionalUncoveredIneligible = addRational(additionalUncoveredIneligible, extraUncovered);
+    }
+  }
+
   let effectiveCredits = rationalFromDecimal(funding.availableCreditsUsd);
   if (funding.billingWatermarkUtc !== null && funding.watermarkOverlapKnown) {
     const watermarkMs = Date.parse(funding.billingWatermarkUtc);
@@ -154,8 +183,16 @@ function buildFreeRunwayForecast(params: {
         effectiveCredits = subRational(effectiveCredits, line.costRational);
       }
     }
+    effectiveCredits = subRational(effectiveCredits, additionalUncoveredEligible);
     effectiveCredits = maxRational(ZERO_USD, effectiveCredits);
   }
+
+  const eligibleHourlyBurn = addRational(lambdaHourlyBurn, additionalEligibleHourly);
+  const totalHourlyBurn = addRational(eligibleHourlyBurn, additionalIneligibleHourly);
+  const additionalUncoveredTotal = addRational(
+    additionalUncoveredEligible,
+    additionalUncoveredIneligible,
+  );
 
   const hasCoverageOrSnapshotIssue =
     coverageIncomplete ||
@@ -177,13 +214,13 @@ function buildFreeRunwayForecast(params: {
     effectiveRunwayEndUtc = null;
     limitingFactor = 'incomplete-coverage';
     runwayStatus = 'incomplete-coverage';
-  } else if (compareRational(lambdaHourlyBurn, ZERO_USD) === 0) {
+  } else if (compareRational(eligibleHourlyBurn, ZERO_USD) === 0) {
     modeledDepletionAtUtc = null;
     effectiveRunwayEndUtc = funding.planExpiresAtUtc;
     limitingFactor = 'plan-expiry';
     runwayStatus = 'bounded-by-expiry-zero-burn';
   } else {
-    const hoursToDeplete = divRational(effectiveCredits, lambdaHourlyBurn);
+    const hoursToDeplete = divRational(effectiveCredits, eligibleHourlyBurn);
     const msBigInt = roundHalfUpToScaledBigInt(
       mulRational(hoursToDeplete, rationalFromNumber(3_600_000)),
       0,
@@ -218,7 +255,7 @@ function buildFreeRunwayForecast(params: {
     if (expiryMs > slotStartMs && compareRational(effectiveCredits, ZERO_USD) > 0) {
       const hoursUntilSlot: RationalUsd =
         slotStartMs > refMs ? { num: BigInt(slotStartMs - refMs), den: 3_600_000n } : ZERO_USD;
-      const burnUntilSlot = mulRational(lambdaHourlyBurn, hoursUntilSlot);
+      const burnUntilSlot = mulRational(eligibleHourlyBurn, hoursUntilSlot);
       usableRemainingAtSlotStart = maxRational(
         ZERO_USD,
         subRational(effectiveCredits, burnUntilSlot),
@@ -241,14 +278,18 @@ function buildFreeRunwayForecast(params: {
   }
 
   return {
-    availableCreditsUsd: toMoney(effectiveCredits),
-    creditsObservedAtUtc: funding.creditsObservedAtUtc,
-    planExpiresAtUtc: funding.planExpiresAtUtc,
-    modeledDepletionAtUtc,
-    effectiveRunwayEndUtc,
-    limitingFactor,
-    runwayStatus,
-    eventReserveStatus,
+    freeRunway: {
+      availableCreditsUsd: toMoney(effectiveCredits),
+      creditsObservedAtUtc: funding.creditsObservedAtUtc,
+      planExpiresAtUtc: funding.planExpiresAtUtc,
+      modeledDepletionAtUtc,
+      effectiveRunwayEndUtc,
+      limitingFactor,
+      runwayStatus,
+      eventReserveStatus,
+    },
+    totalHourlyBurn,
+    additionalUncoveredTotal,
   };
 }
 
@@ -659,14 +700,22 @@ export function computeFundingForecast(params: ForecastInputParams): Forecast {
   let modeledAvoidableSpend: RationalUsd | null = null;
 
   if (funding.accountMode === 'free') {
-    freeRunway = buildFreeRunwayForecast({
+    const freeResult = buildFreeRunwayForecast({
       funding,
       pricing,
       lambdaHourlyBurn: effectiveLambdaHourlyBurn,
+      additionalUsage,
       referenceUtc,
       coverageIncomplete,
       staleReasons,
     });
+    freeRunway = freeResult.freeRunway;
+    totalHourlyBurn = freeResult.totalHourlyBurn;
+    projectedHorizonGross = addRational(
+      mulRational(freeResult.totalHourlyBurn, horizonHours),
+      freeResult.additionalUncoveredTotal,
+    );
+    residualCost = projectedHorizonGross;
     assumptions.push(
       `Free-plan credit snapshot ($${funding.availableCreditsUsd} as of ${funding.creditsObservedAtUtc}, source=${funding.source}, isManualInput=${String(funding.isManualInput)}) bounded by plan expiry ${funding.planExpiresAtUtc}.`,
     );

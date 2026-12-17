@@ -5,6 +5,7 @@ import {
   parseProposal,
   type ActionResult,
   type AuditEntry,
+  type Evidence,
   type Forecast,
   type Incident,
   type Proposal,
@@ -44,6 +45,7 @@ export interface ReplayCheckpointReport {
   readonly run2PostRehearsal: {
     readonly incident: Incident;
     readonly proposal: Proposal;
+    readonly evidence: readonly Evidence[];
     readonly dryRunVerification: ActionResult;
   };
   readonly freeRunwayExpiryEarlier: Forecast;
@@ -258,6 +260,7 @@ export function runLocalReplay(): ReplayCheckpointReport {
     run2PostRehearsal: {
       incident: run2.incident,
       proposal: run2.proposal,
+      evidence: run2.evidence,
       dryRunVerification: dryRunCheck.actionResult,
     },
     freeRunwayExpiryEarlier,

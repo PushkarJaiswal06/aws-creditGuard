@@ -187,6 +187,7 @@ export const ReadOnlyIncidentAssessmentSchema = z
     incident: IncidentSchema,
     evidence: z.array(EvidenceSchema).min(1),
     proposal: ProposalSchema.nullable(),
+    proposalHorizonHours: z.number().finite().positive(),
     proposalDecisionReason: z.string().min(1),
     dryRunCheck: ActionResultSchema.nullable(),
     forecast: ForecastSchema,

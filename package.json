@@ -13,7 +13,9 @@
     "demo": "pnpm build && node services/estimator/dist/cli.js",
     "demo:json": "tsc -b && node services/estimator/dist/cli.js --json",
     "demo:collector": "pnpm build && node services/estimator/dist/cli.js --collector",
-    "demo:collector:json": "tsc -b && node services/estimator/dist/cli.js --collector --json"
+    "demo:collector:json": "tsc -b && node services/estimator/dist/cli.js --collector --json",
+    "demo:view": "pnpm build && node services/estimator/dist/cli.js --view",
+    "demo:view:json": "tsc -b && node services/estimator/dist/cli.js --view --json"
   },
   "devDependencies": {
     "@credit-guard/collectors": "workspace:*",
