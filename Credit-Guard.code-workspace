@@ -1,0 +1,14 @@
+{
+  "folders": [
+    {
+      "name": "Credit Guard",
+      "path": "."
+    }
+  ],
+  "settings": {
+    "files.exclude": {
+      "**/cdk.out": true,
+      "**/node_modules": true
+    }
+  }
+}
