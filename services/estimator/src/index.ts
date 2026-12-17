@@ -8,3 +8,5 @@ export * from './replay.js';
 export * from './incident-entry.js';
 export * from './ec2-detector.js';
 export * from './common-view.js';
+export * from './ec2-ingestion-entry.js';
+export * from './ec2-ingestion-lambda.js';

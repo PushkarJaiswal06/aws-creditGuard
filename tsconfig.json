@@ -3,6 +3,7 @@
   "references": [
     { "path": "./packages/contracts" },
     { "path": "./services/collectors" },
-    { "path": "./services/estimator" }
+    { "path": "./services/estimator" },
+    { "path": "./infra" }
   ]
 }

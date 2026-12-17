@@ -13,6 +13,9 @@ export default defineConfig({
       '@credit-guard/estimator': fileURLToPath(
         new URL('./services/estimator/src/index.ts', import.meta.url),
       ),
+      '@credit-guard/infra': fileURLToPath(
+        new URL('./infra/src/index.ts', import.meta.url),
+      ),
     },
   },
   test: {

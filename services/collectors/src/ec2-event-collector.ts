@@ -58,6 +58,30 @@ export interface Ec2InstanceRegistryEntry {
  * principal identity (requires CloudTrail correlation), and EBS `DeleteOnTermination`
  * or Elastic IP association updates (require EC2 `Describe*` calls).
  */
+export class RecoverableEc2DescribeError extends Error {
+  public readonly retryable = true;
+  public readonly resourceId: string;
+  public readonly state: Ec2LifecycleObservation['state'];
+  public readonly region: string;
+
+  public constructor(params: {
+    readonly resourceId: string;
+    readonly state: Ec2LifecycleObservation['state'];
+    readonly region: string;
+    readonly message: string;
+  }) {
+    super(params.message);
+    this.name = 'RecoverableEc2DescribeError';
+    this.resourceId = params.resourceId;
+    this.state = params.state;
+    this.region = params.region;
+  }
+}
+
+function isTerminalEc2State(state: Ec2LifecycleObservation['state']): boolean {
+  return state === 'terminated' || state === 'shutting-down';
+}
+
 export interface Ec2DescribeClient {
   describeInstance(input: {
     readonly region: string;
@@ -72,12 +96,25 @@ export interface CollectEc2CreationEventsParams {
   readonly expectedAwsAccountId?: string;
   readonly instanceMappings: readonly Ec2InstanceRegistryEntry[];
   readonly describeClient?: Ec2DescribeClient;
+  readonly allowUnmappedWithDescribe?: boolean;
   readonly receivedAtByEventId?: Readonly<Record<string, string>>;
   readonly defaultReceivedAtUtc: string;
   readonly evaluatedAtUtc?: string;
   readonly maxObservationAgeSeconds?: number;
   readonly creatorAttributionByEventId?: Readonly<Record<string, CreatorAttribution>>;
   readonly isSynthetic?: boolean;
+}
+
+export function pseudonymizeEc2InstanceId(
+  accountAlias: string,
+  region: string,
+  rawInstanceId: string,
+): string {
+  const digest = createHash('sha256')
+    .update(canonicalJson({ accountAlias, region, rawInstanceId }))
+    .digest('hex')
+    .slice(0, 16);
+  return `ec2:inst-${digest}`;
 }
 
 export interface Ec2LifecycleCollectionResult {
@@ -87,6 +124,7 @@ export interface Ec2LifecycleCollectionResult {
   readonly observations: readonly Ec2LifecycleObservation[];
   readonly evidence: readonly Evidence[];
   readonly duplicateEventsCollapsed: number;
+  readonly duplicateEventsCollapsedByResourceId: Readonly<Record<string, number>>;
   readonly isSynthetic: boolean;
 }
 
@@ -240,6 +278,7 @@ export async function collectEc2CreationEvents(
   const observations: Ec2LifecycleObservation[] = [];
   const evidence: Evidence[] = [];
   let duplicateEventsCollapsed = 0;
+  const duplicateEventsCollapsedByResourceId: Record<string, number> = {};
 
   for (const rawEvent of params.events) {
     const event = parseWithBoundary(
@@ -280,7 +319,11 @@ export async function collectEc2CreationEvents(
 
     const rawInstanceId = event.detail['instance-id'];
     const mapped = mappingByRawId.get(rawInstanceId);
-    if (!mapped) {
+    const canDynamicDescribe =
+      mapped === undefined &&
+      Boolean(params.allowUnmappedWithDescribe) &&
+      params.describeClient !== undefined;
+    if (!mapped && !canDynamicDescribe) {
       throw new ContractValidationError(
         'INVALID_CONTRACT',
         'ScopeMismatch',
@@ -289,7 +332,9 @@ export async function collectEc2CreationEvents(
       );
     }
 
-    const resourceId = mapped.resourceId;
+    const resourceId =
+      mapped?.resourceId ?? pseudonymizeEc2InstanceId(accountAlias, region, rawInstanceId);
+    const fallbackSpecs: Ec2InstanceSpecs | null = mapped?.specs ?? null;
     const receivedAtUtc = parseWithBoundary(
       'receivedAtUtc',
       UtcTimestampSchema,
@@ -317,7 +362,7 @@ export async function collectEc2CreationEvents(
       state: event.detail.state,
       eventAtUtc,
       receivedAtUtc,
-      mappedSpecs: mapped.specs,
+      mappedSpecs: fallbackSpecs,
       creatorAttribution,
       resourcesCount: event.resources?.length ?? 0,
     });
@@ -333,6 +378,8 @@ export async function collectEc2CreationEvents(
         );
       }
       duplicateEventsCollapsed += 1;
+      duplicateEventsCollapsedByResourceId[resourceId] =
+        (duplicateEventsCollapsedByResourceId[resourceId] ?? 0) + 1;
       continue;
     }
 
@@ -345,7 +392,7 @@ export async function collectEc2CreationEvents(
     });
     const transitionFingerprint = canonicalJson({
       rawAccount: event.account,
-      mappedSpecs: mapped.specs,
+      mappedSpecs: fallbackSpecs,
       creatorAttribution,
     });
     const existingTransitionFp = seenByTransitionKey.get(transitionKey);
@@ -360,17 +407,44 @@ export async function collectEc2CreationEvents(
       }
       seenByEventId.set(event.id, eventFingerprint);
       duplicateEventsCollapsed += 1;
+      duplicateEventsCollapsedByResourceId[resourceId] =
+        (duplicateEventsCollapsedByResourceId[resourceId] ?? 0) + 1;
       continue;
     }
 
     const describedSpecs = params.describeClient
       ? await params.describeClient.describeInstance({ region, instanceId: rawInstanceId })
       : null;
-    const specs = parseWithBoundary(
-      'Ec2InstanceSpecs',
-      Ec2InstanceSpecsSchema,
-      describedSpecs ?? mapped.specs,
-    );
+    let specsCandidate: unknown = describedSpecs ?? fallbackSpecs;
+    let missingTerminalDescribe = false;
+    if (describedSpecs === null && fallbackSpecs === null) {
+      if (!isTerminalEc2State(event.detail.state)) {
+        throw new RecoverableEc2DescribeError({
+          resourceId,
+          state: event.detail.state,
+          region,
+          message: `Recoverable EC2 Describe miss: instance '${resourceId}' in non-terminal state '${event.detail.state}' was not returned by Describe in region '${region}'`,
+        });
+      }
+      missingTerminalDescribe = true;
+      specsCandidate = {
+        instanceType: 'unknown-instance-type',
+        operatingSystem: 'Linux',
+        tenancy: 'shared',
+        rootDeviceType: 'unknown',
+        attachedEbsGb: 0,
+        ebsVolumeType: 'unknown',
+        ebsDetailsComplete: false,
+        stopProtectionKnown: false,
+        specsWarnings: [
+          `EC2 instance was already absent during DescribeInstances for terminal state '${event.detail.state}'. Known: redacted scope, state='${event.detail.state}', UTC event/arrival timestamps. Unknown: instanceType, operatingSystem, tenancy, rootDeviceType, attached EBS volumes/type, Elastic IP count, managed-group status, and stop-protection attributes.`,
+        ],
+        elasticIpCount: 0,
+        stopProtectionEnabled: false,
+        managedByGroup: false,
+      };
+    }
+    const specs = parseWithBoundary('Ec2InstanceSpecs', Ec2InstanceSpecsSchema, specsCandidate);
 
     seenByEventId.set(event.id, eventFingerprint);
     seenByTransitionKey.set(transitionKey, transitionFingerprint);
@@ -416,7 +490,7 @@ export async function collectEc2CreationEvents(
       resourceId,
       kind: 'ec2-lifecycle',
       sourceObservationIds: [obsId],
-      summary: `EC2 lifecycle state '${event.detail.state}' (${specs.instanceType}, ${specs.rootDeviceType}, creator=${creatorAttribution.status}) observed at ${eventAtUtc}, arrived ${receivedAtUtc} (${lagDescription}, freshness=${freshness.status})`,
+      summary: `EC2 lifecycle state '${event.detail.state}' (${specs.instanceType}, rootDevice=${specs.rootDeviceType}, creator=${creatorAttribution.status}${missingTerminalDescribe ? ', describeMetadata=absent-terminal' : ''}) observed at ${eventAtUtc}, arrived ${receivedAtUtc} (${lagDescription}, freshness=${freshness.status})`,
       measuredValue: event.detail.state,
       unit: 'instance-state',
       window: null,
@@ -435,6 +509,7 @@ export async function collectEc2CreationEvents(
     observations,
     evidence,
     duplicateEventsCollapsed,
+    duplicateEventsCollapsedByResourceId,
     isSynthetic,
   };
 }

@@ -7,7 +7,7 @@
     "node": ">=22.0.0"
   },
   "scripts": {
-    "build": "tsc -b",
+    "build": "tsc -b && pnpm --filter @credit-guard/estimator run bundle:lambda",
     "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
     "test": "vitest run",
     "demo": "pnpm build && node services/estimator/dist/cli.js",
@@ -15,12 +15,16 @@
     "demo:collector": "pnpm build && node services/estimator/dist/cli.js --collector",
     "demo:collector:json": "tsc -b && node services/estimator/dist/cli.js --collector --json",
     "demo:view": "pnpm build && node services/estimator/dist/cli.js --view",
-    "demo:view:json": "tsc -b && node services/estimator/dist/cli.js --view --json"
+    "demo:view:json": "tsc -b && node services/estimator/dist/cli.js --view --json",
+    "demo:ingest": "pnpm build && node services/estimator/dist/cli.js --ingest-ec2",
+    "demo:ingest:json": "tsc -b && node services/estimator/dist/cli.js --ingest-ec2 --json",
+    "synth:infra": "pnpm --filter @credit-guard/infra synth"
   },
   "devDependencies": {
     "@credit-guard/collectors": "workspace:*",
     "@credit-guard/contracts": "workspace:*",
     "@credit-guard/estimator": "workspace:*",
+    "@credit-guard/infra": "workspace:*",
     "@types/node": "^22.10.2",
     "typescript": "^5.7.3",
     "vitest": "^3.0.9"

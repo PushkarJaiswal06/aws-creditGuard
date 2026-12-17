@@ -3,6 +3,7 @@ import {
   formatCommonIncidentBoardMarkdown,
   runDec17MilestoneCommonView,
 } from './common-view.js';
+import { runEc2IngestionBoardDemo } from './ec2-ingestion-entry.js';
 import {
   formatCollectorComparisonMarkdown,
   runCollectorIncidentComparison,
@@ -20,6 +21,18 @@ async function main(): Promise<void> {
       return;
     }
     process.stdout.write(`${formatCommonIncidentBoardMarkdown(view)}\n`);
+    return;
+  }
+
+  if (args.includes('--ingest-ec2')) {
+    const report = await runEc2IngestionBoardDemo();
+    if (useJson) {
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+      return;
+    }
+    process.stdout.write(
+      `${report.markdown}\n\n## Ingestion Metrics\n- Events Received: ${report.ingestionMetrics.eventsReceived} | Observations Accepted: ${report.ingestionMetrics.observationsAccepted} | Duplicates Collapsed: ${report.ingestionMetrics.duplicateEventsCollapsed} | EC2 Resources: ${report.ingestionMetrics.ec2ResourcesTracked} | Redaction Passed: ${report.redactionCheck.passed} (rawIds=${report.redactionCheck.rawIdentifiersFound})\n`,
+    );
     return;
   }
 

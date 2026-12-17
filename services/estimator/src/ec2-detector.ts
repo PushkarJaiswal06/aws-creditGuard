@@ -372,7 +372,39 @@ function buildPricedEc2InventoryWithRationals(params: {
   }
 
   let storageHourly = ZERO_USD;
-  if (specs.attachedEbsGb > 0) {
+  let storageApplicable = false;
+  let storageMissing = false;
+  const pushMissingPrice = (key: string) => {
+    if (!missingPrices.includes(key)) {
+      missingPrices.push(key);
+    }
+  };
+
+  if (specs.attachedEbsVolumes && specs.attachedEbsVolumes.length > 0) {
+    storageApplicable = true;
+    for (const vol of specs.attachedEbsVolumes) {
+      const ebsRate = findEc2Rate(
+        catalog,
+        latest.region,
+        'ebs-storage',
+        latest.eventAtUtc,
+        (r) => r.dimensions.ebsVolumeType === vol.volumeType,
+      );
+      if (ebsRate === null) {
+        storageMissing = true;
+        pushMissingPrice(`${latest.region}:aws-ec2:ebs-storage:${vol.volumeType}`);
+      } else {
+        storageHourly = addRational(
+          storageHourly,
+          divRational(
+            mulRational(rationalFromNumber(vol.sizeGb), rationalFromDecimal(ebsRate.ratePerUnitUsd)),
+            rationalFromNumber(730),
+          ),
+        );
+      }
+    }
+  } else if (specs.attachedEbsGb > 0) {
+    storageApplicable = true;
     const ebsRate = findEc2Rate(
       catalog,
       latest.region,
@@ -381,13 +413,20 @@ function buildPricedEc2InventoryWithRationals(params: {
       (r) => r.dimensions.ebsVolumeType === specs.ebsVolumeType,
     );
     if (ebsRate === null) {
-      missingPrices.push(`${latest.region}:aws-ec2:ebs-storage:${specs.ebsVolumeType}`);
+      storageMissing = true;
+      pushMissingPrice(`${latest.region}:aws-ec2:ebs-storage:${specs.ebsVolumeType}`);
     } else {
       storageHourly = divRational(
         mulRational(rationalFromNumber(specs.attachedEbsGb), rationalFromDecimal(ebsRate.ratePerUnitUsd)),
         rationalFromNumber(730),
       );
     }
+  }
+
+  if (specs.ebsDetailsComplete === false) {
+    storageApplicable = true;
+    storageMissing = true;
+    pushMissingPrice(`${latest.region}:aws-ec2:ebs-storage:missing-details`);
   }
 
   let addressHourly = ZERO_USD;
@@ -400,7 +439,7 @@ function buildPricedEc2InventoryWithRationals(params: {
       () => true,
     );
     if (ipRate === null) {
-      missingPrices.push(`${latest.region}:aws-ec2:public-ipv4`);
+      pushMissingPrice(`${latest.region}:aws-ec2:public-ipv4`);
     } else {
       addressHourly = mulRational(
         rationalFromNumber(specs.elasticIpCount),
@@ -413,15 +452,19 @@ function buildPricedEc2InventoryWithRationals(params: {
   const totalRunningHourly = addRational(computeHourly, residualStoppedHourly);
 
   const applicableMeterCount =
-    (computeRequired ? 1 : 0) +
-    (specs.attachedEbsGb > 0 ? 1 : 0) +
-    (specs.elasticIpCount > 0 ? 1 : 0);
+    (computeRequired ? 1 : 0) + (storageApplicable ? 1 : 0) + (specs.elasticIpCount > 0 ? 1 : 0);
 
   let coverageStatus: CoverageStatus = 'complete';
-  if (missingPrices.length > 0) {
+  if (missingPrices.length > 0 || specs.ebsDetailsComplete === false) {
+    const missingBucketCount =
+      (computeRequired && computeRate === null ? 1 : 0) +
+      (storageMissing ? 1 : 0) +
+      (specs.elasticIpCount > 0 && missingPrices.includes(`${latest.region}:aws-ec2:public-ipv4`)
+        ? 1
+        : 0);
     coverageStatus =
       (computeRequired && computeRate === null) ||
-      (applicableMeterCount > 0 && missingPrices.length >= applicableMeterCount)
+      (applicableMeterCount > 0 && missingBucketCount >= applicableMeterCount)
         ? 'unknown'
         : 'partial';
   }
@@ -977,6 +1020,19 @@ export function evaluateEc2CreationIncident(
     inventoryItem.instanceSpecs.tags,
     intent.protectedTagKeys,
   );
+  const hasProtectedTag =
+    protectedTagMatches.length > 0 || inventoryItem.instanceSpecs.protectedTagDetected === true;
+
+  if (inventoryItem.instanceSpecs.stopProtectionKnown === false) {
+    staleOrInconsistentReasons.push(
+      'EC2 DisableApiStop protection state is unknown (missing from DescribeInstanceAttribute); target remains ineligible for stop proposals.',
+    );
+  }
+  for (const warn of inventoryItem.instanceSpecs.specsWarnings ?? []) {
+    if (!staleOrInconsistentReasons.includes(warn)) {
+      staleOrInconsistentReasons.push(warn);
+    }
+  }
 
   const runningStartMs =
     builtInventory.runningSinceUtc !== null
@@ -1058,13 +1114,15 @@ export function evaluateEc2CreationIncident(
     (parsedActivity.averageCpuPercent > maxCpuPercentForIdle ||
       parsedActivity.networkBytesPerHour > maxNetworkBytesPerHourForIdle);
 
-  if (isProtectedStatus || inProtectedWindow || protectedTagMatches.length > 0) {
+  if (isProtectedStatus || inProtectedWindow || hasProtectedTag) {
     status = 'protected-preserved';
     const reason = isProtectedStatus
       ? `Target protectionStatus is '${intent.protectionStatus}'; EC2 workload preserved.`
       : inProtectedWindow
         ? 'EC2 instance is inside an active protected live slot window; workload preserved.'
-        : `EC2 instance carries protected tag(s) [${protectedTagMatches.join(', ')}]; workload preserved.`;
+        : protectedTagMatches.length > 0
+          ? `EC2 instance carries protected tag(s) [${protectedTagMatches.join(', ')}]; workload preserved.`
+          : 'EC2 instance carries a redacted protection tag signal; workload preserved.';
     blockedReasons.push(reason);
     explanation = `EC2 instance (${inventoryItem.instanceSpecs.instanceType}, $${inventoryItem.totalHourlyRunningUsd.displayUsd}/hr) is protected and preserved unchanged.`;
     proposalDecisionReason = `No proposal generated: ${reason}`;

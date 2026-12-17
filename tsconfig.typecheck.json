@@ -9,12 +9,14 @@
     "paths": {
       "@credit-guard/contracts": ["./packages/contracts/src/index.ts"],
       "@credit-guard/collectors": ["./services/collectors/src/index.ts"],
-      "@credit-guard/estimator": ["./services/estimator/src/index.ts"]
+      "@credit-guard/estimator": ["./services/estimator/src/index.ts"],
+      "@credit-guard/infra": ["./infra/src/index.ts"]
     }
   },
   "include": [
     "packages/*/src/**/*.ts",
     "services/*/src/**/*.ts",
+    "infra/src/**/*.ts",
     "tests/**/*.ts",
     "vitest.config.ts"
   ]

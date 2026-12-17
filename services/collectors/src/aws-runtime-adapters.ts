@@ -5,6 +5,13 @@ import {
   type GetMetricDataCommandInput,
 } from '@aws-sdk/client-cloudwatch';
 import {
+  DescribeAddressesCommand,
+  DescribeInstanceAttributeCommand,
+  DescribeInstancesCommand,
+  DescribeVolumesCommand,
+  EC2Client,
+} from '@aws-sdk/client-ec2';
+import {
   GetFunctionConcurrencyCommand,
   GetFunctionConfigurationCommand,
   LambdaClient,
@@ -14,7 +21,9 @@ import {
   AccountAliasSchema,
   AwsRegionSchema,
   ContractValidationError,
+  Ec2InstanceSpecsSchema,
   parseWithBoundary,
+  type Ec2InstanceSpecs,
 } from '@credit-guard/contracts';
 import { z } from 'zod';
 import {
@@ -23,6 +32,7 @@ import {
   type GetMetricDataInput,
   type GetMetricDataOutput,
 } from './cloudwatch-client.js';
+import type { Ec2DescribeClient } from './ec2-event-collector.js';
 import {
   adaptAwsSdkLambdaSenders,
   type GetFunctionConcurrencyOutput,
@@ -33,6 +43,11 @@ import {
 export {
   CloudWatchClient,
   GetMetricDataCommand,
+  EC2Client,
+  DescribeInstancesCommand,
+  DescribeVolumesCommand,
+  DescribeInstanceAttributeCommand,
+  DescribeAddressesCommand,
   LambdaClient,
   GetFunctionConfigurationCommand,
   GetFunctionConcurrencyCommand,
@@ -86,6 +101,7 @@ export interface ScopedAwsClientOptions {
   readonly maxAttempts?: number;
   readonly cloudWatchSdkClient?: CloudWatchClient;
   readonly lambdaSdkClient?: LambdaClient;
+  readonly ec2SdkClient?: EC2Client;
   readonly stsClientFactory?: StsCallerIdentityClientFactory;
 }
 
@@ -569,12 +585,329 @@ export function createAwsSdkLambdaConfigClient(params: {
   };
 }
 
+const Ec2InstanceIdInputSchema = z
+  .string()
+  .regex(/^i-[a-f0-9]{8,17}$/, 'Expected valid EC2 instance ID');
+
+function mapPlatformDetailsToOs(platformDetails: string | undefined): 'Linux' | 'Windows' | 'RHEL' {
+  const normalized = (platformDetails ?? '').toLowerCase();
+  if (normalized.includes('windows')) {
+    return 'Windows';
+  }
+  if (normalized.includes('red hat') || normalized.includes('rhel')) {
+    return 'RHEL';
+  }
+  return 'Linux';
+}
+
+function mapEc2Tenancy(tenancy: string | undefined): 'shared' | 'dedicated' | 'host' {
+  if (tenancy === 'dedicated' || tenancy === 'host') {
+    return tenancy;
+  }
+  return 'shared';
+}
+
+const MANAGED_GROUP_TAG_KEYS = new Set([
+  'aws:autoscaling:groupName',
+  'eks:nodegroup-name',
+  'aws:ecs:clusterName',
+  'aws:ec2spot:fleet-request-id',
+  'aws:cloudformation:stack-id',
+  'aws:elasticbeanstalk:environment-id',
+]);
+
+const KNOWN_EBS_VOLUME_TYPES = new Set([
+  'gp3',
+  'gp2',
+  'io2',
+  'io1',
+  'st1',
+  'sc1',
+  'standard',
+] as const);
+
+type MappedEbsVolumeType = 'gp3' | 'gp2' | 'io2' | 'io1' | 'st1' | 'sc1' | 'standard' | 'unknown';
+
+function mapEbsVolumeType(volumeType: string | undefined): MappedEbsVolumeType {
+  if (volumeType !== undefined && KNOWN_EBS_VOLUME_TYPES.has(volumeType as never)) {
+    return volumeType as MappedEbsVolumeType;
+  }
+  return 'unknown';
+}
+
+function hasTruthyTagValue(value: string | undefined): boolean {
+  if (value === undefined) {
+    return false;
+  }
+  const norm = value.trim().toLowerCase();
+  return norm.length > 0 && norm !== 'false' && norm !== '0' && norm !== 'no';
+}
+
+function deriveManagedGroupAndProtectionSignals(
+  rawTags: ReadonlyArray<{ readonly Key?: string; readonly Value?: string }> | undefined,
+): {
+  readonly managedByGroup: boolean;
+  readonly protectedTagDetected: boolean;
+} {
+  let managedByGroup = false;
+  let protectedTagDetected = false;
+  for (const tag of rawTags ?? []) {
+    const key = tag.Key?.trim();
+    const val = tag.Value?.trim();
+    if (!key) {
+      continue;
+    }
+    if (MANAGED_GROUP_TAG_KEYS.has(key) && (val ?? '').length > 0) {
+      managedByGroup = true;
+    }
+    if (key === 'credit-guard:protected' && hasTruthyTagValue(val)) {
+      protectedTagDetected = true;
+    } else if (key === 'credit-guard:protection') {
+      const norm = (val ?? '').toLowerCase();
+      if (
+        norm === 'protected' ||
+        norm === 'guard-infrastructure' ||
+        norm === 'true' ||
+        (hasTruthyTagValue(val) &&
+          (/(?<!\d)\d{12}(?!\d)|arn:aws[a-z-]*:|\bi-[a-f0-9]{8,17}\b/i.test(val ?? '') ||
+            norm.includes('protected')))
+      ) {
+        protectedTagDetected = true;
+      }
+    }
+  }
+  return { managedByGroup, protectedTagDetected };
+}
+
+function redactSafeEc2Tags(
+  rawTags: ReadonlyArray<{ readonly Key?: string; readonly Value?: string }> | undefined,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!rawTags) {
+    return out;
+  }
+  const sensitivePattern = /(?<![\d.])\d{12}(?!\d)|arn:aws[a-z-]*:|\bi-[a-f0-9]{8,17}\b/i;
+  for (const tag of rawTags) {
+    const key = tag.Key?.trim();
+    const val = tag.Value?.trim();
+    if (!key || val === undefined) {
+      continue;
+    }
+    if (sensitivePattern.test(key)) {
+      continue;
+    }
+    if (sensitivePattern.test(val)) {
+      // Preserve presence of safe tag keys with redacted placeholder so downstream
+      // tag protection checks remain effective without leaking raw AWS identifiers.
+      out[key] = hasTruthyTagValue(val) ? '[REDACTED_PRESENT]' : '[REDACTED]';
+      continue;
+    }
+    out[key] = val;
+  }
+  return out;
+}
+
+function isInvalidInstanceIdNotFoundError(err: unknown): boolean {
+  if (typeof err !== 'object' || err === null) {
+    return false;
+  }
+  const record = err as { readonly name?: unknown; readonly Code?: unknown };
+  return (
+    record.name === 'InvalidInstanceID.NotFound' || record.Code === 'InvalidInstanceID.NotFound'
+  );
+}
+
+export function createAwsSdkEc2DescribeClient(params: {
+  readonly region: string;
+  readonly expectedAwsAccountId: string;
+  readonly maxAttempts?: number;
+  readonly sdkClient?: EC2Client;
+  readonly stsClientFactory?: StsCallerIdentityClientFactory;
+}): Ec2DescribeClient {
+  const region = parseWithBoundary('region', AwsRegionSchema, params.region);
+  const expectedAwsAccountId = parseWithBoundary(
+    'expectedAwsAccountId',
+    AwsAccountIdSchema,
+    params.expectedAwsAccountId,
+  );
+  const sdkClient =
+    params.sdkClient ??
+    new EC2Client({
+      region,
+      maxAttempts: params.maxAttempts ?? 2,
+    });
+
+  const executeScoped = createSdkScopeExecutor({
+    sdkClient: sdkClient as unknown as { readonly config: Record<string, unknown> },
+    clientName: 'EC2Client',
+    expectedRegion: region,
+    expectedAwsAccountId,
+    maxAttempts: params.maxAttempts,
+    stsClientFactory: params.stsClientFactory,
+  });
+
+  return {
+    async describeInstance(input: {
+      readonly region: string;
+      readonly instanceId: string;
+    }): Promise<Ec2InstanceSpecs | null> {
+      if (input.region !== region) {
+        throw new ContractValidationError(
+          'INVALID_CONTRACT',
+          'ScopeMismatch',
+          `EC2 Describe region '${input.region}' does not match configured client region '${region}'`,
+          [{ path: 'region', message: 'EC2 Describe region mismatch' }],
+        );
+      }
+      const instanceId = parseWithBoundary('instanceId', Ec2InstanceIdInputSchema, input.instanceId);
+
+      return executeScoped(async () => {
+        let instancesRes;
+        try {
+          instancesRes = await sdkClient.send(
+            new DescribeInstancesCommand({ InstanceIds: [instanceId] }),
+          );
+        } catch (err) {
+          if (isInvalidInstanceIdNotFoundError(err)) {
+            return null;
+          }
+          throw err;
+        }
+        const inst = instancesRes.Reservations?.[0]?.Instances?.[0];
+        if (!inst) {
+          return null;
+        }
+
+        const specsWarnings: string[] = [];
+
+        // Derive safety signals from raw tags BEFORE redacting sensitive values.
+        const tagSignals = deriveManagedGroupAndProtectionSignals(inst.Tags);
+        const safeTags = redactSafeEc2Tags(inst.Tags);
+        const managedByGroup =
+          tagSignals.managedByGroup || inst.InstanceLifecycle === 'spot' || Boolean(inst.SpotInstanceRequestId);
+
+        let rootDeviceType: 'ebs' | 'instance-store' | 'unknown';
+        let ebsDetailsComplete = true;
+        if (inst.RootDeviceType === 'instance-store') {
+          rootDeviceType = 'instance-store';
+        } else if (inst.RootDeviceType === 'ebs') {
+          rootDeviceType = 'ebs';
+        } else {
+          rootDeviceType = 'unknown';
+          ebsDetailsComplete = false;
+          specsWarnings.push(
+            'DescribeInstances omitted RootDeviceType; EBS vs instance-store behavior cannot be verified.',
+          );
+        }
+
+        const volumeIds = (inst.BlockDeviceMappings ?? [])
+          .map((m) => m.Ebs?.VolumeId)
+          .filter((id): id is string => typeof id === 'string' && id.length > 0);
+
+        const attachedEbsVolumes: Array<{
+          readonly volumeType: MappedEbsVolumeType;
+          readonly sizeGb: number;
+        }> = [];
+        let attachedEbsGb = 0;
+
+        if (volumeIds.length > 0) {
+          const volumesRes = await sdkClient.send(
+            new DescribeVolumesCommand({ VolumeIds: volumeIds }),
+          );
+          const volumes = volumesRes.Volumes ?? [];
+          if (volumes.length < volumeIds.length) {
+            ebsDetailsComplete = false;
+            specsWarnings.push(
+              `DescribeVolumes returned ${volumes.length} of ${volumeIds.length} attached EBS volume(s); EBS coverage incomplete.`,
+            );
+          }
+          for (const vol of volumes) {
+            const mappedType = mapEbsVolumeType(vol.VolumeType);
+            if (mappedType === 'unknown') {
+              ebsDetailsComplete = false;
+              specsWarnings.push(
+                'DescribeVolumes omitted or returned unrecognized EBS VolumeType; storage pricing incomplete.',
+              );
+            }
+            if (typeof vol.Size === 'number' && Number.isFinite(vol.Size) && vol.Size > 0) {
+              const sizeGb = Math.round(vol.Size);
+              attachedEbsGb += sizeGb;
+              attachedEbsVolumes.push({ volumeType: mappedType, sizeGb });
+            } else {
+              ebsDetailsComplete = false;
+              specsWarnings.push('DescribeVolumes omitted or returned non-positive volume Size.');
+            }
+          }
+        } else if (rootDeviceType === 'ebs') {
+          ebsDetailsComplete = false;
+          specsWarnings.push(
+            'DescribeInstances reported no EBS BlockDeviceMappings for EBS root instance; EBS storage estimate incomplete.',
+          );
+        }
+
+        const primaryEbsType: MappedEbsVolumeType =
+          attachedEbsVolumes[0]?.volumeType ?? (rootDeviceType === 'instance-store' ? 'gp3' : 'unknown');
+
+        const stopAttrRes = await sdkClient.send(
+          new DescribeInstanceAttributeCommand({
+            InstanceId: instanceId,
+            Attribute: 'disableApiStop',
+          }),
+        );
+        const rawStopVal = stopAttrRes.DisableApiStop?.Value;
+        const stopProtectionKnown = typeof rawStopVal === 'boolean';
+        const stopProtectionEnabled = rawStopVal === true;
+        if (!stopProtectionKnown) {
+          specsWarnings.push(
+            'DescribeInstanceAttribute(disableApiStop) omitted Value; stop protection state is unknown.',
+          );
+        }
+
+        const addressesRes = await sdkClient.send(
+          new DescribeAddressesCommand({
+            Filters: [{ Name: 'instance-id', Values: [instanceId] }],
+          }),
+        );
+        const eipCountFromAddresses = (addressesRes.Addresses ?? []).length;
+        const publicIpInterfacesCount = (inst.NetworkInterfaces ?? []).filter(
+          (eni) => typeof eni.Association?.PublicIp === 'string' && eni.Association.PublicIp.length > 0,
+        ).length;
+        const elasticIpCount = Math.max(eipCountFromAddresses, publicIpInterfacesCount);
+
+        const instanceType = inst.InstanceType?.trim() || 'unknown-instance-type';
+        if (instanceType === 'unknown-instance-type') {
+          specsWarnings.push('DescribeInstances omitted InstanceType.');
+        }
+
+        return parseWithBoundary('Ec2InstanceSpecs', Ec2InstanceSpecsSchema, {
+          instanceType,
+          operatingSystem: mapPlatformDetailsToOs(inst.PlatformDetails),
+          tenancy: mapEc2Tenancy(inst.Placement?.Tenancy),
+          rootDeviceType,
+          attachedEbsGb,
+          ebsVolumeType: primaryEbsType,
+          ...(attachedEbsVolumes.length > 0 ? { attachedEbsVolumes } : {}),
+          ebsDetailsComplete,
+          stopProtectionKnown,
+          ...(tagSignals.protectedTagDetected ? { protectedTagDetected: true } : {}),
+          ...(specsWarnings.length > 0 ? { specsWarnings } : {}),
+          elasticIpCount,
+          stopProtectionEnabled,
+          managedByGroup,
+          ...(Object.keys(safeTags).length > 0 ? { tags: safeTags } : {}),
+        });
+      });
+    },
+  };
+}
+
 export interface ScopedAwsReadOnlyClients {
   readonly accountAlias: string;
   readonly region: string;
   readonly expectedAwsAccountId: string;
   readonly cloudWatchClient: CloudWatchMetricsClient;
   readonly lambdaConfigClient: LambdaConfigClient;
+  readonly ec2DescribeClient: Ec2DescribeClient;
 }
 
 export function createScopedAwsReadOnlyClients(
@@ -603,6 +936,13 @@ export function createScopedAwsReadOnlyClients(
       expectedAwsAccountId: validated.expectedAwsAccountId,
       maxAttempts: validated.maxAttempts,
       sdkClient: params.lambdaSdkClient,
+      stsClientFactory: params.stsClientFactory,
+    }),
+    ec2DescribeClient: createAwsSdkEc2DescribeClient({
+      region: validated.region,
+      expectedAwsAccountId: validated.expectedAwsAccountId,
+      maxAttempts: validated.maxAttempts,
+      sdkClient: params.ec2SdkClient,
       stsClientFactory: params.stsClientFactory,
     }),
   };

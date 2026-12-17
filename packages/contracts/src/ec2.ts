@@ -27,14 +27,40 @@ export const Ec2InstanceStateSchema = z.enum([
 ]);
 export type Ec2InstanceState = z.infer<typeof Ec2InstanceStateSchema>;
 
+export const Ec2OperatingSystemSchema = z.enum(['Linux', 'Windows', 'RHEL']);
+export const Ec2VolumeTypeSchema = z.enum([
+  'gp3',
+  'gp2',
+  'io2',
+  'io1',
+  'st1',
+  'sc1',
+  'standard',
+  'unknown',
+]);
+
+export const Ec2AttachedVolumeSchema = z
+  .object({
+    volumeType: Ec2VolumeTypeSchema,
+    sizeGb: z.number().finite().positive(),
+  })
+  .strict();
+
+export type Ec2AttachedVolume = z.infer<typeof Ec2AttachedVolumeSchema>;
+
 export const Ec2InstanceSpecsSchema = z
   .object({
     instanceType: NonEmptyIdSchema,
-    operatingSystem: z.enum(['Linux', 'Windows']),
+    operatingSystem: Ec2OperatingSystemSchema,
     tenancy: z.enum(['shared', 'dedicated', 'host']),
-    rootDeviceType: z.enum(['ebs', 'instance-store']),
+    rootDeviceType: z.enum(['ebs', 'instance-store', 'unknown']),
     attachedEbsGb: z.number().finite().nonnegative(),
-    ebsVolumeType: z.enum(['gp3', 'gp2', 'io2', 'standard']),
+    ebsVolumeType: Ec2VolumeTypeSchema,
+    attachedEbsVolumes: z.array(Ec2AttachedVolumeSchema).optional(),
+    ebsDetailsComplete: z.boolean().optional(),
+    stopProtectionKnown: z.boolean().optional(),
+    protectedTagDetected: z.boolean().optional(),
+    specsWarnings: z.array(z.string().min(1)).optional(),
     elasticIpCount: z.number().int().nonnegative(),
     stopProtectionEnabled: z.boolean(),
     managedByGroup: z.boolean(),
@@ -142,9 +168,9 @@ export const Ec2PriceRateSchema = z
     dimensions: z
       .object({
         instanceType: NonEmptyIdSchema.optional(),
-        operatingSystem: z.enum(['Linux', 'Windows']).optional(),
+        operatingSystem: Ec2OperatingSystemSchema.optional(),
         tenancy: z.enum(['shared', 'dedicated', 'host']).optional(),
-        ebsVolumeType: z.enum(['gp3', 'gp2', 'io2', 'standard']).optional(),
+        ebsVolumeType: Ec2VolumeTypeSchema.optional(),
       })
       .strict(),
     currency: z.literal('USD'),
