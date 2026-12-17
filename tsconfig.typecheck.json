@@ -8,6 +8,7 @@
     "sourceMap": false,
     "paths": {
       "@credit-guard/contracts": ["./packages/contracts/src/index.ts"],
+      "@credit-guard/collectors": ["./services/collectors/src/index.ts"],
       "@credit-guard/estimator": ["./services/estimator/src/index.ts"]
     }
   },

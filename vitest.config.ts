@@ -7,6 +7,9 @@ export default defineConfig({
       '@credit-guard/contracts': fileURLToPath(
         new URL('./packages/contracts/src/index.ts', import.meta.url),
       ),
+      '@credit-guard/collectors': fileURLToPath(
+        new URL('./services/collectors/src/index.ts', import.meta.url),
+      ),
       '@credit-guard/estimator': fileURLToPath(
         new URL('./services/estimator/src/index.ts', import.meta.url),
       ),

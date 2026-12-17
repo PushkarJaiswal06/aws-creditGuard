@@ -30,6 +30,36 @@ export type LambdaMeter = z.infer<typeof LambdaMeterSchema>;
 export const LambdaUsageUnitSchema = z.enum(['requests', 'ms', 'gb-seconds']);
 export type LambdaUsageUnit = z.infer<typeof LambdaUsageUnitSchema>;
 
+export const ObservationCompletenessSchema = z.enum(['complete', 'partial']);
+export type ObservationCompleteness = z.infer<typeof ObservationCompletenessSchema>;
+
+export const MeterCoverageStatusSchema = z.enum(['complete', 'partial', 'missing']);
+export type MeterCoverageStatus = z.infer<typeof MeterCoverageStatusSchema>;
+
+export const PartialMeterBucketSchema = z
+  .object({
+    interval: UtcIntervalSchema,
+    presentMeters: z.array(LambdaMeterSchema).min(1),
+    missingMeters: z.array(LambdaMeterSchema).min(1),
+    reason: z.string().min(1),
+  })
+  .strict();
+
+export type PartialMeterBucket = z.infer<typeof PartialMeterBucketSchema>;
+
+export const MeterCoverageSummarySchema = z
+  .object({
+    status: MeterCoverageStatusSchema,
+    requiredMeters: z.array(LambdaMeterSchema).min(1),
+    observedMeters: z.array(LambdaMeterSchema),
+    missingMeters: z.array(LambdaMeterSchema),
+    partialBuckets: z.array(PartialMeterBucketSchema),
+    incompleteObservationIds: z.array(NonEmptyIdSchema),
+  })
+  .strict();
+
+export type MeterCoverageSummary = z.infer<typeof MeterCoverageSummarySchema>;
+
 export const LambdaUsageObservationSchema = z
   .object({
     schemaVersion: SchemaVersionV1Schema,
@@ -54,6 +84,7 @@ export const LambdaUsageObservationSchema = z
       })
       .strict(),
     evidenceRefs: z.array(NonEmptyIdSchema).min(1),
+    completeness: ObservationCompletenessSchema.optional(),
     isSynthetic: z.boolean(),
   })
   .strict()

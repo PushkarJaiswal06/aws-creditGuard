@@ -14,6 +14,7 @@
     "demo:json": "tsc -b && node services/estimator/dist/cli.js --json"
   },
   "devDependencies": {
+    "@credit-guard/collectors": "workspace:*",
     "@credit-guard/contracts": "workspace:*",
     "@credit-guard/estimator": "workspace:*",
     "@types/node": "^22.10.2",

@@ -15,7 +15,12 @@ import {
   canonicalJson,
   parseWithBoundary,
 } from './common.js';
-import { LambdaTriggerTypeSchema } from './observation.js';
+import {
+  LambdaMeterSchema,
+  LambdaTriggerTypeSchema,
+  MeterCoverageStatusSchema,
+  MeterCoverageSummarySchema,
+} from './observation.js';
 
 export const CatalogActionSchema = z.literal('set-lambda-concurrency-cap');
 export type CatalogAction = z.infer<typeof CatalogActionSchema>;
@@ -41,6 +46,7 @@ export const EvidenceSchema = z
       'queue-health',
       'workload-intent',
       'pricing-catalog',
+      'collector-sweep',
     ]),
     sourceObservationIds: z.array(NonEmptyIdSchema),
     summary: z.string().min(1),
@@ -175,6 +181,7 @@ export const IncidentSchema = z
     baselineComparison: BaselineComparisonSchema,
     evidenceIds: z.array(NonEmptyIdSchema).min(1),
     waitingWorkImpact: WaitingWorkImpactSchema.nullable(),
+    meterCoverage: MeterCoverageSummarySchema.optional(),
     blockedReasons: z.array(z.string()),
     explanation: z.string().min(1),
     isSynthetic: z.boolean(),
@@ -335,6 +342,8 @@ export const ForecastSchema = z
         staleReasons: z.array(z.string()),
         missingPrices: z.array(z.string()),
         unpricedObservationIds: z.array(NonEmptyIdSchema),
+        meterCoverageStatus: MeterCoverageStatusSchema.optional(),
+        missingMeters: z.array(LambdaMeterSchema).optional(),
       })
       .strict(),
     estimatedHourlyBurnUsd: MoneySchema,
