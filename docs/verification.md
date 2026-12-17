@@ -51,6 +51,8 @@ Additional service cases extend these IDs with explicit configuration and region
 
 ### S02 end-to-end readiness review
 
+For an independent arithmetic check, use a synthetic five-minute interval with 10,000 requests, 1,000,000 ms total duration and 512 MiB allocated. At fixture rates of USD 0.20 per million requests and USD 0.000016 per GB-second, the charges are USD 0.002 for requests and USD 0.008 for 500 GB-seconds. The combined estimate is USD 0.010 for the interval, USD 0.12/hour and USD 2.88 over 24 hours at steady usage. Duplicate delivery must preserve those totals. At that rate, USD 2.88 of eligible credits would last 24 hours, but a Free plan expiring in six hours limits access earlier. With no credits, USD 8 already billed and a USD 10 budget, 24 remaining hours give USD 0.88 projected overage. These are arithmetic fixtures with full price coverage and no additional discounts.
+
 Use the final sequence in the [system design notebook](system-design.ipynb) as a trace specification. Run it with a bounded queue workload and a separate protected control. Record each boundary below as observed, failed, or awaiting access.
 
 | Aspect | Acceptance evidence to collect |

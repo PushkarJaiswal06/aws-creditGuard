@@ -6,6 +6,19 @@ The Winter Hacks story follows a campus winter-fest tech lead protecting tomorro
 
 ## Start here
 
+The first implementation checkpoint is a local replay of a rehearsal Lambda spike. The [coding handoff](docs/planning/antigravity-handoff.md) defines its scope. Track verified behavior and remaining work in the [capability register](docs/planning/capabilities.md).
+
+Run the synthetic replay locally with Node 22 and pnpm 10. The replay uses fixture prices, needs no AWS credentials and performs no cloud writes.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm typecheck
+pnpm test
+pnpm demo
+```
+
+Use `pnpm --silent demo:json` for machine-readable output. Compare the protected window with the post-rehearsal proposal. The modeled reduction covers the forecast period. Queued clips may still cost money to process later.
+
 Read the [product walkthrough](docs/walkthrough.md) for the operator experience, account modes and high-level workflow. The notebook follows the same rehearsal incident through verified undo.
 
 Explore the incident lifecycle, decision traces and recovery experiments in the [system design notebook](docs/system-design.ipynb).
@@ -21,6 +34,6 @@ Explore the incident lifecycle, decision traces and recovery experiments in the 
 
 ## Build window
 
-Status of this foundation: pre-event planning. The official build window opens Thursday, December 17, 2026 at 08:00 IST and ends at midnight IST at the end of Sunday, December 20. Initialize Git, scaffold packages, and start the implementation during that window. The folder layout and commands in the workspace plan are proposed for kickoff. [Winter Hacks schedule](https://www.wemakedevs.org/aws/winter#schedule) · [Official rules](https://www.wemakedevs.org/aws/winter/rules)
+The official build window runs from Thursday, December 17, 2026 at 08:00 IST through midnight IST at the end of Sunday, December 20. [Winter Hacks schedule](https://www.wemakedevs.org/aws/winter#schedule) · [Official rules](https://www.wemakedevs.org/aws/winter/rules)
 
 This foundation builds on the supplied Project Bible through §6.10 and the AWS CreditGuard proposal. The Bible refers to §§7–22, which were outside the supplied attachment. The architecture, action contracts, verification matrix, and team plan here are new planning decisions for the team to review.
