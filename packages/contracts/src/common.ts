@@ -121,6 +121,69 @@ export const FreshnessSchema = z
 
 export type Freshness = z.infer<typeof FreshnessSchema>;
 
+/**
+ * Evaluate evidence freshness in seconds against an evaluation timestamp.
+ * Future observations (observedAtUtc > evaluatedAtUtc) fail closed as 'stale'.
+ */
+export function evaluateFreshness(
+  observedAtUtc: string | null,
+  evaluatedAtUtc: string,
+  maxAgeSeconds: number,
+): Freshness {
+  if (!Number.isFinite(maxAgeSeconds) || maxAgeSeconds < 0) {
+    throw new ContractValidationError(
+      'INVALID_CONTRACT',
+      'Freshness',
+      'maxAgeSeconds must be a finite non-negative number',
+      [{ path: 'maxAgeSeconds', message: 'maxAgeSeconds must be a finite non-negative number' }],
+    );
+  }
+  const evaluatedMs = Date.parse(evaluatedAtUtc);
+  if (Number.isNaN(evaluatedMs)) {
+    throw new ContractValidationError(
+      'INVALID_CONTRACT',
+      'Freshness',
+      'evaluatedAtUtc must be a valid timestamp',
+      [{ path: 'evaluatedAtUtc', message: 'evaluatedAtUtc must be a valid timestamp' }],
+    );
+  }
+  if (observedAtUtc === null) {
+    return {
+      status: 'missing',
+      observedAtUtc: null,
+      evaluatedAtUtc,
+      maxAgeSeconds,
+      ageSeconds: null,
+    };
+  }
+  const observedMs = Date.parse(observedAtUtc);
+  if (Number.isNaN(observedMs)) {
+    throw new ContractValidationError(
+      'INVALID_CONTRACT',
+      'Freshness',
+      'observedAtUtc must be a valid timestamp',
+      [{ path: 'observedAtUtc', message: 'observedAtUtc must be a valid timestamp' }],
+    );
+  }
+  const diffSeconds = Math.floor((evaluatedMs - observedMs) / 1000);
+  if (diffSeconds < 0) {
+    return {
+      status: 'stale',
+      observedAtUtc,
+      evaluatedAtUtc,
+      maxAgeSeconds,
+      ageSeconds: 0,
+    };
+  }
+  return {
+    status: diffSeconds <= maxAgeSeconds ? 'fresh' : 'stale',
+    observedAtUtc,
+    evaluatedAtUtc,
+    maxAgeSeconds,
+    ageSeconds: diffSeconds,
+  };
+}
+
 export type ContractErrorCode = 'UNSUPPORTED_MAJOR_VERSION' | 'INVALID_CONTRACT';
 
 export interface ContractIssue {

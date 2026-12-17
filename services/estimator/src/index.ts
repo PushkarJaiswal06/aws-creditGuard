@@ -6,3 +6,4 @@ export * from './safety.js';
 export * from './fixtures.js';
 export * from './replay.js';
 export * from './incident-entry.js';
+export * from './ec2-detector.js';

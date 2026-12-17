@@ -3,6 +3,7 @@ import {
   SCHEMA_VERSION_V1,
   UtcTimestampSchema,
   canonicalJson,
+  evaluateFreshness,
   parseLambdaObservations,
   parsePriceCatalog,
   parseWithBoundary,
@@ -560,38 +561,7 @@ export function findEffectiveRate(
   return null;
 }
 
-export function evaluateFreshness(
-  observedAtUtc: string | null,
-  evaluatedAtUtc: string,
-  maxAgeSeconds: number,
-): Freshness {
-  if (observedAtUtc === null) {
-    return {
-      status: 'missing',
-      observedAtUtc: null,
-      evaluatedAtUtc,
-      maxAgeSeconds,
-      ageSeconds: null,
-    };
-  }
-  const diffSeconds = Math.floor((Date.parse(evaluatedAtUtc) - Date.parse(observedAtUtc)) / 1000);
-  if (diffSeconds < 0) {
-    return {
-      status: 'stale',
-      observedAtUtc,
-      evaluatedAtUtc,
-      maxAgeSeconds,
-      ageSeconds: 0,
-    };
-  }
-  return {
-    status: diffSeconds <= maxAgeSeconds ? 'fresh' : 'stale',
-    observedAtUtc,
-    evaluatedAtUtc,
-    maxAgeSeconds,
-    ageSeconds: diffSeconds,
-  };
-}
+export { evaluateFreshness };
 
 const REQUIRED_LAMBDA_METERS: readonly LambdaMeter[] = ['lambda-requests', 'lambda-duration'];
 
