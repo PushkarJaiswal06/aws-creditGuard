@@ -1,0 +1,11 @@
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+.env
+.env.*
+cdk.out/
+cdk.context.json
+.aws/
+*.pem
+*.log
