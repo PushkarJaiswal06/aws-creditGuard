@@ -6,10 +6,14 @@ import {
   parsePriceCatalog,
   type CoverageStatus,
   type Freshness,
+  type LambdaMeter,
   type LambdaUsageObservation,
+  type MeterCoverageSummary,
   type Money,
+  type PartialMeterBucket,
   type PriceCatalog,
   type PriceRate,
+  type TelemetryCoverage,
 } from '@credit-guard/contracts';
 import {
   ZERO_USD,
@@ -200,6 +204,7 @@ export interface DeduplicationResult {
   readonly accepted: readonly LambdaUsageObservation[];
   readonly duplicateCount: number;
   readonly duplicateObservationIds: readonly string[];
+  readonly supersededPartialObservationIds: readonly string[];
 }
 
 function observationContentFingerprint(obs: LambdaUsageObservation): string {
@@ -216,46 +221,209 @@ function observationContentFingerprint(obs: LambdaUsageObservation): string {
   });
 }
 
+function bucketScopeKey(obs: LambdaUsageObservation): string {
+  return `${obs.accountAlias}::${obs.region}::${obs.resourceId}::${obs.meter}::${obs.interval.startUtc}::${obs.interval.endUtc}`;
+}
+
+function sourceEventKey(obs: LambdaUsageObservation): string {
+  return `${obs.source}::${obs.sourceEventId}::${obs.meter}`;
+}
+
+function assertNoOverlappingDifferingResolutions(
+  observations: readonly LambdaUsageObservation[],
+): void {
+  const intervalsByScope = new Map<
+    string,
+    Map<
+      string,
+      {
+        readonly startMs: number;
+        readonly endMs: number;
+        readonly startUtc: string;
+        readonly endUtc: string;
+      }
+    >
+  >();
+
+  for (const obs of observations) {
+    const scopeKey = `${obs.accountAlias}::${obs.region}::${obs.resourceId}::${obs.meter}`;
+    let uniqueIntervals = intervalsByScope.get(scopeKey);
+    if (!uniqueIntervals) {
+      uniqueIntervals = new Map();
+      intervalsByScope.set(scopeKey, uniqueIntervals);
+    }
+    const intervalKey = `${obs.interval.startUtc}::${obs.interval.endUtc}`;
+    if (!uniqueIntervals.has(intervalKey)) {
+      uniqueIntervals.set(intervalKey, {
+        startMs: Date.parse(obs.interval.startUtc),
+        endMs: Date.parse(obs.interval.endUtc),
+        startUtc: obs.interval.startUtc,
+        endUtc: obs.interval.endUtc,
+      });
+    }
+  }
+
+  for (const [scopeKey, uniqueIntervals] of intervalsByScope.entries()) {
+    if (uniqueIntervals.size <= 1) {
+      continue;
+    }
+    const sorted = [...uniqueIntervals.values()].sort(
+      (a, b) => a.startMs - b.startMs || a.endMs - b.endMs,
+    );
+    for (let i = 0; i < sorted.length - 1; i += 1) {
+      const current = sorted[i];
+      const next = sorted[i + 1];
+      if (current && next && current.endMs > next.startMs) {
+        const currentSec = (current.endMs - current.startMs) / 1000;
+        const nextSec = (next.endMs - next.startMs) / 1000;
+        throw new ContractValidationError(
+          'INVALID_CONTRACT',
+          'LambdaUsageObservation',
+          `Overlapping observation windows with mismatched boundaries or resolutions for ${scopeKey}: [${current.startUtc}, ${current.endUtc}) (${currentSec}s) overlaps [${next.startUtc}, ${next.endUtc}) (${nextSec}s)`,
+          [
+            {
+              path: 'interval',
+              message:
+                'Overlapping windows of different resolutions or boundaries cannot be combined in one pricing batch',
+            },
+          ],
+        );
+      }
+    }
+  }
+}
+
+interface DedupeLookupMaps {
+  readonly byId: Map<string, string>;
+  readonly bySource: Map<string, string>;
+  readonly byCwBucket: Map<string, string>;
+}
+
+function createDedupeLookupMaps(): DedupeLookupMaps {
+  return {
+    byId: new Map<string, string>(),
+    bySource: new Map<string, string>(),
+    byCwBucket: new Map<string, string>(),
+  };
+}
+
+function checkAndRecordLookupMaps(
+  maps: DedupeLookupMaps,
+  obs: LambdaUsageObservation,
+  fingerprint: string,
+  srcKey: string,
+  bKey: string,
+  kindLabel: 'completed' | 'partial',
+): void {
+  const existingId = maps.byId.get(obs.observationId);
+  if (existingId !== undefined && existingId !== fingerprint) {
+    throw new ContractValidationError(
+      'INVALID_CONTRACT',
+      'LambdaUsageObservation',
+      `Conflicting payload detected for duplicate observationId '${obs.observationId}'`,
+      [{ path: 'observationId', message: 'Reused observationId with differing payload' }],
+    );
+  }
+  const existingSource = maps.bySource.get(srcKey);
+  if (existingSource !== undefined && existingSource !== fingerprint) {
+    throw new ContractValidationError(
+      'INVALID_CONTRACT',
+      'LambdaUsageObservation',
+      `Conflicting payload detected for duplicate sourceEventId '${obs.sourceEventId}'`,
+      [{ path: 'sourceEventId', message: 'Reused sourceEventId with differing payload' }],
+    );
+  }
+  if (obs.source === 'cloudwatch-sweep') {
+    const existingBucket = maps.byCwBucket.get(bKey);
+    if (existingBucket !== undefined && existingBucket !== fingerprint) {
+      throw new ContractValidationError(
+        'INVALID_CONTRACT',
+        'LambdaUsageObservation',
+        `Conflicting ${kindLabel} payload detected for CloudWatch bucket '${bKey}'`,
+        [{ path: 'interval', message: `Conflicting ${kindLabel} values for the same scoped bucket` }],
+      );
+    }
+    maps.byCwBucket.set(bKey, fingerprint);
+  }
+  maps.byId.set(obs.observationId, fingerprint);
+  maps.bySource.set(srcKey, fingerprint);
+}
+
 export function deduplicateObservations(rawObservations: unknown): DeduplicationResult {
   const validated = parseLambdaObservations(rawObservations);
-  const byObservationId = new Map<string, string>();
-  const bySourceEventKey = new Map<string, string>();
-  const accepted: LambdaUsageObservation[] = [];
-  const duplicateObservationIds: string[] = [];
+  assertNoOverlappingDifferingResolutions(validated);
+
+  const completeMaps = createDedupeLookupMaps();
+  const partialMaps = createDedupeLookupMaps();
+  const completeBucketKeys = new Set<string>();
 
   for (const obs of validated) {
     const fingerprint = observationContentFingerprint(obs);
-    const existingById = byObservationId.get(obs.observationId);
-    if (existingById !== undefined) {
-      if (existingById !== fingerprint) {
-        throw new ContractValidationError(
-          'INVALID_CONTRACT',
-          'LambdaUsageObservation',
-          `Conflicting payload detected for duplicate observationId '${obs.observationId}'`,
-          [{ path: 'observationId', message: 'Reused observationId with differing payload' }],
-        );
+    const srcKey = sourceEventKey(obs);
+    const bKey = bucketScopeKey(obs);
+
+    if (obs.completeness !== 'partial') {
+      checkAndRecordLookupMaps(completeMaps, obs, fingerprint, srcKey, bKey, 'completed');
+      completeBucketKeys.add(bKey);
+    } else {
+      checkAndRecordLookupMaps(partialMaps, obs, fingerprint, srcKey, bKey, 'partial');
+    }
+  }
+
+  const seenCompleteIds = new Set<string>();
+  const seenCompleteSources = new Set<string>();
+  const seenCompleteCwBuckets = new Set<string>();
+  const seenPartialIds = new Set<string>();
+  const seenPartialSources = new Set<string>();
+  const seenPartialCwBuckets = new Set<string>();
+  const accepted: LambdaUsageObservation[] = [];
+  const duplicateObservationIds: string[] = [];
+  const supersededPartialObservationIds: string[] = [];
+
+  for (const obs of validated) {
+    const srcKey = sourceEventKey(obs);
+    const bKey = bucketScopeKey(obs);
+    const isCwSweep = obs.source === 'cloudwatch-sweep';
+
+    if (obs.completeness === 'partial') {
+      if (
+        completeMaps.byId.has(obs.observationId) ||
+        completeMaps.bySource.has(srcKey) ||
+        completeBucketKeys.has(bKey)
+      ) {
+        supersededPartialObservationIds.push(obs.observationId);
+        continue;
       }
-      duplicateObservationIds.push(obs.observationId);
+      if (
+        seenPartialIds.has(obs.observationId) ||
+        seenPartialSources.has(srcKey) ||
+        (isCwSweep && seenPartialCwBuckets.has(bKey))
+      ) {
+        duplicateObservationIds.push(obs.observationId);
+        continue;
+      }
+      seenPartialIds.add(obs.observationId);
+      seenPartialSources.add(srcKey);
+      if (isCwSweep) {
+        seenPartialCwBuckets.add(bKey);
+      }
+      accepted.push(obs);
       continue;
     }
 
-    const sourceKey = `${obs.source}::${obs.sourceEventId}::${obs.meter}`;
-    const existingBySource = bySourceEventKey.get(sourceKey);
-    if (existingBySource !== undefined) {
-      if (existingBySource !== fingerprint) {
-        throw new ContractValidationError(
-          'INVALID_CONTRACT',
-          'LambdaUsageObservation',
-          `Conflicting payload detected for duplicate sourceEventId '${obs.sourceEventId}'`,
-          [{ path: 'sourceEventId', message: 'Reused sourceEventId with differing payload' }],
-        );
-      }
+    if (
+      seenCompleteIds.has(obs.observationId) ||
+      seenCompleteSources.has(srcKey) ||
+      (isCwSweep && seenCompleteCwBuckets.has(bKey))
+    ) {
       duplicateObservationIds.push(obs.observationId);
       continue;
     }
-
-    byObservationId.set(obs.observationId, fingerprint);
-    bySourceEventKey.set(sourceKey, fingerprint);
+    seenCompleteIds.add(obs.observationId);
+    seenCompleteSources.add(srcKey);
+    if (isCwSweep) {
+      seenCompleteCwBuckets.add(bKey);
+    }
     accepted.push(obs);
   }
 
@@ -263,7 +431,49 @@ export function deduplicateObservations(rawObservations: unknown): Deduplication
     accepted,
     duplicateCount: duplicateObservationIds.length,
     duplicateObservationIds,
+    supersededPartialObservationIds,
   };
+}
+
+export function collectCollectionCoverageIssues(
+  collectionCoverage: TelemetryCoverage,
+): string[] {
+  const issues: string[] = [];
+  if (collectionCoverage.queryStatus !== 'complete') {
+    issues.push(`CloudWatch query status is '${collectionCoverage.queryStatus}'.`);
+  }
+  if (collectionCoverage.meterCoverageStatus !== 'complete') {
+    issues.push(
+      `Collector meter coverage status is '${collectionCoverage.meterCoverageStatus}'.`,
+    );
+  }
+  if (collectionCoverage.partialMeterBuckets.length > 0) {
+    issues.push(
+      `Collector reported ${collectionCoverage.partialMeterBuckets.length} partial-meter bucket(s).`,
+    );
+  }
+  if (collectionCoverage.incompleteBuckets.length > 0) {
+    const statuses = [
+      ...new Set(collectionCoverage.incompleteBuckets.map((b) => b.statusCode)),
+    ].join(', ');
+    issues.push(
+      `Collector reported ${collectionCoverage.incompleteBuckets.length} incomplete bucket(s) (${statuses}).`,
+    );
+  }
+  if (collectionCoverage.missingBuckets.length > 0) {
+    issues.push(
+      `Collector reported ${collectionCoverage.missingBuckets.length} missing bucket(s).`,
+    );
+  }
+  if (collectionCoverage.completeBucketCount === 0) {
+    issues.push('Collector reported 0 complete paired buckets.');
+  }
+  for (const reason of collectionCoverage.blockedReasons) {
+    if (!issues.includes(reason)) {
+      issues.push(reason);
+    }
+  }
+  return issues;
 }
 
 export interface PricedObservationLine {
@@ -273,6 +483,7 @@ export interface PricedObservationLine {
   readonly billableUnit: 'requests' | 'gb-seconds';
   readonly costRational: RationalUsd;
   readonly costUsd: Money;
+  readonly isIncomplete: boolean;
 }
 
 export interface PricingBatchResult {
@@ -291,6 +502,7 @@ export interface PricingBatchResult {
   readonly unpricedObservationIds: readonly string[];
   readonly missingPrices: readonly string[];
   readonly coverageStatus: CoverageStatus;
+  readonly meterCoverage: MeterCoverageSummary;
   readonly telemetryFreshness: Freshness;
 }
 
@@ -377,6 +589,77 @@ export function evaluateFreshness(
   };
 }
 
+const REQUIRED_LAMBDA_METERS: readonly LambdaMeter[] = ['lambda-requests', 'lambda-duration'];
+
+export function evaluateLambdaMeterCoverage(
+  observations: readonly LambdaUsageObservation[],
+): MeterCoverageSummary {
+  const incompleteObservationIds: string[] = [];
+  const bucketMeters = new Map<
+    string,
+    {
+      readonly interval: LambdaUsageObservation['interval'];
+      readonly meters: Set<LambdaMeter>;
+    }
+  >();
+  const observedMetersSet = new Set<LambdaMeter>();
+
+  for (const obs of observations) {
+    if (obs.completeness === 'partial') {
+      incompleteObservationIds.push(obs.observationId);
+      continue;
+    }
+    observedMetersSet.add(obs.meter);
+    const key = `${obs.accountAlias}::${obs.region}::${obs.resourceId}::${obs.interval.startUtc}::${obs.interval.endUtc}`;
+    let entry = bucketMeters.get(key);
+    if (!entry) {
+      entry = { interval: obs.interval, meters: new Set<LambdaMeter>() };
+      bucketMeters.set(key, entry);
+    }
+    entry.meters.add(obs.meter);
+  }
+
+  const partialBuckets: PartialMeterBucket[] = [];
+  const sortedEntries = [...bucketMeters.values()].sort(
+    (a, b) => Date.parse(a.interval.startUtc) - Date.parse(b.interval.startUtc),
+  );
+  for (const entry of sortedEntries) {
+    const presentMeters = REQUIRED_LAMBDA_METERS.filter((m) => entry.meters.has(m));
+    const missingMeters = REQUIRED_LAMBDA_METERS.filter((m) => !entry.meters.has(m));
+    if (missingMeters.length > 0) {
+      partialBuckets.push({
+        interval: entry.interval,
+        presentMeters,
+        missingMeters,
+        reason: `Bucket [${entry.interval.startUtc}, ${entry.interval.endUtc}) has ${presentMeters.join(', ')} but lacks ${missingMeters.join(', ')}.`,
+      });
+    }
+  }
+
+  const observedMeters = REQUIRED_LAMBDA_METERS.filter((m) => observedMetersSet.has(m));
+  const missingMeters = REQUIRED_LAMBDA_METERS.filter((m) => !observedMetersSet.has(m));
+
+  let status: MeterCoverageSummary['status'] = 'complete';
+  if (observations.length === 0 || observedMeters.length === 0) {
+    status = 'missing';
+  } else if (
+    partialBuckets.length > 0 ||
+    incompleteObservationIds.length > 0 ||
+    missingMeters.length > 0
+  ) {
+    status = 'partial';
+  }
+
+  return {
+    status,
+    requiredMeters: [...REQUIRED_LAMBDA_METERS],
+    observedMeters,
+    missingMeters,
+    partialBuckets,
+    incompleteObservationIds,
+  };
+}
+
 export function priceLambdaObservations(params: {
   readonly observations: unknown;
   readonly catalog?: unknown;
@@ -386,6 +669,7 @@ export function priceLambdaObservations(params: {
   const catalog = parsePriceCatalog(params.catalog ?? PRICE_CATALOG_V1);
   const deduplication = deduplicateObservations(params.observations);
   const maxAgeSeconds = params.maxObservationAgeSeconds ?? 900;
+  const meterCoverage = evaluateLambdaMeterCoverage(deduplication.accepted);
 
   const lines: PricedObservationLine[] = [];
   const unpricedObservationIds: string[] = [];
@@ -397,8 +681,26 @@ export function priceLambdaObservations(params: {
   let requestCostRational = ZERO_USD;
   let durationCostRational = ZERO_USD;
   let latestObservationEndUtc: string | null = null;
+  let completeObservationCount = 0;
 
   for (const obs of deduplication.accepted) {
+    const billable = computeBillableQuantity(obs);
+    const isIncomplete = obs.completeness === 'partial';
+
+    if (isIncomplete) {
+      lines.push({
+        observation: obs,
+        rateId: null,
+        billableQuantity: billable.quantity,
+        billableUnit: billable.unit,
+        costRational: ZERO_USD,
+        costUsd: toMoney(ZERO_USD),
+        isIncomplete: true,
+      });
+      continue;
+    }
+
+    completeObservationCount += 1;
     if (
       latestObservationEndUtc === null ||
       Date.parse(obs.interval.endUtc) > Date.parse(latestObservationEndUtc)
@@ -406,7 +708,6 @@ export function priceLambdaObservations(params: {
       latestObservationEndUtc = obs.interval.endUtc;
     }
 
-    const billable = computeBillableQuantity(obs);
     if (obs.meter === 'lambda-requests') {
       totalRequests += obs.quantity;
     } else {
@@ -429,6 +730,7 @@ export function priceLambdaObservations(params: {
         billableUnit: billable.unit,
         costRational: ZERO_USD,
         costUsd: toMoney(ZERO_USD),
+        isIncomplete: false,
       });
       continue;
     }
@@ -450,6 +752,7 @@ export function priceLambdaObservations(params: {
       billableUnit: billable.unit,
       costRational: lineCost,
       costUsd: toMoney(lineCost),
+      isIncomplete: false,
     });
   }
 
@@ -457,11 +760,14 @@ export function priceLambdaObservations(params: {
   const missingPrices = [...missingPriceSet].sort();
 
   let coverageStatus: CoverageStatus = 'complete';
-  if (deduplication.accepted.length === 0) {
+  if (completeObservationCount === 0) {
     coverageStatus = 'unknown';
-  } else if (unpricedObservationIds.length === deduplication.accepted.length) {
+  } else if (unpricedObservationIds.length === completeObservationCount) {
     coverageStatus = 'unknown';
-  } else if (unpricedObservationIds.length > 0) {
+  } else if (
+    unpricedObservationIds.length > 0 ||
+    meterCoverage.incompleteObservationIds.length > 0
+  ) {
     coverageStatus = 'partial';
   }
 
@@ -487,6 +793,7 @@ export function priceLambdaObservations(params: {
     unpricedObservationIds,
     missingPrices,
     coverageStatus,
+    meterCoverage,
     telemetryFreshness,
   };
 }

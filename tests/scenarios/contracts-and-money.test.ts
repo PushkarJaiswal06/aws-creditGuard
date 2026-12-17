@@ -204,4 +204,241 @@ describe('Single validation boundary and money arithmetic', () => {
     expect(unpricedResult.unpricedObservationIds).toEqual(['obs-req-1']);
     expect(unpricedResult.missingPrices).toEqual(['eu-central-9:aws-lambda:lambda-requests:x86_64']);
   });
+
+  it('rejects overlapping windows of different resolutions while preserving same-resolution retries', () => {
+    const fiveMinReq = validRequestObservation({
+      observationId: 'obs-5m-req',
+      sourceEventId: 'cw-5m-req',
+      interval: {
+        startUtc: '2026-12-18T22:00:00Z',
+        endUtc: '2026-12-18T22:05:00Z',
+      },
+      quantity: 50_000,
+    });
+    const fiveMinDur = validRequestObservation({
+      observationId: 'obs-5m-dur',
+      sourceEventId: 'cw-5m-dur',
+      meter: 'lambda-duration',
+      unit: 'ms',
+      interval: {
+        startUtc: '2026-12-18T22:00:00Z',
+        endUtc: '2026-12-18T22:05:00Z',
+      },
+      quantity: 150_000_000,
+      dimensions: { architecture: 'x86_64', allocatedMemoryMb: 1024 },
+    });
+
+    // Same-resolution retry preserves USD 2.510005 without double counting
+    const retriedFiveMin = priceLambdaObservations({
+      observations: [
+        fiveMinReq,
+        fiveMinDur,
+        { ...fiveMinReq, receivedAtUtc: '2026-12-18T22:06:00Z' },
+        { ...fiveMinDur, receivedAtUtc: '2026-12-18T22:06:00Z' },
+      ],
+      catalog: PRICE_CATALOG_V1,
+      referenceUtc: '2026-12-18T22:06:30Z',
+    });
+    expect(retriedFiveMin.deduplication.duplicateCount).toBe(2);
+    expect(retriedFiveMin.totalCostUsd.exactUsd).toBe('2.510005');
+
+    // Overlapping 1-minute diagnostic buckets alongside 5-minute buckets must be rejected
+    const oneMinReqs = Array.from({ length: 5 }, (_, idx) =>
+      validRequestObservation({
+        observationId: `obs-1m-req-${idx}`,
+        sourceEventId: `cw-1m-req-${idx}`,
+        interval: {
+          startUtc: `2026-12-18T22:0${idx}:00Z`,
+          endUtc: `2026-12-18T22:0${idx + 1}:00Z`,
+        },
+        quantity: 10_000,
+      }),
+    );
+    const oneMinDurs = Array.from({ length: 5 }, (_, idx) =>
+      validRequestObservation({
+        observationId: `obs-1m-dur-${idx}`,
+        sourceEventId: `cw-1m-dur-${idx}`,
+        meter: 'lambda-duration',
+        unit: 'ms',
+        interval: {
+          startUtc: `2026-12-18T22:0${idx}:00Z`,
+          endUtc: `2026-12-18T22:0${idx + 1}:00Z`,
+        },
+        quantity: 30_000_000,
+        dimensions: { architecture: 'x86_64', allocatedMemoryMb: 1024 },
+      }),
+    );
+
+    expect(() =>
+      priceLambdaObservations({
+        observations: [fiveMinReq, fiveMinDur, ...oneMinReqs, ...oneMinDurs],
+        catalog: PRICE_CATALOG_V1,
+        referenceUtc: '2026-12-18T22:06:30Z',
+      }),
+    ).toThrow(ContractValidationError);
+
+    // Shifted overlapping 5-minute windows are also rejected
+    const shiftedFiveMinReq = validRequestObservation({
+      observationId: 'obs-5m-shifted',
+      sourceEventId: 'cw-5m-shifted',
+      interval: {
+        startUtc: '2026-12-18T22:02:00Z',
+        endUtc: '2026-12-18T22:07:00Z',
+      },
+      receivedAtUtc: '2026-12-18T22:07:30Z',
+      quantity: 50_000,
+    });
+    expect(() => deduplicateObservations([fiveMinReq, shiftedFiveMinReq])).toThrow(
+      ContractValidationError,
+    );
+  });
+
+  it('prefers completed samples over partial samples regardless of input order while keeping partial-only incomplete and completed conflicts visible', () => {
+    const partialReq = validRequestObservation({
+      observationId: 'obs-req-1',
+      sourceEventId: 'cw-req-1',
+      quantity: 50_000,
+      completeness: 'partial',
+    });
+    const completeReq = validRequestObservation({
+      observationId: 'obs-req-1',
+      sourceEventId: 'cw-req-1',
+      quantity: 50_000,
+    });
+    const completeDur = validRequestObservation({
+      observationId: 'obs-dur-1',
+      sourceEventId: 'cw-dur-1',
+      meter: 'lambda-duration',
+      unit: 'ms',
+      quantity: 150_000_000,
+      dimensions: { architecture: 'x86_64', allocatedMemoryMb: 1024 },
+    });
+
+    const partialFirst = priceLambdaObservations({
+      observations: [partialReq, completeDur, completeReq],
+      catalog: PRICE_CATALOG_V1,
+      referenceUtc: '2026-12-18T22:06:00Z',
+    });
+    const completeFirst = priceLambdaObservations({
+      observations: [completeReq, completeDur, partialReq],
+      catalog: PRICE_CATALOG_V1,
+      referenceUtc: '2026-12-18T22:06:00Z',
+    });
+
+    expect(partialFirst.totalCostUsd.exactUsd).toBe('2.510005');
+    expect(completeFirst.totalCostUsd.exactUsd).toBe('2.510005');
+    expect(partialFirst.meterCoverage.status).toBe('complete');
+    expect(completeFirst.meterCoverage.status).toBe('complete');
+    expect(partialFirst.meterCoverage.incompleteObservationIds).toEqual([]);
+    expect(completeFirst.meterCoverage.incompleteObservationIds).toEqual([]);
+    expect(partialFirst.deduplication.supersededPartialObservationIds).toEqual(['obs-req-1']);
+    expect(completeFirst.deduplication.supersededPartialObservationIds).toEqual(['obs-req-1']);
+
+    // Different observationId on partial vs complete for the same scoped bucket still reconciles order-independently
+    const distinctIdPartialReq = validRequestObservation({
+      observationId: 'obs-req-partial-v0',
+      sourceEventId: 'cw-req-partial-v0',
+      quantity: 12_345,
+      completeness: 'partial',
+    });
+    const distinctPartialFirst = priceLambdaObservations({
+      observations: [distinctIdPartialReq, completeDur, completeReq],
+      catalog: PRICE_CATALOG_V1,
+      referenceUtc: '2026-12-18T22:06:00Z',
+    });
+    const distinctCompleteFirst = priceLambdaObservations({
+      observations: [completeReq, completeDur, distinctIdPartialReq],
+      catalog: PRICE_CATALOG_V1,
+      referenceUtc: '2026-12-18T22:06:00Z',
+    });
+    expect(distinctPartialFirst.totalCostUsd.exactUsd).toBe('2.510005');
+    expect(distinctCompleteFirst.totalCostUsd.exactUsd).toBe('2.510005');
+    expect(distinctPartialFirst.meterCoverage.status).toBe('complete');
+    expect(distinctCompleteFirst.meterCoverage.status).toBe('complete');
+
+    // Partial-only bucket never becomes complete
+    const partialOnly = priceLambdaObservations({
+      observations: [partialReq, completeDur],
+      catalog: PRICE_CATALOG_V1,
+      referenceUtc: '2026-12-18T22:06:00Z',
+    });
+    expect(partialOnly.meterCoverage.status).toBe('partial');
+    expect(partialOnly.meterCoverage.incompleteObservationIds).toEqual(['obs-req-1']);
+    expect(partialOnly.requestCostUsd.exactUsd).toBe('0.00');
+
+    // Conflicts between two completed samples remain visible and throw
+    const conflictingComplete = validRequestObservation({
+      observationId: 'obs-req-1',
+      sourceEventId: 'cw-req-1',
+      quantity: 99_999,
+    });
+    expect(() => deduplicateObservations([completeReq, conflictingComplete])).toThrow(
+      ContractValidationError,
+    );
+  });
+
+  it('deduplicates identical CloudWatch sweep buckets with distinct observation and source-event IDs while failing on conflicting values', () => {
+    const cwReq1 = validRequestObservation({
+      observationId: 'obs-cw-snapshot-a-req',
+      sourceEventId: 'cw-snapshot-a-req',
+      source: 'cloudwatch-sweep',
+      quantity: 50_000,
+    });
+    const cwDur1 = validRequestObservation({
+      observationId: 'obs-cw-snapshot-a-dur',
+      sourceEventId: 'cw-snapshot-a-dur',
+      source: 'cloudwatch-sweep',
+      meter: 'lambda-duration',
+      unit: 'ms',
+      quantity: 150_000_000,
+      dimensions: { architecture: 'x86_64', allocatedMemoryMb: 1024 },
+    });
+
+    const cwReq2 = validRequestObservation({
+      observationId: 'obs-cw-snapshot-b-req',
+      sourceEventId: 'cw-snapshot-b-req',
+      source: 'cloudwatch-sweep',
+      receivedAtUtc: '2026-12-18T22:06:10Z',
+      evidenceRefs: ['cw:Invocations:retry-b'],
+      quantity: 50_000,
+    });
+    const cwDur2 = validRequestObservation({
+      observationId: 'obs-cw-snapshot-b-dur',
+      sourceEventId: 'cw-snapshot-b-dur',
+      source: 'cloudwatch-sweep',
+      receivedAtUtc: '2026-12-18T22:06:10Z',
+      evidenceRefs: ['cw:Duration:retry-b'],
+      meter: 'lambda-duration',
+      unit: 'ms',
+      quantity: 150_000_000,
+      dimensions: { architecture: 'x86_64', allocatedMemoryMb: 1024 },
+    });
+
+    const priced = priceLambdaObservations({
+      observations: [cwReq1, cwDur1, cwReq2, cwDur2],
+      catalog: PRICE_CATALOG_V1,
+      referenceUtc: '2026-12-18T22:06:30Z',
+    });
+
+    expect(priced.deduplication.accepted).toHaveLength(2);
+    expect(priced.deduplication.duplicateCount).toBe(2);
+    expect(priced.deduplication.duplicateObservationIds).toEqual([
+      'obs-cw-snapshot-b-req',
+      'obs-cw-snapshot-b-dur',
+    ]);
+    expect(priced.totalCostUsd.exactUsd).toBe('2.510005');
+
+    // Differing values across distinct CloudWatch snapshot IDs for the same scoped bucket must still fail
+    const conflictingCwReq2 = {
+      ...cwReq2,
+      quantity: 55_000,
+    };
+    expect(() =>
+      priceLambdaObservations({
+        observations: [cwReq1, cwDur1, conflictingCwReq2, cwDur2],
+        catalog: PRICE_CATALOG_V1,
+        referenceUtc: '2026-12-18T22:06:30Z',
+      }),
+    ).toThrow(ContractValidationError);
+  });
 });

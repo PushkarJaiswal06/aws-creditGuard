@@ -9,6 +9,7 @@ import {
   parseIncident,
   parsePriceCatalog,
   parseProposal,
+  parseTelemetryCoverage,
   parseWithBoundary,
   parseWorkloadIntent,
   type BaselineComparison,
@@ -16,8 +17,11 @@ import {
   type Freshness,
   type Incident,
   type IncidentStatus,
+  type LambdaMeter,
   type LambdaUsageObservation,
+  type MeterCoverageSummary,
   type Proposal,
+  type TelemetryCoverage,
   type UtcInterval,
   type WaitingWorkImpact,
   type WorkloadIntent,
@@ -38,6 +42,7 @@ import {
   type RationalUsd,
 } from './money.js';
 import {
+  collectCollectionCoverageIssues,
   evaluateFreshness,
   findEffectiveRate,
   priceLambdaObservations,
@@ -263,6 +268,8 @@ export interface EvaluateSpikeParams {
   readonly intent: unknown;
   readonly catalog: unknown;
   readonly referenceUtc: string;
+  readonly collectionCoverage?: unknown;
+  readonly additionalEvidence?: readonly unknown[];
   readonly horizonHours?: number;
   readonly maxObservationAgeSeconds?: number;
   readonly policyVersion?: string;
@@ -284,6 +291,42 @@ export function evaluateLambdaSpikeScenario(params: EvaluateSpikeParams): SpikeE
   const proposalTtlSeconds = params.proposalTtlSeconds ?? 1800;
   const detectorVersion = params.detectorVersion ?? DETECTOR_VERSION_V1;
   const sha256 = params.sha256 ?? defaultSha256Hex;
+
+  const collectionCoverage: TelemetryCoverage | null =
+    params.collectionCoverage !== undefined
+      ? parseTelemetryCoverage(params.collectionCoverage)
+      : null;
+
+  if (
+    collectionCoverage !== null &&
+    (collectionCoverage.accountAlias !== intent.accountAlias ||
+      collectionCoverage.region !== intent.region ||
+      collectionCoverage.resourceId !== intent.resourceId)
+  ) {
+    throw new ContractValidationError(
+      'INVALID_CONTRACT',
+      'ScopeMismatch',
+      `TelemetryCoverage scope (${collectionCoverage.accountAlias}/${collectionCoverage.region}/${collectionCoverage.resourceId}) does not match WorkloadIntent (${intent.accountAlias}/${intent.region}/${intent.resourceId})`,
+      [{ path: 'collectionCoverage.resourceId', message: 'TelemetryCoverage scope must match workload intent scope' }],
+    );
+  }
+
+  const parsedAdditionalEvidence: Evidence[] = (params.additionalEvidence ?? []).map((ev) => {
+    const parsed = parseEvidence(ev);
+    if (
+      parsed.accountAlias !== intent.accountAlias ||
+      parsed.region !== intent.region ||
+      parsed.resourceId !== intent.resourceId
+    ) {
+      throw new ContractValidationError(
+        'INVALID_CONTRACT',
+        'ScopeMismatch',
+        `Evidence '${parsed.evidenceId}' scope does not match WorkloadIntent`,
+        [{ path: 'additionalEvidence', message: 'Evidence scope must match workload intent scope' }],
+      );
+    }
+    return parsed;
+  });
 
   const pricing = priceLambdaObservations({
     observations: params.observations,
@@ -308,7 +351,33 @@ export function evaluateLambdaSpikeScenario(params: EvaluateSpikeParams): SpikeE
   }
 
   const accepted = pricing.deduplication.accepted;
-  const intervalList = accepted.map((o) => o.interval);
+  const partialBucketKeys = new Set(
+    pricing.meterCoverage.partialBuckets.map(
+      (b) => `${b.interval.startUtc}::${b.interval.endUtc}`,
+    ),
+  );
+  const completeLines = pricing.lines.filter(
+    (line) =>
+      !line.isIncomplete &&
+      !partialBucketKeys.has(
+        `${line.observation.interval.startUtc}::${line.observation.interval.endUtc}`,
+      ),
+  );
+  const completeAccepted = completeLines.map((line) => line.observation);
+
+  let completeTotalCostRational = ZERO_USD;
+  let completeTotalRequests = 0;
+  let completeTotalDurationMs = 0;
+  for (const line of completeLines) {
+    completeTotalCostRational = addRational(completeTotalCostRational, line.costRational);
+    if (line.observation.meter === 'lambda-requests') {
+      completeTotalRequests += line.observation.quantity;
+    } else if (line.observation.unit === 'ms') {
+      completeTotalDurationMs += line.observation.quantity;
+    }
+  }
+
+  const intervalList = completeAccepted.map((o) => o.interval);
   const unionDurationMs = mergeIntervalsDurationMs(intervalList);
 
   const firstObservedUtc =
@@ -331,7 +400,7 @@ export function evaluateLambdaSpikeScenario(params: EvaluateSpikeParams): SpikeE
 
   const observedHourlyCostRational =
     unionDurationMs > 0
-      ? divRational(pricing.totalCostRational, observedHoursRational)
+      ? divRational(completeTotalCostRational, observedHoursRational)
       : ZERO_USD;
 
   const baselineHourlyCostRational = rationalFromDecimal(intent.baseline.expectedHourlyCostUsd);
@@ -346,7 +415,7 @@ export function evaluateLambdaSpikeScenario(params: EvaluateSpikeParams): SpikeE
 
   const observedRequestsPerHour =
     unionDurationMs > 0
-      ? Math.round((pricing.totalRequests / (unionDurationMs / 3_600_000)) * 100) / 100
+      ? Math.round((completeTotalRequests / (unionDurationMs / 3_600_000)) * 100) / 100
       : 0;
 
   const requestMultiplierRational =
@@ -360,7 +429,7 @@ export function evaluateLambdaSpikeScenario(params: EvaluateSpikeParams): SpikeE
         : ZERO_USD;
 
   const exceedsSpikeThreshold =
-    accepted.length > 0 &&
+    completeAccepted.length > 0 &&
     compareRational(
       requestMultiplierRational,
       rationalFromNumber(intent.impactThreshold.minSpikeMultiplier),
@@ -387,11 +456,38 @@ export function evaluateLambdaSpikeScenario(params: EvaluateSpikeParams): SpikeE
   };
 
   // Build immutable Evidence v1 items inside the incident scope
-  const evidenceItems: Evidence[] = [];
+  const evidenceItems: Evidence[] = [...parsedAdditionalEvidence];
   const observationWindow: UtcInterval | null =
     accepted.length > 0 && Date.parse(firstObservedUtc) < Date.parse(lastObservedUtc)
       ? { startUtc: firstObservedUtc, endUtc: lastObservedUtc }
       : null;
+
+  const collectionIssues =
+    collectionCoverage !== null ? collectCollectionCoverageIssues(collectionCoverage) : [];
+
+  const effectiveMeterCoverage: MeterCoverageSummary =
+    collectionCoverage !== null
+      ? {
+          status:
+            pricing.meterCoverage.status !== 'complete'
+              ? pricing.meterCoverage.status
+              : collectionCoverage.meterCoverageStatus,
+          requiredMeters: collectionCoverage.requiredMeters,
+          observedMeters: collectionCoverage.observedMeters,
+          missingMeters: [
+            ...new Set<LambdaMeter>([
+              ...pricing.meterCoverage.missingMeters,
+              ...collectionCoverage.missingMeters,
+            ]),
+          ],
+          partialBuckets:
+            pricing.meterCoverage.partialBuckets.length >=
+            collectionCoverage.partialMeterBuckets.length
+              ? pricing.meterCoverage.partialBuckets
+              : collectionCoverage.partialMeterBuckets,
+          incompleteObservationIds: pricing.meterCoverage.incompleteObservationIds,
+        }
+      : pricing.meterCoverage;
 
   evidenceItems.push(
     parseEvidence({
@@ -586,8 +682,8 @@ export function evaluateLambdaSpikeScenario(params: EvaluateSpikeParams): SpikeE
   }
 
   const avgDurationMs =
-    pricing.totalRequests > 0 && pricing.totalDurationMs > 0
-      ? pricing.totalDurationMs / pricing.totalRequests
+    completeTotalRequests > 0 && completeTotalDurationMs > 0
+      ? completeTotalDurationMs / completeTotalRequests
       : 1000;
   const waitingWorkImpact = buildWaitingWorkImpact(intent, avgDurationMs);
 
@@ -648,6 +744,25 @@ export function evaluateLambdaSpikeScenario(params: EvaluateSpikeParams): SpikeE
         `Price coverage is ${pricing.coverageStatus}; missing prices: ${pricing.missingPrices.join(', ') || 'none'}.`,
       );
     }
+    if (effectiveMeterCoverage.status !== 'complete') {
+      const missingStr =
+        effectiveMeterCoverage.missingMeters.length > 0
+          ? `missing meters: ${effectiveMeterCoverage.missingMeters.join(', ')}`
+          : `${effectiveMeterCoverage.partialBuckets.length} partial bucket(s)`;
+      blockedReasons.push(
+        `Partial Lambda meter coverage (${missingStr}); incomplete observations excluded from proposals.`,
+      );
+    }
+    if (effectiveMeterCoverage.incompleteObservationIds.length > 0) {
+      blockedReasons.push(
+        `Incomplete observations excluded from proposal evaluation: ${effectiveMeterCoverage.incompleteObservationIds.join(', ')}.`,
+      );
+    }
+    for (const issue of collectionIssues) {
+      if (!blockedReasons.includes(issue)) {
+        blockedReasons.push(issue);
+      }
+    }
     if (configFreshness.status !== 'fresh') {
       blockedReasons.push(`Lambda configuration evidence is ${configFreshness.status}.`);
     }
@@ -672,7 +787,7 @@ export function evaluateLambdaSpikeScenario(params: EvaluateSpikeParams): SpikeE
     } else {
       status = 'awaiting-approval';
       cappedHourlyCostRational = estimateCappedHourlyCostRational({
-        observations: accepted,
+        observations: completeAccepted,
         pricing,
         catalogInput: catalog,
         capConcurrency: intent.proposedCapConcurrency,
@@ -774,6 +889,7 @@ export function evaluateLambdaSpikeScenario(params: EvaluateSpikeParams): SpikeE
     baselineComparison,
     evidenceIds: evidenceItems.map((e) => e.evidenceId),
     waitingWorkImpact,
+    meterCoverage: effectiveMeterCoverage,
     blockedReasons,
     explanation,
     isSynthetic: accepted.some((o) => o.isSynthetic) || accepted.length === 0,

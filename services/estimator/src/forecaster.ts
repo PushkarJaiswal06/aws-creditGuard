@@ -10,15 +10,18 @@ import {
   parseForecast,
   parseFunding,
   parsePriceCatalog,
+  parseTelemetryCoverage,
   parseWithBoundary,
   type CreditLot,
   type CreditLotProjection,
   type Forecast,
   type FreeFunding,
   type FreeRunwayForecast,
+  type LambdaMeter,
   type PaidExposureForecast,
   type PaidFunding,
   type ServiceId,
+  type TelemetryCoverage,
   type UtcInterval,
 } from '@credit-guard/contracts';
 import {
@@ -36,7 +39,12 @@ import {
   toMoney,
   type RationalUsd,
 } from './money.js';
-import { evaluateFreshness, priceLambdaObservations, type PricingBatchResult } from './prices.js';
+import {
+  collectCollectionCoverageIssues,
+  evaluateFreshness,
+  priceLambdaObservations,
+  type PricingBatchResult,
+} from './prices.js';
 import { DETECTOR_VERSION_V1 } from './detector.js';
 
 const MAX_SAFE_DATE_MS = 253_402_300_799_999; // 9999-12-31T23:59:59.999Z
@@ -58,6 +66,7 @@ export interface ForecastInputParams {
   readonly catalog: unknown;
   readonly referenceUtc: string;
   readonly horizon: UtcInterval;
+  readonly collectionCoverage?: unknown;
   readonly scenario?: 'baseline' | 'proposed-cap';
   readonly overrideHourlyBurnRational?: RationalUsd;
   readonly baselineCounterpartNetRational?: RationalUsd;
@@ -77,8 +86,7 @@ function sha256Short(payload: unknown): string {
   return createHash('sha256').update(canonicalJson(payload)).digest('hex').slice(0, 16);
 }
 
-function computeObservedHoursRational(pricing: PricingBatchResult): RationalUsd {
-  const intervals = pricing.deduplication.accepted.map((o) => o.interval);
+function computeObservedHoursRational(intervals: readonly UtcInterval[]): RationalUsd {
   if (intervals.length === 0) {
     return ZERO_USD;
   }
@@ -525,6 +533,14 @@ export function computeFundingForecast(params: ForecastInputParams): Forecast {
   const scenario = params.scenario ?? 'baseline';
   const detectorVersion = params.detectorVersion ?? DETECTOR_VERSION_V1;
   const maxObservationAgeSeconds = params.maxObservationAgeSeconds ?? 900;
+  const collectionCoverage: TelemetryCoverage | null =
+    params.collectionCoverage !== undefined
+      ? parseTelemetryCoverage(params.collectionCoverage)
+      : null;
+
+  if (collectionCoverage !== null && collectionCoverage.accountAlias !== funding.accountAlias) {
+    throw new Error('TelemetryCoverage and funding must belong to the same account');
+  }
 
   const pricing = priceLambdaObservations({
     observations: params.observations,
@@ -540,10 +556,36 @@ export function computeFundingForecast(params: ForecastInputParams): Forecast {
   if (observations.some(obs => obs.region !== observations[0]?.region)) {
     throw new Error('A regional forecast must contain a single region');
   }
-  const observedHours = computeObservedHoursRational(pricing);
+  if (
+    collectionCoverage !== null &&
+    observations.length > 0 &&
+    collectionCoverage.region !== observations[0]?.region
+  ) {
+    throw new Error('TelemetryCoverage region must match observation region');
+  }
+
+  const partialBucketKeys = new Set(
+    pricing.meterCoverage.partialBuckets.map(
+      (b) => `${b.interval.startUtc}::${b.interval.endUtc}`,
+    ),
+  );
+  const completeLines = pricing.lines.filter(
+    (line) =>
+      !line.isIncomplete &&
+      !partialBucketKeys.has(
+        `${line.observation.interval.startUtc}::${line.observation.interval.endUtc}`,
+      ),
+  );
+  let completeTotalCost = ZERO_USD;
+  for (const line of completeLines) {
+    completeTotalCost = addRational(completeTotalCost, line.costRational);
+  }
+  const observedHours = computeObservedHoursRational(
+    completeLines.map((line) => line.observation.interval),
+  );
   const observedLambdaHourlyBurn =
     compareRational(observedHours, ZERO_USD) > 0
-      ? divRational(pricing.totalCostRational, observedHours)
+      ? divRational(completeTotalCost, observedHours)
       : ZERO_USD;
   const effectiveLambdaHourlyBurn = params.overrideHourlyBurnRational ?? observedLambdaHourlyBurn;
 
@@ -554,9 +596,31 @@ export function computeFundingForecast(params: ForecastInputParams): Forecast {
   if (pricing.missingPrices.length > 0) {
     staleReasons.push(`Missing price rates: ${pricing.missingPrices.join(', ')}.`);
   }
+  if (pricing.meterCoverage.status !== 'complete') {
+    const missingStr =
+      pricing.meterCoverage.missingMeters.length > 0
+        ? `missing ${pricing.meterCoverage.missingMeters.join(', ')}`
+        : `${pricing.meterCoverage.partialBuckets.length} partial bucket(s)`;
+    staleReasons.push(`Partial Lambda meter coverage (${missingStr}).`);
+  }
+  if (pricing.meterCoverage.incompleteObservationIds.length > 0) {
+    staleReasons.push(
+      `${pricing.meterCoverage.incompleteObservationIds.length} incomplete observation(s) excluded from burn extrapolation.`,
+    );
+  }
+  const collectionIssues =
+    collectionCoverage !== null ? collectCollectionCoverageIssues(collectionCoverage) : [];
+  for (const issue of collectionIssues) {
+    if (!staleReasons.includes(issue)) {
+      staleReasons.push(issue);
+    }
+  }
 
   const coverageIncomplete =
-    pricing.coverageStatus !== 'complete' || pricing.telemetryFreshness.status !== 'fresh';
+    pricing.coverageStatus !== 'complete' ||
+    pricing.telemetryFreshness.status !== 'fresh' ||
+    pricing.meterCoverage.status !== 'complete' ||
+    collectionIssues.length > 0;
 
   const horizonHours: RationalUsd = {
     num: BigInt(Date.parse(horizon.endUtc) - Date.parse(horizon.startUtc)),
@@ -564,7 +628,8 @@ export function computeFundingForecast(params: ForecastInputParams): Forecast {
   };
 
   const resourceIds = [...new Set(pricing.deduplication.accepted.map((o) => o.resourceId))].sort();
-  const region = pricing.deduplication.accepted[0]?.region ?? 'us-east-1';
+  const region =
+    pricing.deduplication.accepted[0]?.region ?? collectionCoverage?.region ?? 'us-east-1';
   const servicesSet = new Set<ServiceId>(['aws-lambda']);
   for (const extra of additionalUsage) {
     servicesSet.add(extra.service);
@@ -627,6 +692,17 @@ export function computeFundingForecast(params: ForecastInputParams): Forecast {
     );
   }
 
+  const effectiveMeterCoverageStatus =
+    pricing.meterCoverage.status !== 'complete'
+      ? pricing.meterCoverage.status
+      : (collectionCoverage?.meterCoverageStatus ?? pricing.meterCoverage.status);
+  const effectiveMissingMeters = [
+    ...new Set<LambdaMeter>([
+      ...pricing.meterCoverage.missingMeters,
+      ...(collectionCoverage?.missingMeters ?? []),
+    ]),
+  ];
+
   const coverageStatus =
     staleReasons.length > 0 && pricing.coverageStatus === 'complete'
       ? 'partial'
@@ -648,7 +724,9 @@ export function computeFundingForecast(params: ForecastInputParams): Forecast {
     scenario,
     priceVersion: catalog.priceVersion,
     detectorVersion,
-    isSynthetic: pricing.deduplication.accepted.some((o) => o.isSynthetic) || funding.source === 'synthetic-fixture',
+    isSynthetic:
+      pricing.deduplication.accepted.some((o) => o.isSynthetic) ||
+      funding.source === 'synthetic-fixture',
     scope: {
       accountAlias: funding.accountAlias,
       region,
@@ -664,10 +742,12 @@ export function computeFundingForecast(params: ForecastInputParams): Forecast {
     coverage: {
       status: coverageStatus,
       freshObservationCount:
-        pricing.telemetryFreshness.status === 'fresh' ? pricing.deduplication.accepted.length : 0,
+        pricing.telemetryFreshness.status === 'fresh' ? completeLines.length : 0,
       staleReasons,
       missingPrices: [...pricing.missingPrices],
       unpricedObservationIds: [...pricing.unpricedObservationIds],
+      meterCoverageStatus: effectiveMeterCoverageStatus,
+      missingMeters: effectiveMissingMeters,
     },
     estimatedHourlyBurnUsd: toMoney(totalHourlyBurn),
     projectedHorizonGrossUsd: toMoney(projectedHorizonGross),
