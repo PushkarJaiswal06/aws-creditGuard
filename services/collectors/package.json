@@ -15,6 +15,9 @@
     "build": "tsc -b"
   },
   "dependencies": {
+    "@aws-sdk/client-cloudwatch": "3.1192.0",
+    "@aws-sdk/client-lambda": "3.1192.0",
+    "@aws-sdk/client-sts": "3.1192.0",
     "@credit-guard/contracts": "workspace:*",
     "zod": "^3.24.2"
   },
