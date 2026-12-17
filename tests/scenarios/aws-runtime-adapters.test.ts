@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { ContractValidationError, SCHEMA_VERSION_V1 } from '@credit-guard/contracts';
 import {
@@ -524,5 +525,229 @@ describe('AWS SDK v3 read-only runtime adapters and STS credential binding (C-01
         expectedAwsAccountId: '111122223333',
       }),
     ).rejects.toThrow(ContractValidationError);
+  });
+
+  it('rejects frozen client config with rotating provider (A, A, B) before any read dispatch', async () => {
+    let credCalls = 0;
+    let cwSendCalls = 0;
+    let lambdaSendCalls = 0;
+    const sequence = [
+      { accessKeyId: 'AKIA_SEQ_A', secretAccessKey: 'secA' },
+      { accessKeyId: 'AKIA_SEQ_A', secretAccessKey: 'secA' },
+      { accessKeyId: 'AKIA_SEQ_B_UNVERIFIED', secretAccessKey: 'secB' },
+    ];
+    const provider = async () => {
+      const idx = Math.min(credCalls, sequence.length - 1);
+      credCalls += 1;
+      return sequence[idx]!;
+    };
+
+    const frozenCwClient = {
+      config: Object.freeze({
+        region: async () => 'us-east-1',
+        credentials: provider,
+      }),
+      async send() {
+        cwSendCalls += 1;
+        return { MetricDataResults: [] };
+      },
+    } as unknown as CloudWatchClient;
+
+    const frozenLambdaClient = {
+      config: Object.freeze({
+        region: async () => 'us-east-1',
+        credentials: provider,
+      }),
+      async send() {
+        lambdaSendCalls += 1;
+        return {};
+      },
+    } as unknown as LambdaClient;
+
+    const scoped = createScopedAwsReadOnlyClients({
+      accountAlias: 'winter-fest-demo',
+      region: 'us-east-1',
+      expectedAwsAccountId: '111122223333',
+      cloudWatchSdkClient: frozenCwClient,
+      lambdaSdkClient: frozenLambdaClient,
+      stsClientFactory: () => ({
+        async getCallerIdentity() {
+          return { Account: '111122223333' };
+        },
+      }),
+    });
+
+    await expect(
+      collectLambdaCloudWatchUsage({
+        client: scoped.cloudWatchClient,
+        target: collectorTarget,
+        queryWindow,
+        collectedAtUtc: refUtc,
+      }),
+    ).rejects.toThrow(ContractValidationError);
+    expect(cwSendCalls).toBe(0);
+    expect(credCalls).toBe(1);
+
+    await expect(
+      collectLambdaConfiguration({
+        client: scoped.lambdaConfigClient,
+        accountAlias: 'winter-fest-demo',
+        region: 'us-east-1',
+        functionName: WINTER_FEST_REHEARSAL_TARGET.functionName,
+        resourceId: REHEARSAL_LAMBDA_ID,
+        collectedAtUtc: refUtc,
+        expectedAwsAccountId: '111122223333',
+      }),
+    ).rejects.toThrow(ContractValidationError);
+    expect(lambdaSendCalls).toBe(0);
+  });
+
+  it('exercises real AWS SDK CloudWatchClient and LambdaClient against fake local transport to verify SigV4 signing identity during rotation', async () => {
+    const capturedAuthHeaders: string[] = [];
+    const capturedTokens: Array<string | undefined> = [];
+    let aFetchCount = 0;
+
+    // Provider returns valid temporary creds A during initial resolution (calls 1..2 inside SDK
+    // memoize when <300s from expiry), then rotates to foreign B on every subsequent invocation.
+    const realRotatingProvider = async () => {
+      aFetchCount += 1;
+      if (aFetchCount <= 2) {
+        return {
+          accessKeyId: 'AKIA_REAL_SYNTH_A',
+          secretAccessKey: 'synthSecretA00000000000000000000000000000',
+          sessionToken: 'synth-token-A',
+          expiration: new Date(Date.now() + 60_000),
+        };
+      }
+      return {
+        accessKeyId: 'AKIA_REAL_SYNTH_B_FOREIGN',
+        secretAccessKey: 'synthSecretB00000000000000000000000000000',
+        sessionToken: 'synth-token-B',
+        expiration: new Date(Date.now() + 600_000),
+      };
+    };
+
+    const fakeHttpTransport = {
+      handle: async (request: { readonly headers: Record<string, string> }) => {
+        capturedAuthHeaders.push(request.headers['authorization'] ?? '');
+        capturedTokens.push(request.headers['x-amz-security-token']);
+        const payload = JSON.stringify({ MetricDataResults: [] });
+        const bytes = Buffer.from(payload, 'utf8');
+        return {
+          response: {
+            statusCode: 200,
+            headers: { 'content-type': 'application/x-amz-json-1.0' },
+            body: new ReadableStream({
+              start(controller) {
+                controller.enqueue(bytes);
+                controller.close();
+              },
+            }),
+          },
+        };
+      },
+    };
+
+    const realCwClient = new CloudWatchClient({
+      region: 'us-east-1',
+      credentials: realRotatingProvider,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      requestHandler: fakeHttpTransport as any,
+    });
+
+    const realLambdaTransport = {
+      handle: async (request: { readonly headers: Record<string, string>; readonly path: string }) => {
+        capturedAuthHeaders.push(request.headers['authorization'] ?? '');
+        capturedTokens.push(request.headers['x-amz-security-token']);
+        const isConcurrency = request.path.includes('/concurrency');
+        const payload = isConcurrency
+          ? JSON.stringify({ ReservedConcurrentExecutions: 25 })
+          : JSON.stringify({
+              FunctionName: WINTER_FEST_REHEARSAL_TARGET.functionName,
+              FunctionArn: `arn:aws:lambda:us-east-1:111122223333:function:${WINTER_FEST_REHEARSAL_TARGET.functionName}`,
+              MemorySize: 1024,
+              Architectures: ['arm64'],
+              RevisionId: 'rev-real-transport-1',
+              LastModified: '2026-12-18T17:00:00.000+0000',
+            });
+        const bytes = Buffer.from(payload, 'utf8');
+        return {
+          response: {
+            statusCode: 200,
+            headers: { 'content-type': 'application/json' },
+            body: new ReadableStream({
+              start(controller) {
+                controller.enqueue(bytes);
+                controller.close();
+              },
+            }),
+          },
+        };
+      },
+    };
+
+    const realLambdaClient = new LambdaClient({
+      region: 'us-east-1',
+      credentials: async () => ({
+        accessKeyId: 'AKIA_REAL_SYNTH_A',
+        secretAccessKey: 'synthSecretA00000000000000000000000000000',
+        sessionToken: 'synth-token-A',
+      }),
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      requestHandler: realLambdaTransport as any,
+    });
+
+    const scoped = createScopedAwsReadOnlyClients({
+      accountAlias: 'winter-fest-demo',
+      region: 'us-east-1',
+      expectedAwsAccountId: '111122223333',
+      cloudWatchSdkClient: realCwClient,
+      lambdaSdkClient: realLambdaClient,
+      stsClientFactory: ({ credentials }) => ({
+        async getCallerIdentity() {
+          const c = await credentials();
+          return {
+            Account: c.accessKeyId === 'AKIA_REAL_SYNTH_A' ? '111122223333' : '999988887777',
+          };
+        },
+      }),
+    });
+
+    // 1. On the rotating CloudWatchClient: initial call resolves A, pins A during send() so
+    // SigV4 signs strictly with A even though original provider would rotate to B on next read.
+    await scoped.cloudWatchClient.getMetricData({
+      MetricDataQueries: [],
+      StartTime: new Date(queryWindow.startUtc),
+      EndTime: new Date(queryWindow.endUtc),
+    });
+    await scoped.lambdaConfigClient.getFunctionConfiguration({
+      FunctionName: WINTER_FEST_REHEARSAL_TARGET.functionName,
+    });
+
+    // 2. Subsequent call on the SAME CloudWatchClient picks up rotation to foreign B -> re-runs STS
+    // and rejects BEFORE dispatching to fakeHttpTransport (capturedAuthHeaders stays length 2).
+    let rotErr: unknown;
+    try {
+      await scoped.cloudWatchClient.getMetricData({
+        MetricDataQueries: [],
+        StartTime: new Date(queryWindow.startUtc),
+        EndTime: new Date(queryWindow.endUtc),
+      });
+    } catch (err) {
+      rotErr = err;
+    }
+    expect(rotErr).toBeInstanceOf(ContractValidationError);
+    expect((rotErr as Error).message).not.toContain('AKIA_REAL_SYNTH_B_FOREIGN');
+    expect((rotErr as Error).message).not.toContain('synthSecretB');
+
+    // SigV4 Authorization headers must be signed strictly with AKIA_REAL_SYNTH_A across all dispatches
+    expect(capturedAuthHeaders).toHaveLength(2);
+    for (const header of capturedAuthHeaders) {
+      expect(header).toContain('Credential=AKIA_REAL_SYNTH_A/');
+    }
+    expect(capturedTokens).toEqual(['synth-token-A', 'synth-token-A']);
+
+    // Sanity helper reference (unused in pure STS check)
+    expect(createHash('sha256').update('ok').digest('hex')).toHaveLength(64);
   });
 });

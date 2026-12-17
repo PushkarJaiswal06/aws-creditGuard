@@ -349,30 +349,61 @@ function createSdkScopeExecutor<TSdkClient extends { readonly config: Record<str
 
       // Pin the verified credential object during dispatch so a rotating provider
       // cannot silently refresh to unverified credentials between STS and the read call.
+      // Fail closed before dispatch if verified credentials cannot be bound.
       const configRecord = params.sdkClient.config;
-      if (isPropertyAssignable(configRecord, 'credentials')) {
-        configRecord.credentials = async () => credentials;
-        try {
-          return await operation();
-        } finally {
-          configRecord.credentials = originalProvider;
-        }
-      }
-
-      const secondCheck = await resolveSdkCredentials(
-        params.sdkClient,
-        params.clientName,
-        params.expectedAwsAccountId,
-      );
-      if (secondCheck.digest !== digest) {
+      if (!isPropertyAssignable(configRecord, 'credentials')) {
         throw new ContractValidationError(
           'INVALID_CONTRACT',
           'ScopeMismatch',
-          `${params.clientName} rotated credentials between STS verification and read dispatch`,
-          [{ path: 'credentials', message: 'Credential rotation on non-pinnable client config' }],
+          `${params.clientName} config.credentials is read-only/frozen; verified credentials cannot be bound before dispatch`,
+          [
+            {
+              path: 'credentials',
+              message: 'Verified credentials cannot be bound onto non-writable client config',
+            },
+          ],
         );
       }
-      return await operation();
+
+      let boundInvoked = false;
+      const pinnedProvider = async () => {
+        boundInvoked = true;
+        return credentials;
+      };
+      try {
+        configRecord.credentials = pinnedProvider;
+      } catch {
+        throw new ContractValidationError(
+          'INVALID_CONTRACT',
+          'ScopeMismatch',
+          `${params.clientName} config.credentials rejected credential binding before dispatch`,
+          [{ path: 'credentials', message: 'Client config rejected credential pinning' }],
+        );
+      }
+
+      try {
+        const boundCheck = await resolveSdkCredentials(
+          params.sdkClient,
+          params.clientName,
+          params.expectedAwsAccountId,
+        );
+        if (!boundInvoked || boundCheck.digest !== digest) {
+          throw new ContractValidationError(
+            'INVALID_CONTRACT',
+            'ScopeMismatch',
+            `${params.clientName} failed to bind verified credentials onto client config`,
+            [
+              {
+                path: 'credentials',
+                message: 'Verified credentials did not remain bound after assignment',
+              },
+            ],
+          );
+        }
+        return await operation();
+      } finally {
+        configRecord.credentials = originalProvider;
+      }
     });
   };
 }

@@ -49,6 +49,7 @@ export const EvidenceSchema = z
       'collector-sweep',
       'ec2-lifecycle',
       'ec2-inventory',
+      'ec2-activity',
     ]),
     sourceObservationIds: z.array(NonEmptyIdSchema),
     summary: z.string().min(1),

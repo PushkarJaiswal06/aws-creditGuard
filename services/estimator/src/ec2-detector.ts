@@ -6,6 +6,7 @@ import {
   canonicalJson,
   canonicalizeEc2ProposalForDigest,
   evaluateFreshness,
+  parseEc2ActivitySnapshot,
   parseEc2IncidentAssessment,
   parseEc2InventoryItem,
   parseEc2LifecycleObservation,
@@ -15,6 +16,7 @@ import {
   parseWithBoundary,
   type CoverageStatus,
   type CreatorAttribution,
+  type Ec2ActivitySnapshot,
   type Ec2IncidentAssessment,
   type Ec2InventoryItem,
   type Ec2LifecycleObservation,
@@ -197,6 +199,7 @@ function findEc2Rate(
 interface BuiltEc2InventoryWithRationals {
   readonly item: Ec2InventoryItem;
   readonly latestEventAtUtc: string;
+  readonly runningSinceUtc: string | null;
   readonly totalRunningRational: RationalUsd;
   readonly residualStoppedRational: RationalUsd;
 }
@@ -283,6 +286,17 @@ function buildPricedEc2InventoryWithRationals(params: {
   const first = deduped[0]!;
   const latest = deduped[deduped.length - 1]!;
   const specs = latest.instanceSpecs;
+
+  let runningSinceUtc: string | null = null;
+  for (const obs of deduped) {
+    if (obs.state === 'running') {
+      if (runningSinceUtc === null) {
+        runningSinceUtc = obs.eventAtUtc;
+      }
+    } else {
+      runningSinceUtc = null;
+    }
+  }
 
   const eventMs = Date.parse(first.eventAtUtc);
   const receivedMs = Date.parse(first.receivedAtUtc);
@@ -460,6 +474,7 @@ function buildPricedEc2InventoryWithRationals(params: {
     totalRunningRational: totalRunningHourly,
     residualStoppedRational: residualStoppedHourly,
     latestEventAtUtc: latest.eventAtUtc,
+    runningSinceUtc,
   };
 }
 
@@ -506,6 +521,12 @@ function findProtectedTagMatches(
   return [...matched].sort();
 }
 
+export const DEFAULT_EC2_MIN_RUNNING_AGE_SECONDS = 1800;
+export const DEFAULT_EC2_MAX_IDLE_CPU_PERCENT = 5;
+export const DEFAULT_EC2_MAX_IDLE_NETWORK_BYTES_PER_HOUR = 1_048_576;
+export const DEFAULT_EC2_MIN_ACTIVITY_SAMPLES = 3;
+export const DEFAULT_EC2_MAX_ACTIVITY_AGE_SECONDS = 900;
+
 export interface EvaluateEc2IncidentParams {
   readonly observations: readonly unknown[];
   readonly intent: unknown;
@@ -514,6 +535,12 @@ export interface EvaluateEc2IncidentParams {
   readonly catalog?: unknown;
   readonly priorDuplicatesCollapsed?: number;
   readonly additionalEvidence?: readonly unknown[];
+  readonly activitySnapshot?: unknown;
+  readonly minRunningAgeSeconds?: number;
+  readonly maxCpuPercentForIdle?: number;
+  readonly maxNetworkBytesPerHourForIdle?: number;
+  readonly minActivitySamples?: number;
+  readonly maxActivityAgeSeconds?: number;
   readonly horizonHours?: number;
   readonly policyVersion?: string;
   readonly proposalTtlSeconds?: number;
@@ -537,9 +564,145 @@ export function evaluateEc2CreationIncident(
   const policyVersion = params.policyVersion ?? DEFAULT_POLICY_VERSION;
   const proposalTtlSeconds = params.proposalTtlSeconds ?? 1800;
   const maxObservationAgeSeconds = params.maxObservationAgeSeconds ?? 86_400;
+
+  // Reject invalid caller numeric overrides explicitly even if intent.idlePolicy is present.
+  if (
+    params.priorDuplicatesCollapsed !== undefined &&
+    (!Number.isInteger(params.priorDuplicatesCollapsed) || params.priorDuplicatesCollapsed < 0)
+  ) {
+    throw new ContractValidationError(
+      'INVALID_CONTRACT',
+      'EvaluateEc2IncidentParams',
+      'priorDuplicatesCollapsed must be a non-negative integer',
+      [{ path: 'priorDuplicatesCollapsed', message: 'Expected non-negative integer' }],
+    );
+  }
+  if (
+    params.minRunningAgeSeconds !== undefined &&
+    (!Number.isInteger(params.minRunningAgeSeconds) || params.minRunningAgeSeconds < 0)
+  ) {
+    throw new ContractValidationError(
+      'INVALID_CONTRACT',
+      'EvaluateEc2IncidentParams',
+      'minRunningAgeSeconds must be a non-negative integer',
+      [{ path: 'minRunningAgeSeconds', message: 'Expected non-negative integer' }],
+    );
+  }
+  if (
+    params.maxCpuPercentForIdle !== undefined &&
+    (!Number.isFinite(params.maxCpuPercentForIdle) ||
+      params.maxCpuPercentForIdle < 0 ||
+      params.maxCpuPercentForIdle > 100)
+  ) {
+    throw new ContractValidationError(
+      'INVALID_CONTRACT',
+      'EvaluateEc2IncidentParams',
+      'maxCpuPercentForIdle must be a finite percentage in [0, 100]',
+      [{ path: 'maxCpuPercentForIdle', message: 'Expected finite number in [0, 100]' }],
+    );
+  }
+  if (
+    params.maxNetworkBytesPerHourForIdle !== undefined &&
+    (!Number.isFinite(params.maxNetworkBytesPerHourForIdle) ||
+      params.maxNetworkBytesPerHourForIdle < 0)
+  ) {
+    throw new ContractValidationError(
+      'INVALID_CONTRACT',
+      'EvaluateEc2IncidentParams',
+      'maxNetworkBytesPerHourForIdle must be a finite non-negative number',
+      [{ path: 'maxNetworkBytesPerHourForIdle', message: 'Expected finite non-negative number' }],
+    );
+  }
+  if (
+    params.minActivitySamples !== undefined &&
+    (!Number.isInteger(params.minActivitySamples) || params.minActivitySamples < 1)
+  ) {
+    throw new ContractValidationError(
+      'INVALID_CONTRACT',
+      'EvaluateEc2IncidentParams',
+      'minActivitySamples must be a positive integer',
+      [{ path: 'minActivitySamples', message: 'Expected positive integer' }],
+    );
+  }
+  if (
+    params.maxActivityAgeSeconds !== undefined &&
+    (!Number.isInteger(params.maxActivityAgeSeconds) || params.maxActivityAgeSeconds < 1)
+  ) {
+    throw new ContractValidationError(
+      'INVALID_CONTRACT',
+      'EvaluateEc2IncidentParams',
+      'maxActivityAgeSeconds must be a positive integer',
+      [{ path: 'maxActivityAgeSeconds', message: 'Expected positive integer' }],
+    );
+  }
+
+  const minRunningAgeSeconds =
+    intent.idlePolicy?.minRunningAgeSeconds ??
+    params.minRunningAgeSeconds ??
+    DEFAULT_EC2_MIN_RUNNING_AGE_SECONDS;
+  const maxCpuPercentForIdle =
+    intent.idlePolicy?.maxCpuPercentForIdle ??
+    params.maxCpuPercentForIdle ??
+    DEFAULT_EC2_MAX_IDLE_CPU_PERCENT;
+  const maxNetworkBytesPerHourForIdle =
+    intent.idlePolicy?.maxNetworkBytesPerHourForIdle ??
+    params.maxNetworkBytesPerHourForIdle ??
+    DEFAULT_EC2_MAX_IDLE_NETWORK_BYTES_PER_HOUR;
+  const minActivitySamples =
+    intent.idlePolicy?.minActivitySamples ??
+    params.minActivitySamples ??
+    DEFAULT_EC2_MIN_ACTIVITY_SAMPLES;
+  const trustedActivityAgeSeconds =
+    intent.idlePolicy?.maxActivityAgeSeconds ??
+    params.maxActivityAgeSeconds ??
+    DEFAULT_EC2_MAX_ACTIVITY_AGE_SECONDS;
   const detectorVersion = params.detectorVersion ?? EC2_DETECTOR_VERSION_V1;
   const sha256 = params.sha256 ?? defaultSha256Hex;
 
+  if (!Number.isInteger(minRunningAgeSeconds) || minRunningAgeSeconds < 0) {
+    throw new ContractValidationError(
+      'INVALID_CONTRACT',
+      'EvaluateEc2IncidentParams',
+      'minRunningAgeSeconds must be a non-negative integer',
+      [{ path: 'minRunningAgeSeconds', message: 'Expected non-negative integer' }],
+    );
+  }
+  if (
+    !Number.isFinite(maxCpuPercentForIdle) ||
+    maxCpuPercentForIdle < 0 ||
+    maxCpuPercentForIdle > 100
+  ) {
+    throw new ContractValidationError(
+      'INVALID_CONTRACT',
+      'EvaluateEc2IncidentParams',
+      'maxCpuPercentForIdle must be a finite percentage in [0, 100]',
+      [{ path: 'maxCpuPercentForIdle', message: 'Expected finite number in [0, 100]' }],
+    );
+  }
+  if (!Number.isFinite(maxNetworkBytesPerHourForIdle) || maxNetworkBytesPerHourForIdle < 0) {
+    throw new ContractValidationError(
+      'INVALID_CONTRACT',
+      'EvaluateEc2IncidentParams',
+      'maxNetworkBytesPerHourForIdle must be a finite non-negative number',
+      [{ path: 'maxNetworkBytesPerHourForIdle', message: 'Expected finite non-negative number' }],
+    );
+  }
+  if (!Number.isInteger(minActivitySamples) || minActivitySamples < 1) {
+    throw new ContractValidationError(
+      'INVALID_CONTRACT',
+      'EvaluateEc2IncidentParams',
+      'minActivitySamples must be a positive integer',
+      [{ path: 'minActivitySamples', message: 'Expected positive integer' }],
+    );
+  }
+  if (!Number.isInteger(trustedActivityAgeSeconds) || trustedActivityAgeSeconds < 1) {
+    throw new ContractValidationError(
+      'INVALID_CONTRACT',
+      'EvaluateEc2IncidentParams',
+      'trustedActivityAgeSeconds must be a positive integer',
+      [{ path: 'maxActivityAgeSeconds', message: 'Expected positive integer' }],
+    );
+  }
   if (!Number.isFinite(horizonHours) || horizonHours <= 0) {
     throw new ContractValidationError(
       'INVALID_CONTRACT',
@@ -586,7 +749,11 @@ export function evaluateEc2CreationIncident(
     );
   }
 
+  const refMs = Date.parse(referenceUtc);
   const parsedAdditional = (params.additionalEvidence ?? []).map((ev) => parseEvidence(ev));
+  const evidenceItems: Evidence[] = [];
+  const staleOrInconsistentReasons: string[] = [];
+
   for (const ev of parsedAdditional) {
     if (
       ev.accountAlias !== intent.accountAlias ||
@@ -600,8 +767,35 @@ export function evaluateEc2CreationIncident(
         [{ path: 'additionalEvidence', message: 'Additional evidence must match EC2 incident scope' }],
       );
     }
+
+    // Recompute freshness at decision time against referenceUtc so aged collector
+    // evidence cannot masquerade as fresh via stale collection-time status.
+    const recomputedFreshness = evaluateFreshness(
+      ev.freshness.observedAtUtc,
+      referenceUtc,
+      Math.min(ev.freshness.maxAgeSeconds, maxObservationAgeSeconds),
+    );
+    const effectiveFreshness =
+      ev.freshness.status !== 'fresh' ? ev.freshness : recomputedFreshness;
+
+    if (effectiveFreshness.status !== 'fresh') {
+      staleOrInconsistentReasons.push(
+        `EC2 evidence '${ev.evidenceId}' is ${effectiveFreshness.status} at decision time (${referenceUtc}).`,
+      );
+    } else if (
+      (effectiveFreshness.observedAtUtc !== null &&
+        Date.parse(effectiveFreshness.observedAtUtc) > refMs) ||
+      Date.parse(ev.freshness.evaluatedAtUtc) > refMs
+    ) {
+      staleOrInconsistentReasons.push(
+        `EC2 evidence '${ev.evidenceId}' contains future timestamps relative to referenceUtc (${referenceUtc}).`,
+      );
+    }
+
+    // Keep source collector evidence immutable under its original ID while enforcing
+    // decision-time freshness in memory against referenceUtc.
+    evidenceItems.push(ev);
   }
-  const evidenceItems: Evidence[] = [...parsedAdditional];
 
   const inventoryFreshness = evaluateFreshness(
     builtInventory.latestEventAtUtc,
@@ -619,6 +813,8 @@ export function evaluateEc2CreationIncident(
           currentState: inventoryItem.currentState,
           totalHourlyRunningUsd: inventoryItem.totalHourlyRunningUsd.exactUsd,
           missingPrices: inventoryItem.missingPrices,
+          referenceUtc,
+          freshness: inventoryFreshness,
         },
         sha256,
       ),
@@ -636,8 +832,6 @@ export function evaluateEc2CreationIncident(
     }),
   );
 
-  const refMs = Date.parse(referenceUtc);
-  const staleOrInconsistentReasons: string[] = [];
   if (Date.parse(inventoryItem.inventoryRecordedAtUtc) > refMs) {
     staleOrInconsistentReasons.push(
       `EC2 inventory timestamp (${inventoryItem.inventoryRecordedAtUtc}) is in the future relative to referenceUtc (${referenceUtc}).`,
@@ -651,19 +845,124 @@ export function evaluateEc2CreationIncident(
         : `EC2 lifecycle evidence is ${inventoryFreshness.status} (age ${String(inventoryFreshness.ageSeconds)}s > max ${inventoryFreshness.maxAgeSeconds}s).`,
     );
   }
-  for (const ev of parsedAdditional) {
-    if (ev.freshness.status !== 'fresh') {
-      staleOrInconsistentReasons.push(
-        `EC2 evidence '${ev.evidenceId}' freshness status is '${ev.freshness.status}'.`,
-      );
-    } else if (
-      (ev.freshness.observedAtUtc !== null && Date.parse(ev.freshness.observedAtUtc) > refMs) ||
-      Date.parse(ev.freshness.evaluatedAtUtc) > refMs
+
+  let parsedActivity: Ec2ActivitySnapshot | null = null;
+  let activityFreshness = evaluateFreshness(null, referenceUtc, trustedActivityAgeSeconds);
+  let retrievalFreshnessStatus: 'missing' | 'fresh' | 'stale' = 'missing';
+  let measurementFreshnessStatus: 'missing' | 'fresh' | 'stale' = 'missing';
+  let effectiveActivityAgeSeconds = trustedActivityAgeSeconds;
+  let measurementElapsedMs = 0;
+
+  if (params.activitySnapshot !== undefined && params.activitySnapshot !== null) {
+    parsedActivity = parseEc2ActivitySnapshot(params.activitySnapshot);
+    if (
+      parsedActivity.accountAlias !== intent.accountAlias ||
+      parsedActivity.region !== intent.region ||
+      parsedActivity.resourceId !== intent.resourceId
     ) {
-      staleOrInconsistentReasons.push(
-        `EC2 evidence '${ev.evidenceId}' contains future timestamps relative to referenceUtc (${referenceUtc}).`,
+      throw new ContractValidationError(
+        'INVALID_CONTRACT',
+        'ScopeMismatch',
+        `EC2 activity snapshot scope (${parsedActivity.accountAlias}/${parsedActivity.region}/${parsedActivity.resourceId}) does not match target scope (${intent.accountAlias}/${intent.region}/${intent.resourceId})`,
+        [{ path: 'activitySnapshot', message: 'Activity snapshot must match EC2 incident scope' }],
       );
     }
+
+    // Untrusted snapshot.maxAgeSeconds may tighten the TTL, never extend past trustedActivityAgeSeconds,
+    // and lifecycle maxObservationAgeSeconds must never relax activity measurement freshness.
+    effectiveActivityAgeSeconds = Math.min(trustedActivityAgeSeconds, parsedActivity.maxAgeSeconds);
+    const limitMs = effectiveActivityAgeSeconds * 1000;
+
+    const rawRetrievalFreshness = evaluateFreshness(
+      parsedActivity.observedAtUtc,
+      referenceUtc,
+      effectiveActivityAgeSeconds,
+    );
+    const retrievalObservedMs = Date.parse(parsedActivity.observedAtUtc);
+    const retrievalElapsedMs = refMs - retrievalObservedMs;
+    const retrievalFreshness =
+      (retrievalElapsedMs > limitMs || retrievalObservedMs > refMs) &&
+      rawRetrievalFreshness.status === 'fresh'
+        ? { ...rawRetrievalFreshness, status: 'stale' as const }
+        : rawRetrievalFreshness;
+    retrievalFreshnessStatus = retrievalFreshness.status;
+
+    const rawMeasurementFreshness = evaluateFreshness(
+      parsedActivity.window.endUtc,
+      referenceUtc,
+      effectiveActivityAgeSeconds,
+    );
+    const measurementEndMs = Date.parse(parsedActivity.window.endUtc);
+    measurementElapsedMs = refMs - measurementEndMs;
+    const measurementFreshness =
+      (measurementElapsedMs > limitMs || measurementEndMs > refMs) &&
+      rawMeasurementFreshness.status === 'fresh'
+        ? { ...rawMeasurementFreshness, status: 'stale' as const }
+        : rawMeasurementFreshness;
+    measurementFreshnessStatus = measurementFreshness.status;
+
+    activityFreshness =
+      measurementFreshness.status !== 'fresh' ? measurementFreshness : retrievalFreshness;
+    evidenceItems.push(
+      parseEvidence({
+        schemaVersion: SCHEMA_VERSION_V1,
+        evidenceId: deterministicId(
+          'evd-ec2-act',
+          {
+            accountAlias: intent.accountAlias,
+            region: intent.region,
+            resourceId: intent.resourceId,
+            source: parsedActivity.source,
+            window: parsedActivity.window,
+            observedAtUtc: parsedActivity.observedAtUtc,
+            averageCpuPercent: parsedActivity.averageCpuPercent,
+            networkBytesPerHour: parsedActivity.networkBytesPerHour,
+            sampleCount: parsedActivity.sampleCount,
+            referenceUtc,
+            freshness: activityFreshness,
+          },
+          sha256,
+        ),
+        accountAlias: intent.accountAlias,
+        region: intent.region,
+        resourceId: intent.resourceId,
+        kind: 'ec2-activity',
+        sourceObservationIds: [...inventoryItem.sourceObservationIds],
+        summary: `EC2 activity (${parsedActivity.source}): avgCpu=${parsedActivity.averageCpuPercent}%, network=${parsedActivity.networkBytesPerHour} B/hr, samples=${parsedActivity.sampleCount} over [${parsedActivity.window.startUtc}, ${parsedActivity.window.endUtc})`,
+        measuredValue: `${parsedActivity.averageCpuPercent}% CPU / ${parsedActivity.networkBytesPerHour} B/hr`,
+        unit: 'cpu%+bytes/hr',
+        window: parsedActivity.window,
+        freshness: activityFreshness,
+        redactionLevel: 'redacted-alias',
+      }),
+    );
+  } else if (inventoryItem.currentState === 'running' && intent.expectedState !== 'running') {
+    evidenceItems.push(
+      parseEvidence({
+        schemaVersion: SCHEMA_VERSION_V1,
+        evidenceId: deterministicId(
+          'evd-ec2-act-missing',
+          {
+            accountAlias: intent.accountAlias,
+            region: intent.region,
+            resourceId: intent.resourceId,
+            referenceUtc,
+          },
+          sha256,
+        ),
+        accountAlias: intent.accountAlias,
+        region: intent.region,
+        resourceId: intent.resourceId,
+        kind: 'ec2-activity',
+        sourceObservationIds: [...inventoryItem.sourceObservationIds],
+        summary: 'No EC2 CPU/network activity telemetry available to verify whether instance is idle or actively running.',
+        measuredValue: 'missing',
+        unit: 'cpu%+bytes/hr',
+        window: null,
+        freshness: activityFreshness,
+        redactionLevel: 'redacted-alias',
+      }),
+    );
   }
 
   const inProtectedWindow = intent.protectedWindows.some(
@@ -678,6 +977,21 @@ export function evaluateEc2CreationIncident(
     inventoryItem.instanceSpecs.tags,
     intent.protectedTagKeys,
   );
+
+  const runningStartMs =
+    builtInventory.runningSinceUtc !== null
+      ? Date.parse(builtInventory.runningSinceUtc)
+      : Date.parse(inventoryItem.firstEventAtUtc);
+  const runningAgeSeconds = Math.floor((refMs - runningStartMs) / 1000);
+  const endedPlannedEndMsList = intent.plannedWorkWindows
+    .map((w) => Date.parse(w.endUtc))
+    .filter((endMs) => endMs <= refMs);
+  const latestEndedPlannedWindowEndMs =
+    endedPlannedEndMsList.length > 0 ? Math.max(...endedPlannedEndMsList) : null;
+  const postPlannedAgeSeconds =
+    latestEndedPlannedWindowEndMs !== null
+      ? Math.floor((refMs - latestEndedPlannedWindowEndMs) / 1000)
+      : null;
 
   // Key incidentId on redacted workload scope so out-of-order delayed 'pending'
   // notifications preserve the same incident identity.
@@ -697,6 +1011,52 @@ export function evaluateEc2CreationIncident(
   let explanation = '';
   let proposalDecisionReason = '';
   let proposal: Ec2StopProposal | null = null;
+
+  const isTooNewOrPostPlannedCooldown =
+    runningAgeSeconds < minRunningAgeSeconds ||
+    (postPlannedAgeSeconds !== null && postPlannedAgeSeconds < minRunningAgeSeconds);
+
+  const activityWindowInvalidReasons: string[] = [];
+  if (parsedActivity !== null) {
+    if (measurementFreshnessStatus !== 'fresh') {
+      activityWindowInvalidReasons.push(
+        `EC2 activity measurement window end (${parsedActivity.window.endUtc}) is stale at decision time (${referenceUtc}) (${(measurementElapsedMs / 1000).toFixed(3)}s > ${effectiveActivityAgeSeconds}s limit).`,
+      );
+    } else if (retrievalFreshnessStatus !== 'fresh') {
+      activityWindowInvalidReasons.push(
+        `EC2 activity retrieval telemetry is ${retrievalFreshnessStatus} at decision time (${referenceUtc}).`,
+      );
+    }
+    if (Date.parse(parsedActivity.window.endUtc) > refMs) {
+      activityWindowInvalidReasons.push(
+        `EC2 activity window end (${parsedActivity.window.endUtc}) exceeds referenceUtc (${referenceUtc}).`,
+      );
+    }
+    if (Date.parse(parsedActivity.window.startUtc) < runningStartMs) {
+      activityWindowInvalidReasons.push(
+        'EC2 activity observation window precedes the current running state transition.',
+      );
+    }
+    if (
+      latestEndedPlannedWindowEndMs !== null &&
+      Date.parse(parsedActivity.window.startUtc) < latestEndedPlannedWindowEndMs
+    ) {
+      activityWindowInvalidReasons.push(
+        'EC2 activity observation window overlaps declared planned work window.',
+      );
+    }
+    if (parsedActivity.sampleCount < minActivitySamples) {
+      activityWindowInvalidReasons.push(
+        `EC2 activity sample count (${parsedActivity.sampleCount}) is below required minimum (${minActivitySamples}).`,
+      );
+    }
+  }
+
+  const isActivityActive =
+    parsedActivity !== null &&
+    activityWindowInvalidReasons.length === 0 &&
+    (parsedActivity.averageCpuPercent > maxCpuPercentForIdle ||
+      parsedActivity.networkBytesPerHour > maxNetworkBytesPerHourForIdle);
 
   if (isProtectedStatus || inProtectedWindow || protectedTagMatches.length > 0) {
     status = 'protected-preserved';
@@ -742,6 +1102,35 @@ export function evaluateEc2CreationIncident(
     blockedReasons.push(reason);
     explanation = `EC2 instance (${inventoryItem.instanceSpecs.instanceType}, $${inventoryItem.totalHourlyRunningUsd.displayUsd}/hr) matches declared expectedState='running'.`;
     proposalDecisionReason = `No stop proposal needed: ${reason}`;
+  } else if (isTooNewOrPostPlannedCooldown) {
+    status = 'open';
+    const reason =
+      runningAgeSeconds < minRunningAgeSeconds
+        ? `Unexpected running state detected (${runningAgeSeconds}s old < ${minRunningAgeSeconds}s minimum idle threshold); monitoring workload before classifying as forgotten.`
+        : `Post-planned cooldown active (${String(postPlannedAgeSeconds)}s since planned window ended < ${minRunningAgeSeconds}s); withholding stop proposal.`;
+    blockedReasons.push(reason);
+    explanation = `EC2 instance (${inventoryItem.instanceSpecs.instanceType}, $${inventoryItem.totalHourlyRunningUsd.displayUsd}/hr) recorded in immediate inventory, but running age is below the forgotten-work threshold. ${reason}`;
+    proposalDecisionReason = `No stop proposal generated yet: ${reason}`;
+  } else if (parsedActivity === null || activityWindowInvalidReasons.length > 0) {
+    status = 'insufficient-evidence';
+    if (parsedActivity === null) {
+      blockedReasons.push(
+        'Missing fresh EC2 activity telemetry; positive idle confirmation is required before proposing stop.',
+      );
+    } else {
+      for (const reason of activityWindowInvalidReasons) {
+        blockedReasons.push(reason);
+      }
+    }
+    const summaryReason = blockedReasons.join(' ');
+    explanation = `EC2 instance is aged past expected '${intent.expectedState}' window, but cannot be stopped without fresh post-window idle telemetry. ${summaryReason}`;
+    proposalDecisionReason = `Proposal blocked by missing or stale activity evidence: ${summaryReason}`;
+  } else if (isActivityActive) {
+    status = 'below-threshold';
+    const reason = `EC2 instance exhibits active workload utilization (${parsedActivity.averageCpuPercent}% CPU, ${parsedActivity.networkBytesPerHour} B/hr network); not forgotten/idle.`;
+    blockedReasons.push(reason);
+    explanation = `EC2 instance (${inventoryItem.instanceSpecs.instanceType}, $${inventoryItem.totalHourlyRunningUsd.displayUsd}/hr) is actively working (${parsedActivity.averageCpuPercent}% CPU); stop proposal suppressed.`;
+    proposalDecisionReason = `No stop proposal needed: ${reason}`;
   } else if (
     inventoryItem.instanceSpecs.rootDeviceType !== 'ebs' ||
     inventoryItem.instanceSpecs.managedByGroup ||
@@ -771,7 +1160,7 @@ export function evaluateEc2CreationIncident(
     status = 'awaiting-approval';
     const runningHourly = builtInventory.totalRunningRational;
     const residualHourly = builtInventory.residualStoppedRational;
-    const horizonRat = rationalFromDecimal(String(horizonHours));
+    const horizonRat = rationalFromNumber(horizonHours);
     const baselineHorizon = mulRational(runningHourly, horizonRat);
     const stoppedResidualHorizon = mulRational(residualHourly, horizonRat);
     const avoidableHorizon = maxRational(

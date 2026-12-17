@@ -383,4 +383,105 @@ describe('EC2 S01 EventBridge lifecycle collector and priced inventory (H-01, H-
     expect(inv.resourceId).toBe(LIVESTREAM_EC2_RESOURCE_ID);
     expect(inv.totalHourlyRunningUsd.displayUsd).toBe('0.11');
   });
+
+  it('requires expectedAwsAccountId for live (isSynthetic=false) EC2 events before Describe, rejects cross-account batches and ambiguous aliases', async () => {
+    const events = buildWinterFestEc2StateEvents();
+    const mappings = buildWinterFestEc2FixtureMappings();
+    let describeCalls = 0;
+    const spyDescribe: Ec2DescribeClient = {
+      async describeInstance() {
+        describeCalls += 1;
+        return mappings[0]!.specs;
+      },
+    };
+
+    // 1. Absent expectedAwsAccountId for live (isSynthetic=false) input -> fail BEFORE Describe
+    await expect(
+      collectEc2CreationEvents({
+        events: [events.rehearsalEvents[1]!],
+        accountAlias,
+        region,
+        instanceMappings: mappings,
+        describeClient: spyDescribe,
+        receivedAtByEventId: events.receivedAtByEventId,
+        defaultReceivedAtUtc: '2026-12-18T18:00:20Z',
+        isSynthetic: false,
+      }),
+    ).rejects.toThrow(ContractValidationError);
+    expect(describeCalls).toBe(0);
+
+    // 2. Wrong expectedAwsAccountId -> fail BEFORE Describe
+    await expect(
+      collectEc2CreationEvents({
+        events: [events.rehearsalEvents[1]!],
+        accountAlias,
+        region,
+        expectedAwsAccountId: '999988887777',
+        instanceMappings: mappings,
+        describeClient: spyDescribe,
+        receivedAtByEventId: events.receivedAtByEventId,
+        defaultReceivedAtUtc: '2026-12-18T18:00:20Z',
+        isSynthetic: false,
+      }),
+    ).rejects.toThrow(ContractValidationError);
+    expect(describeCalls).toBe(0);
+
+    // 3. Cross-account event in batch (even in synthetic mode without explicit expectedAwsAccountId)
+    await expect(
+      collectEc2CreationEvents({
+        events: [
+          events.rehearsalEvents[0]!,
+          {
+            ...events.rehearsalEvents[1]!,
+            account: '444455556666',
+            resources: [`arn:aws:ec2:us-east-1:444455556666:instance/${REHEARSAL_EC2_RAW_ID}`],
+          },
+        ],
+        accountAlias,
+        region,
+        instanceMappings: mappings,
+        receivedAtByEventId: events.receivedAtByEventId,
+        defaultReceivedAtUtc: '2026-12-18T18:00:20Z',
+        isSynthetic: true,
+      }),
+    ).rejects.toThrow(ContractValidationError);
+
+    // 4. Ambiguous raw ID -> resourceId alias mapping (two distinct i- IDs sharing same resourceId alias)
+    await expect(
+      collectEc2CreationEvents({
+        events: [events.rehearsalEvents[1]!],
+        accountAlias,
+        region,
+        expectedAwsAccountId: '111122223333',
+        instanceMappings: [
+          mappings[0]!,
+          {
+            ...mappings[1]!,
+            resourceId: REHEARSAL_EC2_RESOURCE_ID,
+          },
+        ],
+        describeClient: spyDescribe,
+        receivedAtByEventId: events.receivedAtByEventId,
+        defaultReceivedAtUtc: '2026-12-18T18:00:20Z',
+        isSynthetic: false,
+      }),
+    ).rejects.toThrow(ContractValidationError);
+    expect(describeCalls).toBe(0);
+
+    // 5. Matching expectedAwsAccountId for live (isSynthetic=false) input -> passes cleanly
+    const liveOk = await collectEc2CreationEvents({
+      events: [events.rehearsalEvents[1]!],
+      accountAlias,
+      region,
+      expectedAwsAccountId: '111122223333',
+      instanceMappings: mappings,
+      describeClient: spyDescribe,
+      receivedAtByEventId: events.receivedAtByEventId,
+      defaultReceivedAtUtc: '2026-12-18T18:00:20Z',
+      isSynthetic: false,
+    });
+    expect(liveOk.isSynthetic).toBe(false);
+    expect(liveOk.observations).toHaveLength(1);
+    expect(describeCalls).toBe(1);
+  });
 });

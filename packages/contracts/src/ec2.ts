@@ -275,6 +275,45 @@ export const Ec2InventoryItemSchema = z
 
 export type Ec2InventoryItem = z.infer<typeof Ec2InventoryItemSchema>;
 
+export const Ec2IdlePolicySchema = z
+  .object({
+    minRunningAgeSeconds: z.number().int().nonnegative(),
+    maxCpuPercentForIdle: z.number().finite().min(0).max(100),
+    maxNetworkBytesPerHourForIdle: z.number().finite().nonnegative(),
+    minActivitySamples: z.number().int().positive(),
+    maxActivityAgeSeconds: z.number().int().positive().optional(),
+  })
+  .strict();
+
+export type Ec2IdlePolicy = z.infer<typeof Ec2IdlePolicySchema>;
+
+export const Ec2ActivitySnapshotSchema = z
+  .object({
+    schemaVersion: SchemaVersionV1Schema,
+    accountAlias: AccountAliasSchema,
+    region: AwsRegionSchema,
+    resourceId: NonEmptyIdSchema,
+    observedAtUtc: UtcTimestampSchema,
+    window: UtcIntervalSchema,
+    maxAgeSeconds: z.number().int().positive(),
+    averageCpuPercent: z.number().finite().min(0).max(100),
+    networkBytesPerHour: z.number().finite().nonnegative(),
+    sampleCount: z.number().int().nonnegative(),
+    source: NonEmptyIdSchema,
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    if (Date.parse(val.observedAtUtc) < Date.parse(val.window.endUtc)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['observedAtUtc'],
+        message: 'Activity observedAtUtc must be at or after window.endUtc',
+      });
+    }
+  });
+
+export type Ec2ActivitySnapshot = z.infer<typeof Ec2ActivitySnapshotSchema>;
+
 export const Ec2WorkloadIntentSchema = z
   .object({
     schemaVersion: SchemaVersionV1Schema,
@@ -289,6 +328,7 @@ export const Ec2WorkloadIntentSchema = z
     optedInActions: z.array(z.literal('stop-ec2-instance')),
     expectedState: Ec2InstanceStateSchema,
     protectedTagKeys: z.array(z.string().min(1)).optional(),
+    idlePolicy: Ec2IdlePolicySchema.optional(),
     updatedBy: NonEmptyIdSchema,
     updatedAtUtc: UtcTimestampSchema,
   })
@@ -416,4 +456,8 @@ export function parseEc2InventoryItem(input: unknown): Ec2InventoryItem {
 
 export function parseEc2IncidentAssessment(input: unknown): Ec2IncidentAssessment {
   return parseWithBoundary('Ec2IncidentAssessment', Ec2IncidentAssessmentSchema, input);
+}
+
+export function parseEc2ActivitySnapshot(input: unknown): Ec2ActivitySnapshot {
+  return parseWithBoundary('Ec2ActivitySnapshot', Ec2ActivitySnapshotSchema, input);
 }

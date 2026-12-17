@@ -175,10 +175,28 @@ export async function collectEc2CreationEvents(
         )
       : undefined;
   const isSynthetic = params.isSynthetic ?? true;
+  if (!isSynthetic && expectedAwsAccountId === undefined) {
+    throw new ContractValidationError(
+      'INVALID_CONTRACT',
+      'ScopeMismatch',
+      'expectedAwsAccountId is required for non-synthetic live EC2 event collection',
+      [
+        {
+          path: 'expectedAwsAccountId',
+          message: 'Trusted AWS account binding is required for live EC2 input',
+        },
+      ],
+    );
+  }
 
+  const rawInstanceIdSchema = z
+    .string()
+    .regex(/^i-[a-f0-9]{8,17}$/, 'Expected valid EC2 instance ID in instanceMappings');
   const mappingByRawId = new Map<string, Ec2InstanceRegistryEntry>();
+  const mappingByResourceId = new Map<string, string>();
   for (const entry of params.instanceMappings) {
-    if (mappingByRawId.has(entry.rawInstanceId)) {
+    const validatedRawId = parseWithBoundary('rawInstanceId', rawInstanceIdSchema, entry.rawInstanceId);
+    if (mappingByRawId.has(validatedRawId)) {
       throw new ContractValidationError(
         'INVALID_CONTRACT',
         'Ec2InstanceRegistry',
@@ -186,14 +204,37 @@ export async function collectEc2CreationEvents(
         [{ path: 'instanceMappings', message: 'Duplicate rawInstanceId entries are not allowed' }],
       );
     }
+    const validatedResourceId = parseWithBoundary('resourceId', NonEmptyIdSchema, entry.resourceId);
+    if (
+      /(?<!\d)\d{12}(?!\d)/.test(validatedResourceId) ||
+      /arn:aws[a-z-]*:/i.test(validatedResourceId) ||
+      /\bi-[a-f0-9]{8,17}\b/i.test(validatedResourceId)
+    ) {
+      throw new ContractValidationError(
+        'INVALID_CONTRACT',
+        'Ec2InstanceRegistry',
+        'Redacted resourceId alias must not contain raw 12-digit AWS account IDs, ARNs, or i- instance IDs',
+        [{ path: 'instanceMappings.resourceId', message: 'Raw AWS identifier not allowed in alias' }],
+      );
+    }
+    if (mappingByResourceId.has(validatedResourceId)) {
+      throw new ContractValidationError(
+        'INVALID_CONTRACT',
+        'Ec2InstanceRegistry',
+        'Ambiguous instanceMappings: distinct rawInstanceIds must map to unique redacted resourceId aliases',
+        [{ path: 'instanceMappings.resourceId', message: 'Duplicate resourceId alias mapping' }],
+      );
+    }
     const parsedSpecs = parseWithBoundary('Ec2InstanceSpecs', Ec2InstanceSpecsSchema, entry.specs);
-    mappingByRawId.set(entry.rawInstanceId, {
-      rawInstanceId: entry.rawInstanceId,
-      resourceId: parseWithBoundary('resourceId', NonEmptyIdSchema, entry.resourceId),
+    mappingByRawId.set(validatedRawId, {
+      rawInstanceId: validatedRawId,
+      resourceId: validatedResourceId,
       specs: parsedSpecs,
     });
+    mappingByResourceId.set(validatedResourceId, validatedRawId);
   }
 
+  let expectedBatchAccount: string | null = expectedAwsAccountId ?? null;
   const seenByEventId = new Map<string, string>();
   const seenByTransitionKey = new Map<string, string>();
   const observations: Ec2LifecycleObservation[] = [];
@@ -215,7 +256,9 @@ export async function collectEc2CreationEvents(
         [{ path: 'region', message: 'EC2 event region mismatch' }],
       );
     }
-    if (expectedAwsAccountId !== undefined && event.account !== expectedAwsAccountId) {
+    if (expectedBatchAccount === null) {
+      expectedBatchAccount = event.account;
+    } else if (event.account !== expectedBatchAccount) {
       throw new ContractValidationError(
         'INVALID_CONTRACT',
         'ScopeMismatch',
