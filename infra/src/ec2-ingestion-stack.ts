@@ -5,10 +5,13 @@ import {
   AccountAliasSchema,
   AwsRegionSchema,
   ContractValidationError,
+  parseEc2PriceCatalog,
+  type Ec2PriceCatalog,
   parseWithBoundary,
 } from '@credit-guard/contracts';
 import {
   App,
+  BootstraplessSynthesizer,
   CfnOutput,
   Duration,
   RemovalPolicy,
@@ -20,6 +23,7 @@ import {
   aws_lambda as lambda,
   aws_logs as logs,
   aws_sqs as sqs,
+  aws_s3 as s3,
 } from 'aws-cdk-lib';
 import { Construct } from 'constructs';
 
@@ -82,6 +86,9 @@ export interface CreditGuardEc2IngestionStackProps extends StackProps {
   readonly dlqRetentionDays?: number;
   readonly instanceIds?: readonly string[];
   readonly reserveConcurrency?: boolean;
+  readonly livePriceCatalog?: Ec2PriceCatalog;
+  readonly publishedAsset?: { readonly bucketName: string; readonly objectKey: string };
+  readonly externalIngestionRoleArn?: string;
 }
 
 export const READ_ONLY_INGESTION_EC2_ACTIONS = [
@@ -118,15 +125,30 @@ export function resolveIngestionHandlerAssetDir(): string {
 
 export class CreditGuardEc2IngestionStack extends Stack {
   public readonly dlq: sqs.Queue;
-  public readonly ingestionRole: iam.Role;
+  public readonly ingestionRole: iam.IRole;
   public readonly ingestionFunction: lambda.Function;
   public readonly eventBridgeRule: events.Rule;
 
   public constructor(scope: Construct, id: string, props: CreditGuardEc2IngestionStackProps) {
     const validated = validateIngestionStackProps(props);
+    const catalog = props.livePriceCatalog ? parseEc2PriceCatalog(props.livePriceCatalog) : undefined;
+    if (catalog?.rates.some(rate => rate.region !== validated.region || rate.source !== 'aws-price-list-api')) {
+      throw new Error('Scoped deployment requires AWS Price List rates for the configured region');
+    }
+
+    if (props.publishedAsset && (!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(props.publishedAsset.bucketName) ||
+      !props.publishedAsset.objectKey || !props.publishedAsset.objectKey.endsWith('.zip'))) {
+      throw new Error('Invalid published Lambda asset reference');
+    }
+    if (props.externalIngestionRoleArn &&
+      (!props.publishedAsset || props.externalIngestionRoleArn !==
+        `arn:aws:iam::${validated.expectedAwsAccountId}:role/credit-guard-${validated.accountAlias}-ingestion-role`)) {
+      throw new Error('The external ingestion role must match the configured account and pilot scope');
+    }
 
     super(scope, id, {
       ...props,
+      ...(props.publishedAsset ? { synthesizer: new BootstraplessSynthesizer() } : {}),
       env: {
         account: validated.expectedAwsAccountId,
         region: validated.region,
@@ -134,6 +156,7 @@ export class CreditGuardEc2IngestionStack extends Stack {
     });
 
     this.dlq = new sqs.Queue(this, 'Ec2IngestionDlq', {
+      ...(props.externalIngestionRoleArn ? { queueName: `credit-guard-${validated.accountAlias}-ec2-dlq` } : {}),
       encryption: sqs.QueueEncryption.SQS_MANAGED,
       enforceSSL: true,
       retentionPeriod: Duration.days(validated.dlqRetentionDays),
@@ -146,13 +169,17 @@ export class CreditGuardEc2IngestionStack extends Stack {
       removalPolicy: RemovalPolicy.DESTROY,
     });
 
+    if (props.externalIngestionRoleArn) {
+      this.ingestionRole = iam.Role.fromRoleArn(this, 'ExternalReadOnlyIngestionRole',
+        props.externalIngestionRoleArn, { mutable: false });
+    } else {
     this.ingestionRole = new iam.Role(this, 'Ec2ReadOnlyIngestionRole', {
       assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
       description:
         'Least-privilege read-only IAM role for Credit Guard EventBridge EC2 lifecycle ingestion.',
     });
 
-    this.ingestionRole.addToPolicy(
+    this.ingestionRole.addToPrincipalPolicy(
       new iam.PolicyStatement({
         sid: 'Ec2ReadOnlyDescribeScopedToRegionAndAccount',
         effect: iam.Effect.ALLOW,
@@ -167,7 +194,7 @@ export class CreditGuardEc2IngestionStack extends Stack {
       }),
     );
 
-    this.ingestionRole.addToPolicy(
+    this.ingestionRole.addToPrincipalPolicy(
       new iam.PolicyStatement({
         sid: 'StsCallerIdentityAccountVerification',
         effect: iam.Effect.ALLOW,
@@ -181,7 +208,7 @@ export class CreditGuardEc2IngestionStack extends Stack {
       }),
     );
 
-    this.ingestionRole.addToPolicy(
+    this.ingestionRole.addToPrincipalPolicy(
       new iam.PolicyStatement({
         sid: 'ScopedCloudWatchLogsWrite',
         effect: iam.Effect.ALLOW,
@@ -190,7 +217,7 @@ export class CreditGuardEc2IngestionStack extends Stack {
       }),
     );
 
-    this.ingestionRole.addToPolicy(
+    this.ingestionRole.addToPrincipalPolicy(
       new iam.PolicyStatement({
         sid: 'ScopedDlqSendOnIngestionFailure',
         effect: iam.Effect.ALLOW,
@@ -199,7 +226,7 @@ export class CreditGuardEc2IngestionStack extends Stack {
       }),
     );
 
-    this.ingestionRole.addToPolicy(
+    this.ingestionRole.addToPrincipalPolicy(
       new iam.PolicyStatement({
         sid: 'DenyWorkloadAndIamMutations',
         effect: iam.Effect.DENY,
@@ -207,8 +234,10 @@ export class CreditGuardEc2IngestionStack extends Stack {
         resources: ['*'],
       }),
     );
+    }
 
     this.ingestionFunction = new lambda.Function(this, 'Ec2LifecycleIngestionFunction', {
+      ...(props.externalIngestionRoleArn ? { functionName: `credit-guard-ec2-ingest-${validated.accountAlias}` } : {}),
       runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.ARM_64,
       handler: 'index.handler',
@@ -226,13 +255,20 @@ export class CreditGuardEc2IngestionStack extends Stack {
         CREDIT_GUARD_REGION: validated.region,
         CREDIT_GUARD_SYNTHETIC_MODE: 'false',
         CREDIT_GUARD_INCLUDE_SEEDED_COMPARISON: validated.instanceIds ? 'false' : 'true',
+        ...(catalog ? {
+          CREDIT_GUARD_REQUIRE_LIVE_PRICING: 'true',
+          CREDIT_GUARD_EC2_PRICE_CATALOG: JSON.stringify(catalog),
+        } : {}),
         ...(validated.instanceIds ? { CREDIT_GUARD_ALLOWED_EC2_IDS: validated.instanceIds.join(',') } : {}),
         CREDIT_GUARD_DRY_RUN: 'true',
       },
-      code: lambda.Code.fromAsset(resolveIngestionHandlerAssetDir()),
+      code: props.publishedAsset
+        ? lambda.Code.fromBucket(s3.Bucket.fromBucketName(this, 'PublishedCodeBucket', props.publishedAsset.bucketName), props.publishedAsset.objectKey)
+        : lambda.Code.fromAsset(resolveIngestionHandlerAssetDir()),
     });
 
     this.eventBridgeRule = new events.Rule(this, 'Ec2InstanceStateChangeRule', {
+      ...(props.externalIngestionRoleArn ? { ruleName: `credit-guard-${validated.accountAlias}-ec2-events` } : {}),
       description:
         'Routes authorized aws.ec2 state-change events to the read-only Credit Guard EC2 collector.',
       eventPattern: {
@@ -274,6 +310,9 @@ export function synthCreditGuardEc2IngestionTemplate(params: {
   readonly dlqRetentionDays?: number;
   readonly instanceIds?: readonly string[];
   readonly reserveConcurrency?: boolean;
+  readonly livePriceCatalog?: Ec2PriceCatalog;
+  readonly publishedAsset?: { readonly bucketName: string; readonly objectKey: string };
+  readonly externalIngestionRoleArn?: string;
 }): Record<string, unknown> {
   const app = new App({ analyticsReporting: false });
   const stackName = params.stackName ?? 'CreditGuardEc2IngestionStack';
@@ -285,6 +324,9 @@ export function synthCreditGuardEc2IngestionTemplate(params: {
     dlqRetentionDays: params.dlqRetentionDays,
     instanceIds: params.instanceIds,
     reserveConcurrency: params.reserveConcurrency,
+    livePriceCatalog: params.livePriceCatalog,
+    publishedAsset: params.publishedAsset,
+    externalIngestionRoleArn: params.externalIngestionRoleArn,
   });
   const assembly = app.synth();
   const artifact = assembly.getStackByName(stackName);

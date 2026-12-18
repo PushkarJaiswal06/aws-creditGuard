@@ -3,6 +3,7 @@ import {
   AwsRegionSchema,
   ContractValidationError,
   UtcTimestampSchema,
+  parseEc2PriceCatalog,
   parseWithBoundary,
   type CommonIncidentBoard,
   type CommonIncidentEntry,
@@ -135,6 +136,15 @@ export function createEc2IngestionLambdaHandler(deps: Ec2IngestionLambdaDeps = {
       }
     }
 
+    const configuredCatalog = env['CREDIT_GUARD_EC2_PRICE_CATALOG'];
+    const catalog = configuredCatalog ? parseEc2PriceCatalog(JSON.parse(configuredCatalog)) : undefined;
+    if (env['CREDIT_GUARD_REQUIRE_LIVE_PRICING'] === 'true') {
+      if (isSynthetic || !catalog || catalog.rates.some(rate =>
+        rate.region !== region || rate.source !== 'aws-price-list-api')) {
+        throw new Error('Live EC2 pricing requires a scoped AWS Price List catalog');
+      }
+    }
+
     const describeClient =
       deps.describeClient ??
       createAwsSdkEc2DescribeClient({
@@ -151,6 +161,7 @@ export function createEc2IngestionLambdaHandler(deps: Ec2IngestionLambdaDeps = {
       region,
       expectedAwsAccountId,
       isSynthetic,
+      catalog,
       events,
       describeClient,
       allowUnmappedWithDescribe: true,

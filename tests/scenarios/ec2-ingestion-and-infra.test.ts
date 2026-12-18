@@ -21,6 +21,7 @@ import {
 } from '@credit-guard/collectors';
 import {
   EC2_INGESTION_READ_ONLY_ACTIONS,
+  EC2_PRICE_CATALOG_V1,
   evaluateEc2CreationIncident,
   ingestEc2EventBridgeToCommonBoard,
   runEc2IngestionBoardDemo,
@@ -467,6 +468,62 @@ describe('Read-only EC2 EventBridge ingestion, scoped inventory, redaction, and 
     });
     await expect(handler({ detail: { 'instance-id': 'i-00000000000000002' } }))
       .rejects.toThrow(/outside the configured test scope/);
+  });
+
+  it('requires sourced regional rates for the live pilot and refuses fixture pricing before AWS reads', async () => {
+    const scopedFixture = {
+      ...EC2_PRICE_CATALOG_V1,
+      rates: EC2_PRICE_CATALOG_V1.rates.filter(rate => rate.region === region),
+    };
+    const scopedLive = {
+      ...scopedFixture,
+      rates: scopedFixture.rates.map(rate => ({ ...rate, source: 'aws-price-list-api' })),
+    };
+    const allowedId = 'i-00000000000000001';
+    expect(() => synthCreditGuardEc2IngestionTemplate({
+      accountAlias, expectedAwsAccountId: awsAccountId, region, instanceIds: [allowedId],
+      livePriceCatalog: scopedFixture,
+    })).toThrow(/AWS Price List/);
+    const template = synthCreditGuardEc2IngestionTemplate({
+      accountAlias, expectedAwsAccountId: awsAccountId, region, instanceIds: [allowedId],
+      reserveConcurrency: false, livePriceCatalog: scopedLive,
+    }) as { Resources: Record<string, { Type: string; Properties: Record<string, unknown> }> };
+    const fn = Object.values(template.Resources).find(resource => resource.Type === 'AWS::Lambda::Function')!;
+    expect(fn.Properties.Environment).toMatchObject({ Variables: {
+      CREDIT_GUARD_REQUIRE_LIVE_PRICING: 'true',
+      CREDIT_GUARD_EC2_PRICE_CATALOG: JSON.stringify(scopedLive),
+    } });
+    const published = synthCreditGuardEc2IngestionTemplate({
+      accountAlias, expectedAwsAccountId: awsAccountId, region, instanceIds: [allowedId],
+      reserveConcurrency: false, livePriceCatalog: scopedLive,
+      publishedAsset: { bucketName: 'credit-guard-fixture-assets', objectKey: 'bundle-hash.zip' },
+    }) as { Resources: Record<string, { Type: string; Properties: Record<string, unknown> }>; Parameters?: Record<string, unknown> };
+    expect(published.Parameters?.BootstrapVersion).toBeUndefined();
+    const publishedFn = Object.values(published.Resources).find(resource => resource.Type === 'AWS::Lambda::Function')!;
+    expect(publishedFn.Properties.Code).toMatchObject({ S3Bucket: 'credit-guard-fixture-assets', S3Key: 'bundle-hash.zip' });
+    const externalRoleArn = `arn:aws:iam::${awsAccountId}:role/credit-guard-${accountAlias}-ingestion-role`;
+    const scopedPilot = synthCreditGuardEc2IngestionTemplate({
+      accountAlias, expectedAwsAccountId: awsAccountId, region, instanceIds: [allowedId],
+      reserveConcurrency: false, livePriceCatalog: scopedLive,
+      publishedAsset: { bucketName: 'credit-guard-fixture-assets', objectKey: 'bundle-hash.zip' },
+      externalIngestionRoleArn: externalRoleArn,
+    }) as { Resources: Record<string, { Type: string; Properties: Record<string, unknown> }> };
+    expect(Object.values(scopedPilot.Resources)).toHaveLength(6);
+    expect(Object.values(scopedPilot.Resources).some(resource => resource.Type.startsWith('AWS::IAM::'))).toBe(false);
+    const scopedFn = Object.values(scopedPilot.Resources).find(resource => resource.Type === 'AWS::Lambda::Function')!;
+    expect(scopedFn.Properties.Role).toBe(externalRoleArn);
+    expect(scopedFn.Properties.FunctionName).toBe(`credit-guard-ec2-ingest-${accountAlias}`);
+    expect(scopedFn.Properties.ReservedConcurrentExecutions).toBeUndefined();
+    const bundledPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)),
+      '../../services/estimator/dist/lambda-ec2-ingestion/index.js');
+    const bundled = createRequire(import.meta.url)(bundledPath);
+    const handler = bundled.createEc2IngestionLambdaHandler({
+      env: { CREDIT_GUARD_ACCOUNT_ALIAS: accountAlias, CREDIT_GUARD_EXPECTED_ACCOUNT_ID: awsAccountId,
+        CREDIT_GUARD_REGION: region, CREDIT_GUARD_ALLOWED_EC2_IDS: allowedId,
+        CREDIT_GUARD_REQUIRE_LIVE_PRICING: 'true', CREDIT_GUARD_EC2_PRICE_CATALOG: JSON.stringify(scopedFixture) },
+      nowUtc: () => '2026-12-18T18:05:02Z',
+    });
+    await expect(handler({ detail: { 'instance-id': allowedId } })).rejects.toThrow(/requires a scoped AWS Price List catalog/);
   });
 
   it('invokes the packaged CommonJS Lambda bundle locally with fake AWS clients and emits a redacted inventory and common view record (FR-03 / S01)', async () => {
