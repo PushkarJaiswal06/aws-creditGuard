@@ -175,27 +175,38 @@ function buildFreeRunwayForecast(params: {
     }
   }
 
+  const lambdaEligible = funding.eligibleServices.includes('aws-lambda');
+  let partialWatermark = false;
   let effectiveCredits = rationalFromDecimal(funding.availableCreditsUsd);
   if (funding.billingWatermarkUtc !== null && funding.watermarkOverlapKnown) {
     const watermarkMs = Date.parse(funding.billingWatermarkUtc);
     for (const line of pricing.lines) {
-      if (Date.parse(line.observation.interval.startUtc) >= watermarkMs) {
+      if (!lambdaEligible) continue;
+      const start = Date.parse(line.observation.interval.startUtc);
+      const end = Date.parse(line.observation.interval.endUtc);
+      if (start >= watermarkMs) {
         effectiveCredits = subRational(effectiveCredits, line.costRational);
+      } else if (end > watermarkMs) {
+        partialWatermark = true;
+        effectiveCredits = subRational(effectiveCredits, mulRational(line.costRational, {
+          num: BigInt(end - watermarkMs), den: BigInt(end - start),
+        }));
       }
     }
     effectiveCredits = subRational(effectiveCredits, additionalUncoveredEligible);
     effectiveCredits = maxRational(ZERO_USD, effectiveCredits);
   }
 
-  const eligibleHourlyBurn = addRational(lambdaHourlyBurn, additionalEligibleHourly);
-  const totalHourlyBurn = addRational(eligibleHourlyBurn, additionalIneligibleHourly);
+  if (partialWatermark) staleReasons.push('Free credit watermark intersects a usage bucket; uncovered spend is prorated.');
+  const eligibleHourlyBurn = addRational(lambdaEligible ? lambdaHourlyBurn : ZERO_USD, additionalEligibleHourly);
+  const totalHourlyBurn = addRational(addRational(lambdaHourlyBurn, additionalEligibleHourly), additionalIneligibleHourly);
   const additionalUncoveredTotal = addRational(
     additionalUncoveredEligible,
     additionalUncoveredIneligible,
   );
 
   const hasCoverageOrSnapshotIssue =
-    coverageIncomplete ||
+    coverageIncomplete || partialWatermark ||
     snapshotFreshness.status !== 'fresh' ||
     !funding.watermarkOverlapKnown;
 
@@ -566,7 +577,18 @@ function buildPaidExposureForecast(params: {
 }
 
 export function computeFundingForecast(params: ForecastInputParams): Forecast {
-  const funding = parseFunding(params.funding);
+  let funding = parseFunding(params.funding);
+  if (funding.accountMode === 'paid') {
+    const lots = new Map<string, CreditLot>();
+    for (const lot of funding.creditLots) {
+      const previous = lots.get(lot.lotId);
+      if (previous && canonicalJson(previous) !== canonicalJson(lot)) {
+        throw new Error(`Conflicting credit lot ${lot.lotId}`);
+      }
+      lots.set(lot.lotId, lot);
+    }
+    funding = { ...funding, creditLots: [...lots.values()].sort((a, b) => a.lotId.localeCompare(b.lotId)) };
+  }
   const catalog = parsePriceCatalog(params.catalog);
   const referenceUtc = parseWithBoundary('referenceUtc', UtcTimestampSchema, params.referenceUtc);
   const horizon = parseWithBoundary('horizon', UtcIntervalSchema, params.horizon);
@@ -770,7 +792,12 @@ export function computeFundingForecast(params: ForecastInputParams): Forecast {
   return parseForecast({
     schemaVersion: SCHEMA_VERSION_V1,
     forecastId: `fc-${sha256Short({
-      fundingId: funding.fundingId,
+      funding,
+      catalog,
+      detectorVersion,
+      observations: [...pricing.deduplication.accepted].sort((a, b) => a.observationId.localeCompare(b.observationId)),
+      additionalUsage,
+      collectionCoverage,
       scenario,
       referenceUtc,
       horizon,

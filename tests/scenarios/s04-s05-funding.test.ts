@@ -216,3 +216,45 @@ describe('S04 Free runway and S05 Paid budget exposure', () => {
     ).toBe(true);
   });
 });
+
+describe('R08 funding snapshot integrity', () => {
+  const t = '2026-12-18T22:16:00Z';
+  const common = {
+    catalog: PRICE_CATALOG_V1, referenceUtc: t,
+    observations: buildSpikeObservations({
+      prefix: 'funding-spike', resourceId: REHEARSAL_LAMBDA_ID, baseHourUtc: '2026-12-18T22:00:00Z',
+    }),
+    horizon: {startUtc: t, endUtc: '2026-12-19T10:16:00Z'},
+  };
+  const free = buildFreeFundingDepletionEarlier(t);
+  const project = (funding: unknown) => computeFundingForecast({...common, funding});
+
+  it('keeps ineligible Lambda spend in gross burn without drawing EC2-only credits', () => {
+    const result = project({...free, eligibleServices:['aws-ec2'], billingWatermarkUtc:'2026-12-18T22:00:00Z'});
+    expect(result.estimatedHourlyBurnUsd.displayUsd).toBe('30.12');
+    expect(result.freeRunway?.availableCreditsUsd.displayUsd).toBe('100.00');
+    expect(result.freeRunway?.modeledDepletionAtUtc).toBeNull();
+  });
+
+  it('prorates only the uncovered part of a bucket and reports uncertainty', () => {
+    const result = project({...free, billingWatermarkUtc:'2026-12-18T22:12:30Z'});
+    expect(result.freeRunway?.availableCreditsUsd.displayUsd).toBe('98.74');
+    expect(result.coverage.status).not.toBe('complete');
+    expect(result.freeRunway?.modeledDepletionAtUtc).toBeNull();
+  });
+
+  it('counts a repeated grant once and rejects conflicting copies', () => {
+    const paid = buildPaidFundingWithExpiringGrant();
+    const lot = {...paid.creditLots[0]!, remainingUsd:'10.00'};
+    const one = project({...paid, creditLots:[lot]});
+    expect(project({...paid, creditLots:[lot,lot]})).toEqual(one);
+    expect(() => project({...paid, creditLots:[lot,{...lot,remainingUsd:'11.00'}]})).toThrow(/lot/i);
+  });
+
+  it('uses stable distinct revisions for balance, detector and usage changes', () => {
+    const original = project(free);
+    expect(project({...free,availableCreditsUsd:'15.00'}).forecastId).not.toBe(original.forecastId);
+    expect(computeFundingForecast({...common,funding:free,detectorVersion:'revised'}).forecastId).not.toBe(original.forecastId);
+    expect(computeFundingForecast({...common,funding:free,observations:[...common.observations].reverse()}).forecastId).toBe(original.forecastId);
+  });
+});
