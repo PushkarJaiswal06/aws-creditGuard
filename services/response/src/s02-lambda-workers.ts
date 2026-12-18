@@ -303,8 +303,14 @@ export function verifyInboundIdentityClaims(params: {
     params.event.headers?.['Authorization'];
 
   let rawClaims: Record<string, unknown> | null = null;
+  const inDeployedLambda = Boolean(process.env['AWS_LAMBDA_FUNCTION_NAME']);
 
-  if (rawAuthHeader && rawAuthHeader.startsWith('Bearer ')) {
+  if (
+    params.authConfig.trustApiGatewayAuthorizer &&
+    params.event.requestContext?.authorizer?.jwt?.claims
+  ) {
+    rawClaims = params.event.requestContext.authorizer.jwt.claims;
+  } else if (!inDeployedLambda && rawAuthHeader && rawAuthHeader.startsWith('Bearer ')) {
     const token = rawAuthHeader.slice('Bearer '.length).trim();
     const parts = token.split('.');
     if (parts.length !== 3) {
@@ -344,11 +350,6 @@ export function verifyInboundIdentityClaims(params: {
       );
     }
     rawClaims = decodeBase64UrlJson(payloadB64);
-  } else if (
-    params.authConfig.trustApiGatewayAuthorizer &&
-    params.event.requestContext?.authorizer?.jwt?.claims
-  ) {
-    rawClaims = params.event.requestContext.authorizer.jwt.claims;
   }
 
   if (!rawClaims) {
@@ -530,6 +531,8 @@ export interface S02WorkerDependencies {
   readonly expectedAwsAccountId: string;
   readonly region: string;
   readonly mutationsEnabled: boolean;
+  readonly allowedMutationArn?: string;
+  readonly mutationsArmedUntilUtc?: string;
   readonly telemetryClients?: {
     readonly metricsClient: CloudWatchMetricsClient;
     readonly lambdaConfigClient: LambdaConfigClient;
@@ -1079,6 +1082,19 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
 
     async executeCapHandler(event) {
       const proposal = parseProposal(event.proposal);
+      const nowUtc = parseWithBoundary('nowUtc', UtcTimestampSchema, deps.serviceClock());
+      const fnName = proposal.resourceId.startsWith('lambda:')
+        ? proposal.resourceId.slice('lambda:'.length)
+        : proposal.resourceId;
+      const targetArn = `arn:aws:lambda:${deps.region}:${deps.expectedAwsAccountId}:function:${fnName}`;
+      const armingWindowValid =
+        !deps.allowedMutationArn && !deps.mutationsArmedUntilUtc
+          ? true
+          : Boolean(
+              deps.allowedMutationArn === targetArn &&
+                deps.mutationsArmedUntilUtc &&
+                Date.parse(nowUtc) < Date.parse(deps.mutationsArmedUntilUtc),
+            );
       return executeAuthorizedProposal({
         store: deps.store,
         lambdaClient: deps.lambdaClient,
@@ -1088,9 +1104,9 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
         authorizationMode: event.authorizationMode ?? 'human-approval',
         standingPolicyId: event.standingPolicyId ?? null,
         actorOrPolicyRef: event.actorOrPolicyRef,
-        nowUtc: deps.serviceClock(),
+        nowUtc,
         trustedClock: deps.serviceClock,
-        killSwitchEngaged: !deps.mutationsEnabled,
+        killSwitchEngaged: !(deps.mutationsEnabled && armingWindowValid),
       });
     },
 
@@ -1212,12 +1228,26 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
     },
 
     async executeUndoHandler(event) {
+      const parsedUndo = parseUndoRequest(event.undoRequest);
+      const nowUtc = parseWithBoundary('nowUtc', UtcTimestampSchema, deps.serviceClock());
+      const fnName = parsedUndo.resourceId.startsWith('lambda:')
+        ? parsedUndo.resourceId.slice('lambda:'.length)
+        : parsedUndo.resourceId;
+      const targetArn = `arn:aws:lambda:${deps.region}:${deps.expectedAwsAccountId}:function:${fnName}`;
+      const armingWindowValid =
+        !deps.allowedMutationArn && !deps.mutationsArmedUntilUtc
+          ? true
+          : Boolean(
+              deps.allowedMutationArn === targetArn &&
+                deps.mutationsArmedUntilUtc &&
+                Date.parse(nowUtc) < Date.parse(deps.mutationsArmedUntilUtc),
+            );
       return executeVerifiedUndo({
         store: deps.store,
         lambdaClient: deps.lambdaClient,
         undoRequest: event.undoRequest,
         trustedClock: deps.serviceClock,
-        killSwitchEngaged: !deps.mutationsEnabled,
+        killSwitchEngaged: !(deps.mutationsEnabled && armingWindowValid),
       });
     },
 
@@ -1286,9 +1316,10 @@ function buildRuntimeHandlersFromEnv(): S02WorkerHandlers {
   const region = process.env['CREDIT_GUARD_REGION'] ?? '';
   const tableName = process.env['CREDIT_GUARD_RESPONSE_TABLE'] ?? '';
   const mutationsEnabled = process.env['CREDIT_GUARD_MUTATIONS_ENABLED'] === 'true';
+  const allowedMutationArn = process.env['CREDIT_GUARD_ALLOWED_MUTATION_ARN'] ?? '';
+  const mutationsArmedUntilUtc = process.env['CREDIT_GUARD_MUTATIONS_ARMED_UNTIL_UTC'] ?? '';
   const expectedIssuer = process.env['CREDIT_GUARD_AUTH_ISSUER'] ?? '';
   const expectedAudience = process.env['CREDIT_GUARD_AUTH_AUDIENCE'] ?? '';
-  const hmacSha256Secret = process.env['CREDIT_GUARD_AUTH_HMAC_SECRET'];
   const trustApiGatewayAuthorizer = process.env['CREDIT_GUARD_TRUST_APIGW_AUTH'] === 'true';
   const queueBaseUrl = process.env['CREDIT_GUARD_SQS_BASE_URL'] ?? '';
 
@@ -1332,7 +1363,6 @@ function buildRuntimeHandlersFromEnv(): S02WorkerHandlers {
     authConfig: {
       expectedIssuer,
       expectedAudience,
-      ...(hmacSha256Secret ? { hmacSha256Secret } : {}),
       trustApiGatewayAuthorizer,
     },
     serviceClock: () => new Date().toISOString(),
@@ -1340,6 +1370,8 @@ function buildRuntimeHandlersFromEnv(): S02WorkerHandlers {
     expectedAwsAccountId,
     region,
     mutationsEnabled,
+    allowedMutationArn,
+    mutationsArmedUntilUtc,
     investigatorConfig: {
       bedrockEnabled: process.env['CREDIT_GUARD_BEDROCK_ENABLED'] === 'true',
       bedrockModelId: process.env['CREDIT_GUARD_BEDROCK_MODEL_ID'],

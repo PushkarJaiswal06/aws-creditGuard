@@ -36,6 +36,7 @@
 | `15c9927` | Added `@credit-guard/dashboard` authenticated HTTP server & UI tests |
 | `abc40ae` | Added 12-meter catalog, calibration, reconciliation, CSV, Guard cost, S03/EXT-05, standing policy, timed brake, notifications, and `R15` register updates |
 | `fa2ea07` | Added `pnpm start:dashboard`, `scripts/install-and-verify.ps1`, and `docs/planning/agentic-context-memory.md` |
+| `c85d9c0` | Completed `FR-01 / FR-25` local console (policies, audit history, regions, contact, 390px/keyboard), `scripts/teardown.ps1`, `vitest` Windows `fileParallelism: false`, and handover memory |
 
 ---
 
@@ -52,13 +53,14 @@
 
 ## 4. Verification Log
 
-- **`R16` (Dec 18, 2026 · Latest)**:
-  - `pnpm install:verify` (`scripts/install-and-verify.ps1 -Offline`): **passed in 85.2s** (install + `pnpm build` + `pnpm typecheck` + `19/19` test files / `110/110` tests + offline CDK synths).
-  - `vitest.config.ts` sets `fileParallelism: false` to prevent concurrent Windows `AssetStaging` `EPERM: rename` races.
+- **`R17` (Dec 18, 2026 · Latest)**:
+  - `pnpm install:verify` (`scripts/install-and-verify.ps1 -Offline`): **passed in 70.6s** (`19/19` test files, `110/110` tests, offline CDK synths, all 6 demos, `git diff --check`).
+  - Frozen scope & safety rules added to `AGENTS.md`: HS256 blocked in deployed Lambda runtime, single allow-listed ARN + expiring `CREDIT_GUARD_MUTATIONS_ARMED_UNTIL_UTC`, SNS email notification publisher, and `docs/planning/claims-ledger.md` (`LIVE-MEASURED` / `FIXTURE` / `MODELED`).
 
 ---
 
-## 5. Remaining Implementation Queue
+## 5. Remaining Implementation Queue (Frozen Scope Dec 18–20)
 
-1. **Plan 2 (`EXT-05 / EXT-06` · Next)**: Multi-region collectors & S03 Bedrock/NAT/RDS/Logs/API Gateway scoped AWS SDK adapters behind `createSdkScopeExecutor`.
-2. **Plan 3 (Live AWS Deployment & Proof)**: Once AWS quota (`1,001`) and Bedrock access clear, deploy `infra/src/s02-deploy-app.ts` with Codex/human authorization, verify Cognito Hosted UI + 390px browser pass, record live S02 evidence, and run `scripts/teardown.ps1 -DestroyAwsStack`.
+1. **Today (Live AWS with Human/Codex Authorization)**: Pause test (`PutFunctionConcurrency` = 0 on scratch Lambda), S02 live run (Pause with Undo / SQS disable, single allow-listed ARN armed for ~60m then disarmed), live `CALLBACK#*` AccessDenied negative proof, SNS email confirmation + delivery delay, Builder Center check-in.
+2. **Dec 19**: Complete `claims-ledger.md` with live S02 measurements, clean-checkout `README.md`, hosted `GET /` (only after live S02 works), record and rehearse under-3-minute demo video (including protected livestream beat, hiding account ID/email/local paths).
+3. **Dec 20**: Buffer and final submission.

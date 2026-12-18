@@ -19,6 +19,7 @@ import {
   buildRehearsalWorkloadIntent,
   buildSpikeObservations,
   evaluateLambdaSpikeScenario,
+  runLocalReplay,
 } from '@credit-guard/estimator';
 import { synthCreditGuardS02ResponseTemplate } from '@credit-guard/infra';
 import {
@@ -34,6 +35,7 @@ import {
   createAwsSdkStepFunctionsCallbackClient,
   createS02WorkerHandlers,
   evaluateCedarTextPolicies,
+  publishIncidentNotificationViaSns,
   verifyInboundIdentityClaims,
   type SqsQueueHealthClient,
   type StepFunctionsCallbackClient,
@@ -527,6 +529,67 @@ describe('S02 cloud workers, authenticated approval boundary, real Cedar WASM, l
     });
     expect(cognitoClaims.roles).toContain('credit-guard:approver');
     expect(cognitoClaims.amr).toContain('mfa');
+
+    // Reject HS256 Bearer tokens when running inside deployed AWS Lambda (AWS_LAMBDA_FUNCTION_NAME set)
+    const prevLambdaEnv = process.env['AWS_LAMBDA_FUNCTION_NAME'];
+    process.env['AWS_LAMBDA_FUNCTION_NAME'] = 'CreditGuardApprovalEndpointWorker';
+    try {
+      expect(() =>
+        verifyInboundIdentityClaims({
+          event: {
+            action: 'approve',
+            executionId: 'exec-worker-1',
+            authorizationHeader: `Bearer ${signHs256Jwt(buildJwtPayload())}`,
+          },
+          authConfig,
+          expectedAccountAlias: WINTER_FEST_ACCOUNT,
+          expectedAwsAccountId: EXPECTED_ACCOUNT_ID,
+        }),
+      ).toThrow(/lacks verified JWT signature|direct unauthenticated invocations are denied/i);
+    } finally {
+      if (prevLambdaEnv === undefined) {
+        delete process.env['AWS_LAMBDA_FUNCTION_NAME'];
+      } else {
+        process.env['AWS_LAMBDA_FUNCTION_NAME'] = prevLambdaEnv;
+      }
+    }
+
+    // Single allow-listed ARN + expired 60m arming window blocks mutations even when mutationsEnabled=true
+    const expiredArmWorkers = createS02WorkerHandlers({
+      store,
+      lambdaClient: lambdaTarget,
+      callbackClient,
+      authConfig,
+      serviceClock: () => '2026-12-18T22:25:00Z',
+      accountAlias: WINTER_FEST_ACCOUNT,
+      expectedAwsAccountId: EXPECTED_ACCOUNT_ID,
+      region: WINTER_FEST_REGION,
+      mutationsEnabled: true,
+      allowedMutationArn: `arn:aws:lambda:${WINTER_FEST_REGION}:${EXPECTED_ACCOUNT_ID}:function:winter-fest-rehearsal-clip-processor`,
+      mutationsArmedUntilUtc: '2026-12-18T22:20:00Z', // expired 5 min ago!
+    });
+    const expiredArmRes = await expiredArmWorkers.executeCapHandler({
+      executionId: 'exec-worker-1',
+      proposal,
+      operationKey: approveOut.operationKey!,
+      actorOrPolicyRef: 'operator-winter-fest',
+    });
+    expect(expiredArmRes.verificationState).toBe('not-attempted');
+
+    // SNS email notification publisher measures delivery delay and never exposes taskToken
+    const snsOut = await publishIncidentNotificationViaSns({
+      snsClient: {
+        async publish() {
+          return { messageId: 'sns-msg-1' };
+        },
+      },
+      topicArn: `arn:aws:sns:${WINTER_FEST_REGION}:${EXPECTED_ACCOUNT_ID}:credit-guard-alerts-winter-fest`,
+      incident: runLocalReplay().run2PostRehearsal.incident,
+      proposal,
+      approvalApiUrl: 'https://api.credit-guard.example',
+    });
+    expect(snsOut.messageId).toBe('sns-msg-1');
+    expect(snsOut.authenticatedActionUrl).not.toContain('taskToken');
 
     // Execute worker runs cap cleanly
     const execRes = await workers.executeCapHandler({

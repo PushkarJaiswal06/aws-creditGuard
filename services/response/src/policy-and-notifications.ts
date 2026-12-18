@@ -221,3 +221,52 @@ export function buildAuthenticatedIncidentNotification(params: {
     summary: `[${params.incident.region}] ${params.incident.explanation}`,
   };
 }
+
+export interface SnsPublishClient {
+  publish(input: {
+    readonly topicArn: string;
+    readonly subject: string;
+    readonly message: string;
+  }): Promise<{ readonly messageId: string }>;
+}
+
+/**
+ * Publishes an authenticated incident notification to an SNS email topic and
+ * measures actual delivery latency without exposing private callback tokens.
+ */
+export async function publishIncidentNotificationViaSns(params: {
+  readonly snsClient: SnsPublishClient;
+  readonly topicArn: string;
+  readonly incident: Incident;
+  readonly proposal: Proposal | null;
+  readonly approvalApiUrl: string;
+  readonly clockMs?: () => number;
+}): Promise<IncidentNotificationPayload & { readonly messageId: string }> {
+  const nowMs = params.clockMs ?? (() => Date.now());
+  const startMs = nowMs();
+  const basePayload = buildAuthenticatedIncidentNotification({
+    channel: 'email',
+    incident: params.incident,
+    proposal: params.proposal,
+    approvalApiUrl: params.approvalApiUrl,
+    measuredDeliveryDelayMs: 0,
+  });
+  const res = await params.snsClient.publish({
+    topicArn: params.topicArn,
+    subject: `Credit Guard [${params.incident.region}] ${params.incident.status}: ${params.incident.resourceId}`,
+    message: JSON.stringify({
+      incidentId: basePayload.incidentId,
+      region: basePayload.region,
+      status: basePayload.status,
+      proposalId: basePayload.proposalId,
+      authenticatedActionUrl: basePayload.authenticatedActionUrl,
+      summary: basePayload.summary,
+    }),
+  });
+  const delayMs = Math.max(0, nowMs() - startMs);
+  return {
+    ...basePayload,
+    measuredDeliveryDelayMs: delayMs,
+    messageId: res.messageId,
+  };
+}

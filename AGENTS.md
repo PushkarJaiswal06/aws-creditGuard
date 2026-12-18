@@ -25,3 +25,11 @@ Build the full product goal across Free and Paid accounts. Maintain a deployable
 - Exercise duplicate delivery, partial failure, rollback conflicts, and denied or expired approvals as appropriate. Preserve protected resources and shut off further mutations when action state is uncertain.
 - Keep secrets, real account identifiers, raw logs, and sensitive attachments out of tracked files and public evidence. Capture only what the scenario needs.
 - Maintain a cost and test log for AWS runs. Treat the documented event window, AWS access, and human authorization for mutating resources as real dependencies.
+
+## Frozen Scope & Live Mutation Rules (Dec 18–20)
+
+- Scope is frozen to S02 live proof (Pause with Undo / SQS disable), live `CALLBACK#*` deny proof, SNS email notifications, evidence/claims ledger, clean-checkout README, hosted `GET /` (after live S02), and demo video. No new adapters for NAT, RDS, Logs, API Gateway, Cost Explorer, or EC2 creator attribution; label S03 as fixture-based.
+- No live AWS mutation without the human typing explicit authorization. Allow-list exactly one Lambda ARN, and mutation arming expires automatically after ~60 minutes.
+- Never loosen a test to make it pass. Report the failure instead.
+- Stop and ask before any quota request, IAM change beyond the stack, or any change that weakens a deny.
+- After each phase, run tests and synth, then update the evidence log and `docs/planning/agentic-context-memory.md`.

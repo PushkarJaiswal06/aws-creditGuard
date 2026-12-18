@@ -26,6 +26,8 @@ import {
   aws_iam as iam,
   aws_lambda as lambda,
   aws_logs as logs,
+  aws_sns as sns,
+  aws_sns_subscriptions as snsSubscriptions,
   aws_stepfunctions as sfn,
 } from 'aws-cdk-lib';
 import { Construct } from 'constructs';
@@ -40,6 +42,7 @@ export interface CreditGuardS02ResponseStackProps extends StackProps {
   readonly retryScheduleMinutes?: number;
   readonly investigationScheduleMinutes?: number;
   readonly bedrockModelId?: string;
+  readonly operatorEmail?: string;
 }
 
 export const READ_ONLY_INVESTIGATOR_ACTIONS = [
@@ -89,6 +92,7 @@ export class CreditGuardS02ResponseStack extends Stack {
   public readonly approvalApi: apigwv2.HttpApi;
   public readonly outboxRetryRule: events.Rule;
   public readonly scheduledInvestigationRule: events.Rule;
+  public readonly notificationTopic?: sns.Topic;
   public readonly stateMachine: sfn.StateMachine;
 
   public constructor(scope: Construct, id: string, props: CreditGuardS02ResponseStackProps) {
@@ -537,6 +541,8 @@ export class CreditGuardS02ResponseStack extends Stack {
       CREDIT_GUARD_REGION: region,
       CREDIT_GUARD_RESPONSE_TABLE: this.responseTable.tableName,
       CREDIT_GUARD_MUTATIONS_ENABLED: 'false',
+      CREDIT_GUARD_ALLOWED_MUTATION_ARN: scopedLambdaResourceArn,
+      CREDIT_GUARD_MUTATIONS_ARMED_UNTIL_UTC: '1970-01-01T00:00:00Z',
     };
 
     const makeWorkerFn = (
@@ -735,6 +741,20 @@ export class CreditGuardS02ResponseStack extends Stack {
         includeExecutionData: false,
       },
     });
+
+    if (props.operatorEmail) {
+      this.notificationTopic = new sns.Topic(this, 'OperatorNotificationTopic', {
+        topicName: `credit-guard-alerts-${accountAlias}`,
+        displayName: 'Credit Guard Incident Alerts',
+      });
+      this.notificationTopic.addSubscription(
+        new snsSubscriptions.EmailSubscription(props.operatorEmail),
+      );
+      this.notificationTopic.grantPublish(this.investigatorRole);
+      new CfnOutput(this, 'OperatorNotificationTopicArn', {
+        value: this.notificationTopic.topicArn,
+      });
+    }
 
     new CfnOutput(this, 'ResponseTableName', {
       value: this.responseTable.tableName,
