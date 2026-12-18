@@ -1,13 +1,13 @@
 # Capability register
 
-Track evidence by account mode, service and region. [R06–R08](evidence-log.md) describe the 18 December review snapshot. A partial result covers only the listed behavior. Blocked marks a failed acceptance check. AWS verification remains open across the register. See the [team briefing](team-brief-2026-12-18.md).
+Track evidence by account mode, service and region. [R06–R08](evidence-log.md) describe the 18 December review snapshot. A partial result covers only the listed behavior. Blocked marks a failed acceptance check. The first scoped EC2 AWS lifecycle pilot has produced live evidence (R14). See the [team briefing](team-brief-2026-12-18.md).
 
 | Bible ID | Capability and acceptance check | Workstream | Status |
 | --- | --- | --- | --- |
-| FR-01 | One-command install from a fresh account, reachable dashboard, elapsed time recorded against 15 minutes | Platform | Partial replay R11 · scoped EC2 cloud assembly and bundle. Asset publication, live install and dashboard open |
+| FR-01 | One-command install from a fresh account, reachable dashboard, elapsed time recorded against 15 minutes | Platform | Partial live R14 · scoped EC2 deployment succeeded using a private asset and dedicated identity. Dashboard and full one-command installation open |
 | FR-02 | Wizard persists account mode, regions, coverage, budget/credits, contact and protection. Defaults Ask and dry-run | Experience | Planned |
-| FR-03 | Creation observation yields priced inventory, record event-to-arrival and arrival-to-inventory separately. Target median processing ≤2 min | Detection | Partial replay R11 · scoped packaged EC2 handler, synthetic rates and timing. Live median open |
-| FR-04 | Version rates for ≥12 meter kinds. Compare 10 reference configs to Pricing Calculator, target ≤15% error per comparable estimate | Detection | Partial replay R06 · 5 of ≥12 meter kinds. Reference price checks open |
+| FR-03 | Creation observation yields priced inventory, record event-to-arrival and arrival-to-inventory separately. Target median processing ≤2 min | Detection | Partial live R14 · four real EC2 lifecycle records in 0–4 seconds, versioned Price List pricing and redacted inventory. Broader repeatability and production creation attribution open |
+| FR-04 | Version rates for ≥12 meter kinds. Compare 10 reference configs to Pricing Calculator, target ≤15% error per comparable estimate | Detection | Partial live R14 · t3.micro and gp3 AWS Price List rates; 5 meter kinds in replay. ≥12 meters and 10 reference configurations open |
 | FR-05 | Five-minute scans and one-minute drill-down where supported, with metering and fallback | Detection | Partial local R06 · CloudWatch sweep and resolution checks. Scheduling and cost open |
 | FR-06 | Usage spikes trigger for meaningful projected impact, evaluate benign bursts and sensitivity | Detection | Partial replay R06 · Lambda spike and benign burst. Sensitivity calibration open |
 | FR-07 | Forgotten-resource detector combines age, observed activity and declared work windows. Evidence cites each signal | Detection | Partial replay R06 · age, windows and fresh idle checks. Live intent and activity feed open |
