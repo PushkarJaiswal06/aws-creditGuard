@@ -68,6 +68,8 @@ export function evaluateActionAuthorization(
       region: proposal.region,
       resourceId: proposal.resourceId,
       service: proposal.service,
+      mode: proposal.mode,
+      dryRun: proposal.dryRun,
       action: proposal.action,
       parameters: proposal.parameters,
       observedPreState: proposal.observedPreState,

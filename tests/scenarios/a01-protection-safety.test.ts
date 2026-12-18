@@ -34,6 +34,8 @@ function createProposalForTarget(resourceId: string, expiresAtUtc = '2026-12-18T
         region: WINTER_FEST_REGION,
         resourceId,
         service: 'aws-lambda',
+        mode: 'ask',
+        dryRun: true,
         action: 'set-lambda-concurrency-cap',
         parameters,
         observedPreState,

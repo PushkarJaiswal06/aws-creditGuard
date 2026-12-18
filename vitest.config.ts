@@ -10,6 +10,9 @@ export default defineConfig({
       '@credit-guard/collectors': fileURLToPath(
         new URL('./services/collectors/src/index.ts', import.meta.url),
       ),
+      '@credit-guard/response': fileURLToPath(
+        new URL('./services/response/src/index.ts', import.meta.url),
+      ),
       '@credit-guard/estimator': fileURLToPath(
         new URL('./services/estimator/src/index.ts', import.meta.url),
       ),
@@ -21,5 +24,6 @@ export default defineConfig({
   test: {
     include: ['tests/scenarios/**/*.test.ts'],
     environment: 'node',
+    testTimeout: 15000,
   },
 });

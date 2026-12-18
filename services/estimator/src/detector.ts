@@ -277,6 +277,7 @@ export interface EvaluateSpikeParams {
   readonly policyVersion?: string;
   readonly proposalTtlSeconds?: number;
   readonly detectorVersion?: string;
+  readonly dryRun?: boolean;
   readonly sha256?: (input: string) => string;
 }
 
@@ -857,12 +858,15 @@ export function evaluateLambdaSpikeScenario(params: EvaluateSpikeParams): SpikeE
         reservedConcurrentExecutions: intent.proposedCapConcurrency,
       };
 
+      const dryRun = params.dryRun ?? true;
       const proposalDigest = sha256(
         canonicalizeProposalForDigest({
           accountAlias: intent.accountAlias,
           region: intent.region,
           resourceId: intent.resourceId,
           service: 'aws-lambda',
+          mode: 'ask',
+          dryRun,
           action: 'set-lambda-concurrency-cap',
           parameters,
           observedPreState,
@@ -880,7 +884,7 @@ export function evaluateLambdaSpikeScenario(params: EvaluateSpikeParams): SpikeE
         resourceId: intent.resourceId,
         service: 'aws-lambda',
         mode: 'ask',
-        dryRun: true,
+        dryRun,
         action: 'set-lambda-concurrency-cap',
         parameters,
         observedPreState,

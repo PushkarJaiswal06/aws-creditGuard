@@ -424,6 +424,8 @@ export interface ProposalDigestInput {
   readonly region: string;
   readonly resourceId: string;
   readonly service: 'aws-lambda';
+  readonly mode: 'ask';
+  readonly dryRun: boolean;
   readonly action: CatalogAction;
   readonly parameters: { readonly reservedConcurrentExecutions: number };
   readonly observedPreState: {
@@ -440,6 +442,8 @@ export function canonicalizeProposalForDigest(input: ProposalDigestInput): strin
     region: input.region,
     resourceId: input.resourceId,
     service: input.service,
+    mode: input.mode,
+    dryRun: input.dryRun,
     action: input.action,
     parameters: input.parameters,
     observedPreState: input.observedPreState,

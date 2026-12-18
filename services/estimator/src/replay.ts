@@ -95,6 +95,8 @@ export function runLocalReplay(): ReplayCheckpointReport {
         region: WINTER_FEST_REGION,
         resourceId: LIVESTREAM_LAMBDA_ID,
         service: 'aws-lambda',
+        mode: 'ask',
+        dryRun: true,
         action: 'set-lambda-concurrency-cap',
         parameters: syntheticProtectedParams,
         observedPreState: syntheticProtectedPreState,

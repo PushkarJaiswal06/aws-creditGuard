@@ -1,0 +1,29 @@
+{
+  "name": "@credit-guard/response",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b"
+  },
+  "dependencies": {
+    "@aws-sdk/client-dynamodb": "3.1192.0",
+    "@aws-sdk/client-lambda": "3.1192.0",
+    "@aws-sdk/client-sts": "3.1192.0",
+    "@credit-guard/collectors": "workspace:*",
+    "@credit-guard/contracts": "workspace:*",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.3"
+  }
+}

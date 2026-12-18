@@ -302,7 +302,7 @@ export function createAwsSdkStsClient(params: {
   };
 }
 
-function createSdkScopeExecutor<TSdkClient extends { readonly config: Record<string, unknown> }>(params: {
+export function createSdkScopeExecutor<TSdkClient extends { readonly config: Record<string, unknown> }>(params: {
   readonly sdkClient: TSdkClient;
   readonly clientName: string;
   readonly expectedRegion: string;
