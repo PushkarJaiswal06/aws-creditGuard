@@ -22,6 +22,7 @@ export default defineConfig({
     },
   },
   test: {
+    fileParallelism: false,
     include: ['tests/scenarios/**/*.test.ts'],
     environment: 'node',
     testTimeout: 15000,

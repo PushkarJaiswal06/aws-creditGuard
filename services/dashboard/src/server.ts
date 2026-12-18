@@ -75,6 +75,12 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
           body['protectionStatus'] === 'unmanaged'
             ? { protectionStatus: body['protectionStatus'] }
             : {}),
+          ...(Array.isArray(body['monitoredRegions'])
+            ? { monitoredRegions: body['monitoredRegions'].map(String) }
+            : {}),
+          ...(typeof body['notificationContact'] === 'string'
+            ? { notificationContact: body['notificationContact'] }
+            : {}),
         });
         sendJson(res, 200, state.onboarding);
         return;

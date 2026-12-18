@@ -20,12 +20,14 @@ export interface OperatorSessionSummary {
 export interface OnboardingProfile {
   readonly accountAlias: string;
   readonly region: string;
+  readonly monitoredRegions?: readonly string[];
   readonly accountMode: 'free' | 'paid';
   readonly monthlyBudgetUsd: number;
   readonly creditRemainingUsd: number;
   readonly creditExpiresAtUtc: string | null;
   readonly protectionStatus: 'opted-in' | 'protected' | 'unmanaged';
   readonly protectedWindowSummary: string;
+  readonly notificationContact?: string;
   readonly mutationsEnabled: boolean;
 }
 
@@ -42,6 +44,19 @@ export interface DashboardState {
   readonly onboarding: OnboardingProfile;
   readonly incident: Incident | null;
   readonly revisions?: readonly IncidentRevisionRecord[];
+  readonly auditHistory?: readonly {
+    readonly sequence: number;
+    readonly phase: string;
+    readonly outcome: string;
+    readonly reason: string;
+    readonly recordedAtUtc: string;
+  }[];
+  readonly policies?: readonly {
+    readonly policyId: string;
+    readonly policyVersion: string;
+    readonly status: 'active' | 'revoked' | 'expired';
+    readonly summary: string;
+  }[];
   readonly evidence: readonly Evidence[];
   readonly proposal: Proposal | null;
   readonly forecast: Forecast | null;
@@ -69,12 +84,14 @@ export function createInitialDashboardState(params: {
     onboarding: {
       accountAlias: params.accountAlias,
       region: params.region,
+      monitoredRegions: [params.region],
       accountMode: 'free',
       monthlyBudgetUsd: 100,
       creditRemainingUsd: 140,
       creditExpiresAtUtc: '2027-03-14T18:55:57Z',
       protectionStatus: 'opted-in',
       protectedWindowSummary: 'Livestream protected 18:00Z–21:00Z daily',
+      notificationContact: 'ops-oncall@example.invalid',
       mutationsEnabled: false,
     },
     incident: null,
@@ -203,6 +220,20 @@ export function renderDashboardHtml(state: DashboardState): string {
     )
     .join('\n');
 
+  const policyRows = (state.policies ?? [])
+    .map(
+      (p) =>
+        `<li><strong>${escapeHtml(p.policyId)}</strong> (<code>${escapeHtml(p.policyVersion)}</code>) · <span>${escapeHtml(p.status)}</span> — ${escapeHtml(p.summary)}</li>`,
+    )
+    .join('\n');
+
+  const auditRows = (state.auditHistory ?? [])
+    .map(
+      (a) =>
+        `<li><strong>#${a.sequence}</strong> [${escapeHtml(a.phase)}] <code>${escapeHtml(a.outcome)}</code> — ${escapeHtml(a.reason)} <time datetime="${escapeHtml(a.recordedAtUtc)}">${escapeHtml(a.recordedAtUtc)}</time></li>`,
+    )
+    .join('\n');
+
   const canAct = state.session.signedIn && state.session.mfaAssured && state.proposal !== null;
 
   return `<!DOCTYPE html>
@@ -232,7 +263,8 @@ export function renderDashboardHtml(state: DashboardState): string {
     button:disabled { opacity: 0.45; cursor: not-allowed; }
     @media (max-width: 720px) {
       .grid { grid-template-columns: 1fr; }
-      header, main { padding: 0.75rem; }
+      header, main { padding: 0.75rem; max-width: 100%; overflow-x: hidden; }
+      .card { min-width: 0; }
     }
   </style>
 </head>
@@ -270,6 +302,11 @@ export function renderDashboardHtml(state: DashboardState): string {
           <option value="opted-in" ${state.onboarding.protectionStatus === 'opted-in' ? 'selected' : ''}>Opted-In (Ask Before Cap)</option>
           <option value="protected" ${state.onboarding.protectionStatus === 'protected' ? 'selected' : ''}>Protected (Never Cap)</option>
         </select>
+        <label for="monitored-regions">Monitored Regions</label>
+        <input id="monitored-regions" name="monitoredRegions" type="text" value="${escapeHtml((state.onboarding.monitoredRegions ?? [state.onboarding.region]).join(', '))}" />
+        <label for="notification-contact">Notification Contact</label>
+        <input id="notification-contact" name="notificationContact" type="email" value="${escapeHtml(state.onboarding.notificationContact ?? '')}" />
+        <button type="submit" style="margin-top: 0.75rem;">Save Onboarding Guardrails</button>
       </form>
       <p><strong>Protected Windows:</strong> ${escapeHtml(state.onboarding.protectedWindowSummary)}</p>
     </section>
@@ -289,15 +326,25 @@ export function renderDashboardHtml(state: DashboardState): string {
           : '<p>No active cap proposal.</p>'
       }
       <div class="actions" role="group" aria-label="Proposal response actions">
-        <button type="button" class="approve" ${canAct ? '' : 'disabled'} aria-label="Approve proposal">Approve (Alt+A)</button>
-        <button type="button" class="decline" ${canAct ? '' : 'disabled'} aria-label="Decline proposal">Decline (Alt+D)</button>
-        <button type="button" class="undo" ${state.session.signedIn ? '' : 'disabled'} aria-label="Request explicit undo">Explicit Undo (Alt+U)</button>
+        <button id="btn-approve" type="button" class="approve" ${canAct ? '' : 'disabled'} aria-label="Approve proposal">Approve (Alt+A)</button>
+        <button id="btn-decline" type="button" class="decline" ${canAct ? '' : 'disabled'} aria-label="Decline proposal">Decline (Alt+D)</button>
+        <button id="btn-undo" type="button" class="undo" ${state.session.signedIn ? '' : 'disabled'} aria-label="Request explicit undo">Explicit Undo (Alt+U)</button>
       </div>
+    </section>
+
+    <section class="card" aria-labelledby="policies-heading">
+      <h2 id="policies-heading">Cedar &amp; Standing Policies</h2>
+      <ul>${policyRows || '<li>Default Cedar Ask/Dry-Run policy active.</li>'}</ul>
     </section>
 
     <section class="card" aria-labelledby="timeline-heading">
       <h2 id="timeline-heading">Incident Timeline &amp; Revisions</h2>
       <ul>${timelineRows || '<li>No durable incident revisions recorded yet.</li>'}</ul>
+    </section>
+
+    <section class="card" aria-labelledby="audit-heading">
+      <h2 id="audit-heading">Verification &amp; Audit History</h2>
+      <ul>${auditRows || '<li>No audit entries recorded yet.</li>'}</ul>
     </section>
 
     <section class="card" aria-labelledby="notifications-heading" style="grid-column: 1 / -1;">
@@ -332,6 +379,12 @@ export function renderDashboardHtml(state: DashboardState): string {
           body: JSON.stringify({ action: action, executionId: window.__cgExecutionId || 'exec-ui' })
         });
       }
+      var btnA = document.getElementById('btn-approve');
+      var btnD = document.getElementById('btn-decline');
+      var btnU = document.getElementById('btn-undo');
+      if (btnA) btnA.addEventListener('click', function () { sendDecision('approve'); });
+      if (btnD) btnD.addEventListener('click', function () { sendDecision('decline'); });
+      if (btnU) btnU.addEventListener('click', function () { sendDecision('undo'); });
       document.addEventListener('keydown', function (e) {
         if (!e.altKey) return;
         if (e.key.toLowerCase() === 'a') sendDecision('approve');

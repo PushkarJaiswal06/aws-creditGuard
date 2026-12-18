@@ -81,7 +81,16 @@ describe('FR-01/02/08/12/13/17/25 Operator dashboard, onboarding, accessibility,
     expect(signedInHtml).toContain('Skip to main content');
     expect(signedInHtml).toContain(':focus-visible');
     expect(signedInHtml).toContain('@media (max-width: 720px)');
+    expect(signedInHtml).toContain('overflow-x: hidden');
     expect(signedInHtml).toContain('aria-live="polite"');
+    expect(signedInHtml).toContain('Cedar &amp; Standing Policies');
+    expect(signedInHtml).toContain('Verification &amp; Audit History');
+    expect(signedInHtml).toContain('Monitored Regions');
+    expect(signedInHtml).toContain('Notification Contact');
+    expect(signedInHtml).toContain('Save Onboarding Guardrails');
+    expect(signedInHtml).toContain('id="btn-approve"');
+    expect(signedInHtml).toContain('id="btn-decline"');
+    expect(signedInHtml).toContain('id="btn-undo"');
     expect(signedInHtml).toContain('Approve (Alt+A)');
     expect(signedInHtml).toContain('Decline (Alt+D)');
     expect(signedInHtml).toContain('Explicit Undo (Alt+U)');

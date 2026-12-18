@@ -1,28 +1,64 @@
-# Credit Guard · Agentic Context Memory
+# Credit Guard · Agentic Context Memory & Teammate Handover
 
-> Maintained before and after each implementation turn to preserve exact verified state, commit history, active constraints, and next steps.
+> **Append-only context log.** Read this document before starting work and append/update verified state after completing each phase so any teammate or agent can resume immediately with full context.
 
-## 1. Current Git & Verification Baseline
+---
 
-- **Branch / Remote**: `main` -> `origin/main` (`https://github.com/PushkarJaiswal06/aws-creditGuard.git`)
-- **Latest Pushed Commit**: `abc40ae` (`feat(estimator,docs): add 12-meter catalog, reconciliation, policy/brake tests, and R15 register updates`)
-- **Prior Checkpoint Commits**: `fb8ace0` (AWS status), `c7301f7` (Project Bible), `4e16378` (S02 cloud workers & scheduled investigator), `15c9927` (Operator dashboard HTTP app)
-- **Latest Verified Run (19/19 test files, 110/110 tests)**:
-  - `pnpm build` (`tsc -b`, `bundle:lambda`, `bundle:workers`): **passed** (`0`)
-  - `pnpm typecheck`: **passed** (`0`)
-  - `pnpm test`: **19 test files, 110 tests passed** (`0`)
-  - All 6 demos (`demo:json`, `demo:collector:json`, `demo:view:json`, `demo:ingest:json`, `demo:investigate`, `demo:response`): **passed** (`0`)
-  - All 3 CDK synths (`pnpm synth:infra`, `node infra/dist/synth-cli.js --s02`, `node infra/dist/s02-deploy-app.js`): **passed** (`0`)
+## 1. Repository Architecture & Package Map
 
-## 2. Live AWS & Environment Constraints
+- **`packages/contracts`**: Shared Zod-validated contracts (`common`, `ec2`, `funding`, `incident`, `collector`, `common-view`, `response`) including `IncidentWakeLeaseSchema`, `InvestigationResultRecordSchema`, `PrivateCallbackRecordSchema`, `ApprovalOutboxRecordSchema`.
+- **`services/collectors`**: Read-only AWS SDK v3 adapters (`CloudWatchClient`, `LambdaClient`, `EC2Client`, `STSClient`, `PricingClient`) wrapped in `createSdkScopeExecutor` (fail-closed region, per-client STS `GetCallerIdentity` binding, rotating credential pinning, zero sensitive field leakage).
+- **`services/estimator`**: Versioned pricing (`PRICE_CATALOG_V1`, `EXTENDED_PRICE_CATALOG_V2` with 12 meters + 10-config `<=15%` calibration), Free/Paid funding forecaster (`computeFundingForecast`), Lambda & EC2 detectors, `CommonIncidentView`, `reconcileForecastVsBilled`, `formatBenchmarkCsv`, `estimateGuardOperatingCost`, `evaluateExtendedServiceIncident` (`S03 / EXT-05`), and CLI demos.
+- **`services/investigator`**: `@strands-agents/sdk@1.29.0` read-only investigator (`createInvestigationSession`, `investigateIncident`, `createBedrockInvestigationModel`, `investigateIncidentWithBedrockFallback`) with bounded evidence tools and deterministic fallback.
+- **`services/response`**:
+  - `dynamodb-store.ts` & `aws-dynamodb-store.ts`: Conditional transactions, `OUTBOX_PENDING` timer index, `CALLBACK#*` private vault, `FUNDING#*`, `INVESTIGATION#*`, `WAKE#*`, hash-chained `AUDIT`.
+  - `cedar-policy.ts`: `@cedar-policy/cedar-wasm@4.16.0` strict schema validation & authorization.
+  - `executor.ts` & `workflow.ts`: Ask/dry-run defaults, `killSwitchEngaged`, Step Functions Standard ASL definition (`buildS02ApprovalStateMachineDefinition`).
+  - `s02-lambda-workers.ts` & `scheduled-investigation.ts`: All 9 packaged CJS Lambda handlers (`initCallbackHandler`, `approvalEndpointHandler`, `retryOutboxDeliveryHandler`, `consumeAndLockHandler`, `executeCapHandler`, `recoverAmbiguousHandler`, `verifyFollowUpHandler`, `executeUndoHandler`, `scheduledInvestigatorHandler`) + `cedar_wasm_bg.wasm`.
+  - `policy-and-notifications.ts`: Standing policy >=3 approvals + revocation (`FR-20`), timed opt-in brake (`FR-21`), unified dashboard/email/chat notifications (`FR-13 / EXT-06`).
+- **`services/dashboard`**: Authenticated operator console (`createDashboardHttpServer`, `buildDemoDashboardServer`, `renderDashboardHtml`) with Cognito MFA session verification, onboarding (Free/Paid, regions, contact, protection), policies, incident timeline, audit history, approve/decline/undo (`Alt+A/D/U`), and 390px mobile layout.
+- **`infra`**:
+  - `ec2-ingestion-stack.ts` & `read-only-app.ts`: Scoped read-only EC2 S01 EventBridge ingestion stack (live-verified `R14`).
+  - `s02-response-stack.ts` & `s02-deploy-app.ts`: S02 Step Functions Standard + DynamoDB + API Gateway v2 `HttpJwtAuthorizer` + Cognito `UserPool` + 9 scoped Lambda workers + EventBridge retry & investigation schedules (`CREDIT_GUARD_MUTATIONS_ENABLED="false"`).
+- **`scripts`**: `install-and-verify.ps1` (one-command install/build/typecheck/test/synth with elapsed time), `teardown.ps1`, `demo-response.mjs`, `demo-investigation.mjs`.
 
-- **Free-plan credits**: USD 140 remaining, expires `2027-03-14T18:55:57Z` (USD 5 test ceiling).
-- **Lambda concurrency**: Regional quota = 10 (`CASE_OPENED` for 1,001); keep `CREDIT_GUARD_MUTATIONS_ENABLED="false"`.
-- **Bedrock Nova Micro**: `NOT_AUTHORIZED` / `Operation not allowed` in `us-east-1`; keep deterministic fallback enabled.
-- **EC2 S01 pilot**: Live verified in `us-east-1` (`R14`, 4 redacted events, `USD 0.011276712329/hr`, cleaned up).
+---
 
-## 3. Active Implementation Plan
+## 2. Cumulative Git History (`origin/main`)
 
-- **Plan 1 (`FR-01 / FR-25` · Complete)**: One-command install & reachable dashboard runner (`pnpm start:dashboard`, [services/dashboard/src/cli.ts](file:///d:/Code/credit-guard/services/dashboard/src/cli.ts), [scripts/install-and-verify.ps1](file:///d:/Code/credit-guard/scripts/install-and-verify.ps1)) wired to `runLocalReplay()`, `InMemoryDynamoDbResponseStore`, and `createS02WorkerHandlers` with `mutationsEnabled: false`, verified end-to-end over HTTP `fetch`.
-- **Plan 2 (`EXT-05 / EXT-06` · Next)**: Multi-region collectors & S03 Bedrock/NAT/RDS scoped adapters behind `createSdkScopeExecutor`.
-- **Plan 3 (Live AWS)**: Deploy `infra/src/s02-deploy-app.ts` after Codex/human authorization and AWS quota/Bedrock resolution.
+| Commit | Summary |
+|---|---|
+| `5414041` | 98-test checkpoint: funding fixes, EC2 ingestion, S02 response store/workflow, Strands investigator, demos |
+| `07d6a15` / `a68efe0` | Live AWS EC2 S01 pilot (`R14`) & evidence log updates |
+| `c7301f7` | Preserved byte-identical `docs/planning/Credit Guard Project Bible (AWS Winter Hacks 2026).md` |
+| `fb8ace0` | Recorded AWS access results and next implementation review |
+| `4e16378` | Hardened S02 workers, API Gateway JWT authorizer, Cognito MFA mapping, authoritative outbox recovery, scheduled Strands investigator, wake leases, and `s02-deploy-app.ts` |
+| `15c9927` | Added `@credit-guard/dashboard` authenticated HTTP server & UI tests |
+| `abc40ae` | Added 12-meter catalog, calibration, reconciliation, CSV, Guard cost, S03/EXT-05, standing policy, timed brake, notifications, and `R15` register updates |
+| `fa2ea07` | Added `pnpm start:dashboard`, `scripts/install-and-verify.ps1`, and `docs/planning/agentic-context-memory.md` |
+
+---
+
+## 3. Live AWS Environment & Constraints (Preserve!)
+
+- **Account/Region**: `us-east-1`, Free-plan credits **USD 140** remaining, expiry `2027-03-14T18:55:57Z`. Hard USD 5 testing ceiling.
+- **Verified Live Access**: EC2, EventBridge, AWS Price List (`R14`: 4 redacted events, `USD 0.011276712329/hr`), CloudWatch dashboards/alarms, Auto Scaling, Load Balancers, Free Tier API.
+- **Pending AWS Support / Quotas**:
+  - Regional Lambda concurrency quota = `10` (`CASE_OPENED` for `1,001`). Do NOT assume positive cap until applied quota updates; keep `CREDIT_GUARD_MUTATIONS_ENABLED="false"`.
+  - Bedrock Nova Micro: `NOT_AUTHORIZED` / `Operation not allowed` in `us-east-1` despite scoped IAM; keep deterministic fallback enabled.
+- **Safety Rules**: Never store secrets, real 12-digit account IDs, or raw logs in tracked files; never enable mutations or run live AWS mutations without explicit human/Codex target authorization.
+
+---
+
+## 4. Verification Log
+
+- **`R16` (Dec 18, 2026 · Latest)**:
+  - `pnpm install:verify` (`scripts/install-and-verify.ps1 -Offline`): **passed in 85.2s** (install + `pnpm build` + `pnpm typecheck` + `19/19` test files / `110/110` tests + offline CDK synths).
+  - `vitest.config.ts` sets `fileParallelism: false` to prevent concurrent Windows `AssetStaging` `EPERM: rename` races.
+
+---
+
+## 5. Remaining Implementation Queue
+
+1. **Plan 2 (`EXT-05 / EXT-06` · Next)**: Multi-region collectors & S03 Bedrock/NAT/RDS/Logs/API Gateway scoped AWS SDK adapters behind `createSdkScopeExecutor`.
+2. **Plan 3 (Live AWS Deployment & Proof)**: Once AWS quota (`1,001`) and Bedrock access clear, deploy `infra/src/s02-deploy-app.ts` with Codex/human authorization, verify Cognito Hosted UI + 390px browser pass, record live S02 evidence, and run `scripts/teardown.ps1 -DestroyAwsStack`.
