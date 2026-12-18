@@ -1,5 +1,9 @@
 # Workstream handoffs
 
+## Active assignment · December 18 · resume here
+
+Read [the four checkpoints and AWS integration plan](integration-resume.md) first. This supersedes the older queue below. Antigravity owns implementation and regression tests. Codex owns AWS changes and review. Keep the pending worker and investigator changes uncommitted until reviewed. Preserve the local Project Bible.
+
 ## Active review · December 18 · cloud worker integration · hold commit
 
 **Latest independent checkpoint:** build, typecheck and 103/103 tests across 16 files passed (21:20 IST). Antigravity is fixing the remaining identity, callback IAM and retry scheduling boundaries, then implementing scheduled collector -> durable incident memory/wake -> live-model Strands integration (FR-05/10/11). AWS quota request for 1,001 is pending after the API rejected 120; do not enable mutations. Nova Micro/Lite are regionally listed but account authorization is not established. Configure the model ID and narrow runtime IAM, use explicit fallback when necessary, and leave the changes uncommitted until review.
