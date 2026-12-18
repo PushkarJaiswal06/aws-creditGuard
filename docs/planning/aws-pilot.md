@@ -50,3 +50,8 @@ All four records passed redaction. The first record reports real observations, n
 ## Pilot result and teardown
 
 Run window 15:34:59–15:42:58 UTC, exit 0. The script reports observedLive=true, passed=true, cleanupComplete=true and no cleanup errors. The EC2 instance was terminated, the collector CloudFormation stack deleted, and the private artifact bucket removed. Independent checks found zero nonterminated tagged instances, zero tagged volumes, zero pilot log groups, DELETE_COMPLETE for the stack, and an inaccessible removed asset bucket. Dedicated IAM deployment and ingestion roles remain for subsequent authorized pilots. The hourly compute plus storage estimate was USD 0.011276712329; actual billed cost is pending billing refresh. No response action, credits forecast or Bedrock invocation was part of this pilot.
+
+## Follow-up account checks · December 18
+
+- Lambda quota remains 10. A request for 120 was rejected because the Service Quotas API requires a value above the default 1,000. The minimum valid request, 1,001 concurrent executions, was submitted using account-administration authentication, with status PENDING. Keep dedicated workload bounds and the $5 pilot ceiling independent of the quota. Recheck the applied quota before attempting a positive concurrency cap.
+- Account administration successfully listed the Bedrock catalog in us-east-1. Amazon Nova Micro and Lite have on-demand entries. GetFoundationModelAvailability reported region, agreement and entitlement available, but authorization NOT_AUTHORIZED for both. No inference request was made. The live investigator requires a separate least-privilege runtime identity and verified model access. Use explicit fallback if unavailable.
