@@ -42,7 +42,7 @@
 
 ## 3. Live AWS Environment & Constraints (Preserve!)
 
-- **Account/Region**: `us-east-1`, Free-plan credits **USD 140** remaining, expiry `2027-03-14T18:55:57Z`. Hard USD 5 testing ceiling.
+- **Account/Region**: `us-east-1`, Free-plan credits **USD 140** remaining (up from `USD 100` initial observed in `aws-pilot.md` after `+USD 40` Free-plan activity credit earned between checks), expiry `2027-03-14T18:55:57Z`. Hard USD 5 testing ceiling.
 - **Verified Live Access**: EC2, EventBridge, AWS Price List (`R14`: 4 redacted events, `USD 0.011276712329/hr`), CloudWatch dashboards/alarms, Auto Scaling, Load Balancers, Free Tier API.
 - **Pending AWS Support / Quotas**:
   - Regional Lambda concurrency quota = `10` (`CASE_OPENED` for `1,001`). Do NOT assume positive cap until applied quota updates; keep `CREDIT_GUARD_MUTATIONS_ENABLED="false"`.
@@ -56,7 +56,7 @@
 - **`R17` (Dec 18, 2026 · Latest)**:
   - `pnpm install:verify` (`scripts/install-and-verify.ps1 -Offline`): **passed in 70.6s** (`19/19` test files, `110/110` tests, offline CDK synths, all 6 demos, `git diff --check`).
   - Frozen scope & safety rules added to `AGENTS.md`: HS256 blocked in deployed Lambda runtime, single allow-listed ARN + expiring `CREDIT_GUARD_MUTATIONS_ARMED_UNTIL_UTC`, SNS email notification publisher, and `docs/planning/claims-ledger.md` (`LIVE-MEASURED` / `FIXTURE` / `MODELED`).
-  - Consolidated status matrix created at [docs/planning/full-status-matrix.md](file:///d:/Code/credit-guard/docs/planning/full-status-matrix.md) covering `S01–S05`, `A01–A09`, `FR-01–FR-26`, `EXT-01–EXT-06`, and `V1–V16`.
+  - Consolidated status matrix created at [docs/planning/full-status-matrix.md](full-status-matrix.md) covering `S01–S05`, `A01–A09`, `FR-01–FR-26`, `EXT-01–EXT-06`, and `V1–V16`.
 
 ---
 
