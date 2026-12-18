@@ -1,0 +1,199 @@
+import { createHmac } from 'node:crypto';
+import type { AddressInfo } from 'node:net';
+import { describe, expect, it } from 'vitest';
+import {
+  buildBrowserApprovalHttpRequest,
+  createDashboardHttpServer,
+  createInitialDashboardState,
+  renderDashboardHtml,
+  signInOperatorSession,
+  updateOnboardingProfile,
+} from '../../services/dashboard/src/index.js';
+import {
+  runLocalReplay,
+  WINTER_FEST_ACCOUNT,
+  WINTER_FEST_REGION,
+} from '@credit-guard/estimator';
+
+describe('FR-01/02/08/12/13/17/25 Operator dashboard, onboarding, accessibility, and mobile layout', () => {
+  it('supports onboarding Free/Paid guardrails, MFA sign-in, safe /v1/approvals payloads, and accessible responsive HTML', () => {
+    const fullReplay = runLocalReplay();
+    const replay = fullReplay.run2PostRehearsal;
+    let state = createInitialDashboardState({
+      accountAlias: WINTER_FEST_ACCOUNT,
+      region: WINTER_FEST_REGION,
+      issuer: 'https://cognito-idp.us-east-1.amazonaws.com/us-east-1_example',
+      audience: 'client-123',
+      provenance: 'synthetic-fixture',
+    });
+
+    // Unauthenticated state disables approve/decline/undo buttons
+    const loggedOutHtml = renderDashboardHtml({
+      ...state,
+      incident: replay.incident,
+      evidence: replay.evidence,
+      proposal: replay.proposal,
+      forecast: fullReplay.freeRunwayDepletionEarlier,
+    });
+    expect(loggedOutHtml).toContain('Not signed in');
+    expect(loggedOutHtml).toContain('disabled');
+    expect(loggedOutHtml).toContain('Synthetic Fixture Replay');
+    expect(loggedOutHtml).toContain('Mutations Disabled (Ask / Dry-Run)');
+
+    // Update onboarding to Paid mode (UI cannot arm mutations)
+    state = updateOnboardingProfile(state, {
+      accountMode: 'paid',
+      monthlyBudgetUsd: 250,
+      creditRemainingUsd: 0,
+      creditExpiresAtUtc: null,
+      mutationsEnabled: true, // forced false by updateOnboardingProfile
+    });
+    expect(state.onboarding.mutationsEnabled).toBe(false);
+
+    // Sign in with Cognito MFA
+    state = signInOperatorSession(state, {
+      actorId: 'operator-winter-fest',
+      issuer: 'https://cognito-idp.us-east-1.amazonaws.com/us-east-1_example',
+      audience: 'client-123',
+      mfaAssured: true,
+      roles: ['credit-guard:approver', 'credit-guard:undo-operator'],
+      expiresAtUtc: '2026-12-19T02:00:00Z',
+    });
+
+    const signedInHtml = renderDashboardHtml({
+      ...state,
+      incident: replay.incident,
+      evidence: replay.evidence,
+      proposal: replay.proposal,
+      forecast: fullReplay.paidZeroCreditBaseline,
+      notifications: [
+        {
+          id: 'notif-1',
+          severity: 'warning',
+          message: 'Rehearsal spike detected; dry-run cap preview ready.',
+          recordedAtUtc: '2026-12-18T22:16:00Z',
+        },
+      ],
+    });
+
+    // Verify accessibility, keyboard navigation, and mobile responsiveness
+    expect(signedInHtml).toContain('Skip to main content');
+    expect(signedInHtml).toContain(':focus-visible');
+    expect(signedInHtml).toContain('@media (max-width: 720px)');
+    expect(signedInHtml).toContain('aria-live="polite"');
+    expect(signedInHtml).toContain('Approve (Alt+A)');
+    expect(signedInHtml).toContain('Decline (Alt+D)');
+    expect(signedInHtml).toContain('Explicit Undo (Alt+U)');
+    expect(signedInHtml).not.toContain('taskToken');
+    expect(signedInHtml).not.toContain('sessionClaims');
+
+    // Verify browser /v1/approvals request omits taskToken and sessionClaims
+    const req = buildBrowserApprovalHttpRequest({
+      action: 'approve',
+      executionId: 'exec-ui-1',
+      bearerToken: 'eyJ.mock.jwt',
+      proposal: replay.proposal!,
+    });
+    expect(req.method).toBe('POST');
+    expect(req.path).toBe('/v1/approvals');
+    expect(req.headers.authorization).toBe('Bearer eyJ.mock.jwt');
+    expect(req.body).not.toContain('taskToken');
+    expect(req.body).not.toContain('sessionClaims');
+  });
+
+  it('serves the authenticated HTTP dashboard app, persists onboarding, verifies Cognito MFA JWT, and forwards /v1/approvals', async () => {
+    const fullReplay = runLocalReplay();
+    const replay = fullReplay.run2PostRehearsal;
+    const issuer = 'https://cognito-idp.us-east-1.amazonaws.com/us-east-1_example';
+    const audience = 'client-123';
+    const secret = 'test-dashboard-hs256-secret';
+    const initialState = {
+      ...createInitialDashboardState({
+        accountAlias: WINTER_FEST_ACCOUNT,
+        region: WINTER_FEST_REGION,
+        issuer,
+        audience,
+        provenance: 'synthetic-fixture',
+      }),
+      incident: replay.incident,
+      evidence: replay.evidence,
+      proposal: replay.proposal,
+      forecast: fullReplay.freeRunwayDepletionEarlier,
+    };
+
+    const headerB64 = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' }), 'utf8').toString('base64url');
+    const payloadB64 = Buffer.from(
+      JSON.stringify({
+        iss: issuer,
+        aud: audience,
+        sub: 'operator-winter-fest',
+        'cognito:groups': ['credit-guard:approver'],
+        'cognito:amr': ['SOFTWARE_TOKEN_MFA'],
+        auth_time: Math.floor(Date.parse('2026-12-18T22:00:00Z') / 1000),
+        exp: Math.floor(Date.parse('2026-12-19T02:00:00Z') / 1000),
+        jti: 'dash-jti-1',
+      }),
+      'utf8',
+    ).toString('base64url');
+    const sigB64 = createHmac('sha256', secret).update(`${headerB64}.${payloadB64}`).digest('base64url');
+    const jwt = `${headerB64}.${payloadB64}.${sigB64}`;
+
+    let forwardedAuthHeader: string | undefined;
+    const { server, getState } = createDashboardHttpServer({
+      initialState,
+      authConfig: {
+        expectedIssuer: issuer,
+        expectedAudience: audience,
+        hmacSha256Secret: secret,
+        trustApiGatewayAuthorizer: false,
+      },
+      expectedAccountAlias: WINTER_FEST_ACCOUNT,
+      expectedAwsAccountId: '111122223333',
+      approvalHandler: async (ev) => {
+        forwardedAuthHeader = ev.authorizationHeader;
+        return { accepted: true, outcome: 'approved-consumed', callbackDelivered: true };
+      },
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const port = (server.address() as AddressInfo).port;
+      const base = `http://127.0.0.1:${port}`;
+
+      const htmlRes = await fetch(`${base}/`);
+      expect(htmlRes.status).toBe(200);
+      expect(await htmlRes.text()).toContain('Incident Timeline &amp; Revisions');
+
+      const onbRes = await fetch(`${base}/api/onboarding`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ accountMode: 'paid', monthlyBudgetUsd: 300 }),
+      });
+      expect(onbRes.status).toBe(200);
+      expect(getState().onboarding.accountMode).toBe('paid');
+      expect(getState().onboarding.mutationsEnabled).toBe(false);
+
+      const sessRes = await fetch(`${base}/api/session`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${jwt}` },
+      });
+      expect(sessRes.status).toBe(200);
+      expect(getState().session.signedIn).toBe(true);
+      expect(getState().session.mfaAssured).toBe(true);
+
+      const appRes = await fetch(`${base}/v1/approvals`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${jwt}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ action: 'approve', executionId: 'exec-dash-1', proposal: replay.proposal }),
+      });
+      expect(appRes.status).toBe(200);
+      expect(forwardedAuthHeader).toBe(`Bearer ${jwt}`);
+      expect(await appRes.json()).toMatchObject({ accepted: true });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});

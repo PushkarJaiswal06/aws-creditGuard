@@ -6,6 +6,7 @@
     { "path": "./services/response" },
     { "path": "./services/estimator" },
     { "path": "./services/investigator" },
+    { "path": "./services/dashboard" },
     { "path": "./infra" }
   ]
 }
