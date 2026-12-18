@@ -56,6 +56,7 @@
 - **`R17` (Dec 18, 2026 · Latest)**:
   - `pnpm install:verify` (`scripts/install-and-verify.ps1 -Offline`): **passed in 70.6s** (`19/19` test files, `110/110` tests, offline CDK synths, all 6 demos, `git diff --check`).
   - Frozen scope & safety rules added to `AGENTS.md`: HS256 blocked in deployed Lambda runtime, single allow-listed ARN + expiring `CREDIT_GUARD_MUTATIONS_ARMED_UNTIL_UTC`, SNS email notification publisher, and `docs/planning/claims-ledger.md` (`LIVE-MEASURED` / `FIXTURE` / `MODELED`).
+  - Consolidated status matrix created at [docs/planning/full-status-matrix.md](file:///d:/Code/credit-guard/docs/planning/full-status-matrix.md) covering `S01–S05`, `A01–A09`, `FR-01–FR-26`, `EXT-01–EXT-06`, and `V1–V16`.
 
 ---
 
