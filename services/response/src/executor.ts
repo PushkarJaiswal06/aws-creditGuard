@@ -528,6 +528,7 @@ export interface ExecuteAuthorizedProposalParams {
   readonly actorOrPolicyRef: string;
   readonly nowUtc: string;
   readonly trustedClock?: () => string;
+  readonly killSwitchEngaged?: boolean;
   readonly untrustedCommandOverride?: {
     readonly rawApiName?: string;
     readonly reservedConcurrentExecutions?: number;
@@ -678,13 +679,15 @@ export async function executeAuthorizedProposal(
     );
   }
 
-  // Reject dry-run at EITHER proposal OR control-state layer
-  if (proposal.dryRun || controlState.dryRun) {
+  // Reject dry-run or deployment kill switch at EITHER proposal OR control-state layer
+  if (params.killSwitchEngaged || proposal.dryRun || controlState.dryRun) {
     return denyWithoutMutation(
       'denied-dry-run-or-paused',
-      proposal.dryRun
-        ? 'Denied (A02): proposal dryRun=true prevents AWS mutation; toggle requires a new approved proposal.'
-        : 'Denied (A02): trusted controlState dryRun=true prevents AWS mutation.',
+      params.killSwitchEngaged
+        ? 'Denied (A02/FR-22): deployment mutation kill switch engaged (CREDIT_GUARD_MUTATIONS_ENABLED!=true); zero AWS writes and zero control-plane writes.'
+        : proposal.dryRun
+          ? 'Denied (A02): proposal dryRun=true prevents AWS mutation; toggle requires a new approved proposal.'
+          : 'Denied (A02): trusted controlState dryRun=true prevents AWS mutation.',
     );
   }
 
@@ -1926,6 +1929,7 @@ export interface ExecuteVerifiedUndoParams {
   readonly undoRequest: unknown;
   readonly undoOperationKey?: string;
   readonly trustedClock?: () => string;
+  readonly killSwitchEngaged?: boolean;
   readonly sha256?: (input: string) => string;
 }
 
@@ -2035,13 +2039,15 @@ export async function executeVerifiedUndo(
     );
   }
 
-  // Reject dry-run at either layer
-  if (undoReq.dryRun || controlState.dryRun) {
+  // Reject dry-run or deployment kill switch at either layer without mutating CONTROL#
+  if (params.killSwitchEngaged || undoReq.dryRun || controlState.dryRun) {
     return undoNonAttempted(
       'denied-dry-run-or-paused',
       fallbackConfig,
-      makeDeniedCedarDecision(controlState.policyVersion, 'Dry-run active.'),
-      'Undo denied (A02): dry-run mode is active at undo proposal or control layer.',
+      makeDeniedCedarDecision(controlState.policyVersion, 'Dry-run or kill switch active.'),
+      params.killSwitchEngaged
+        ? 'Undo denied (A02/FR-22): deployment mutation kill switch engaged; zero AWS writes and zero control-plane writes.'
+        : 'Undo denied (A02): dry-run mode is active at undo proposal or control layer.',
     );
   }
 

@@ -5,9 +5,17 @@ import {
   DurableApprovalRecordSchema,
   DurableAuditEntrySchema,
   DurableUndoApprovalRecordSchema,
+  FollowUpQueueSampleSchema,
+  FollowUpTelemetrySampleSchema,
+  IncidentRevisionRecordSchema,
+  IncidentWakeLeaseSchema,
+  InvestigationResultRecordSchema,
   OperationRecordSchema,
+  parseFunding,
+  parsePriceCatalog,
   parseResponseControlState,
   parseWorkloadIntent,
+  PrivateCallbackRecordSchema,
   StandingPolicySchema,
   StepFunctionsExecutionSnapshotSchema,
   TargetLockRecordSchema,
@@ -16,7 +24,15 @@ import {
   type DurableApprovalRecord,
   type DurableAuditEntry,
   type DurableUndoApprovalRecord,
+  type FollowUpQueueSample,
+  type FollowUpTelemetrySample,
+  type Funding,
+  type IncidentRevisionRecord,
+  type IncidentWakeLease,
+  type InvestigationResultRecord,
   type OperationRecord,
+  type PriceCatalog,
+  type PrivateCallbackRecord,
   type ResponseControlState,
   type StandingPolicy,
   type StepFunctionsExecutionSnapshot,
@@ -80,6 +96,37 @@ export interface DynamoDbResponseStore {
   verifyPrivateCallbackTokenDigest(executionId: string, taskTokenDigest: string): Promise<boolean>;
   revokePrivateCallbackToken(executionId: string): Promise<void>;
 
+  putPrivateCallbackRecord(record: PrivateCallbackRecord): Promise<void>;
+  getPrivateCallbackRecord(
+    executionId: string,
+    phase: 'execute' | 'undo',
+  ): Promise<PrivateCallbackRecord | null>;
+  consumePrivateCallbackRecordConditionally(params: {
+    readonly executionId: string;
+    readonly phase: 'execute' | 'undo';
+    readonly expectedVersion: number;
+  }): Promise<PrivateCallbackRecord>;
+
+  putTrustedPriceCatalog(catalog: PriceCatalog): Promise<void>;
+  getTrustedPriceCatalog(priceVersion: string): Promise<PriceCatalog | null>;
+
+  putTrustedFundingSnapshot(funding: Funding): Promise<void>;
+  getTrustedFundingSnapshot(accountAlias: string): Promise<Funding | null>;
+
+  putLiveTelemetrySample(sample: FollowUpTelemetrySample): Promise<void>;
+  getLatestLiveTelemetrySample(
+    accountAlias: string,
+    region: string,
+    resourceId: string,
+  ): Promise<FollowUpTelemetrySample | null>;
+  putLiveQueueSample(sample: FollowUpQueueSample): Promise<void>;
+  getRecentLiveQueueSamples(
+    accountAlias: string,
+    region: string,
+    resourceId: string,
+    limit?: number,
+  ): Promise<readonly FollowUpQueueSample[]>;
+
   putApprovalIfAbsent(record: DurableApprovalRecord): Promise<void>;
   getApproval(proposalId: string): Promise<DurableApprovalRecord | null>;
   transitionApprovalAndEnqueueOutbox(params: {
@@ -100,12 +147,25 @@ export interface DynamoDbResponseStore {
     readonly outboxItem: ApprovalOutboxRecord;
   }>;
   getOutboxItem(outboxId: string): Promise<ApprovalOutboxRecord | null>;
+  putOutboxItemIfAbsent(outboxItem: ApprovalOutboxRecord): Promise<void>;
   listPendingOutboxItems(proposalId: string): Promise<readonly ApprovalOutboxRecord[]>;
+  listAllPendingOutboxItems(limit?: number): Promise<readonly ApprovalOutboxRecord[]>;
   markOutboxDeliveredConditionally(
     outboxId: string,
     expectedVersion: number,
     deliveredAtUtc: string,
   ): Promise<ApprovalOutboxRecord>;
+  claimOutboxDispatchConditionally(
+    outboxId: string,
+    expectedVersion: number,
+    claimedAtUtc: string,
+  ): Promise<ApprovalOutboxRecord>;
+  recordOutboxAttemptFailureConditionally(params: {
+    readonly outboxId: string;
+    readonly expectedVersion: number;
+    readonly errorMessage: string;
+    readonly deadLetter: boolean;
+  }): Promise<ApprovalOutboxRecord>;
 
   putUndoApprovalIfAbsent(record: DurableUndoApprovalRecord): Promise<void>;
   getUndoApproval(undoProposalId: string): Promise<DurableUndoApprovalRecord | null>;
@@ -120,6 +180,21 @@ export interface DynamoDbResponseStore {
     readonly decidedAtUtc: string | null;
     readonly consumedUndoOperationKey: string | null;
   }): Promise<DurableUndoApprovalRecord>;
+  transitionUndoApprovalAndEnqueueOutbox?(params: {
+    readonly undoProposalId: string;
+    readonly expectedVersion: number;
+    readonly expectedUndoDigest: string;
+    readonly nextStatus: 'APPROVED_CONSUMED' | 'DECLINED' | 'EXPIRED';
+    readonly actorId: string | null;
+    readonly actorAccountAlias: string | null;
+    readonly actorExpectedAwsAccountId: string | null;
+    readonly decidedAtUtc: string | null;
+    readonly consumedUndoOperationKey: string | null;
+    readonly outboxItem: ApprovalOutboxRecord;
+  }): Promise<{
+    readonly approval: DurableUndoApprovalRecord;
+    readonly outboxItem: ApprovalOutboxRecord;
+  }>;
 
   getTargetLock(targetKey: string): Promise<TargetLockRecord | null>;
   acquireTargetLock(params: {
@@ -174,6 +249,32 @@ export interface DynamoDbResponseStore {
     expectedVersion: number | null,
   ): Promise<void>;
   getExecutionSnapshot(executionId: string): Promise<StepFunctionsExecutionSnapshot | null>;
+
+  putIncidentRevisionIfNext(record: IncidentRevisionRecord): Promise<void>;
+  getLatestIncidentRevision(incidentId: string): Promise<IncidentRevisionRecord | null>;
+
+  getInvestigationWakeLease(incidentId: string, revision: number): Promise<IncidentWakeLease | null>;
+  acquireInvestigationWakeLease(params: {
+    readonly incidentId: string;
+    readonly revision: number;
+    readonly leaseOwner: string;
+    readonly nowUtc: string;
+    readonly leaseTtlSeconds?: number;
+  }): Promise<IncidentWakeLease | null>;
+  completeInvestigationWakeLease(params: {
+    readonly incidentId: string;
+    readonly revision: number;
+    readonly expectedVersion: number;
+    readonly completedAtUtc: string;
+    readonly investigationSource: 'deterministic' | 'strands';
+    readonly fallbackReason: string | null;
+  }): Promise<IncidentWakeLease>;
+
+  putInvestigationResultIfAbsent(record: InvestigationResultRecord): Promise<void>;
+  getInvestigationResult(
+    incidentId: string,
+    revision: number,
+  ): Promise<InvestigationResultRecord | null>;
 }
 
 /**
@@ -188,6 +289,13 @@ export class InMemoryDynamoDbResponseStore implements DynamoDbResponseStore {
   private readonly trustedStandingPolicies = new Map<string, StandingPolicy>();
   private readonly trustedActors = new Map<string, AuthenticatedActor>();
   private readonly callbackTokenVault = new Map<string, string>();
+  private readonly privateCallbacks = new Map<string, PrivateCallbackRecord>();
+  private readonly wakeLeases = new Map<string, IncidentWakeLease>();
+  private readonly priceCatalogs = new Map<string, PriceCatalog>();
+  private readonly fundingSnapshots = new Map<string, Funding>();
+  private readonly investigationResults = new Map<string, InvestigationResultRecord>();
+  private readonly liveTelemetryHistory = new Map<string, FollowUpTelemetrySample[]>();
+  private readonly liveQueueHistory = new Map<string, FollowUpQueueSample[]>();
 
   private readonly approvals = new Map<string, DurableApprovalRecord>();
   private readonly undoApprovals = new Map<string, DurableUndoApprovalRecord>();
@@ -197,6 +305,7 @@ export class InMemoryDynamoDbResponseStore implements DynamoDbResponseStore {
   private readonly idempotencyIndex = new Map<string, string>();
   private readonly auditEntries: DurableAuditEntry[] = [];
   private readonly executions = new Map<string, StepFunctionsExecutionSnapshot>();
+  private readonly incidentRevisions = new Map<string, IncidentRevisionRecord[]>();
 
   public async putTrustedControlState(state: ResponseControlState): Promise<void> {
     const parsed = parseResponseControlState(state);
@@ -282,6 +391,140 @@ export class InMemoryDynamoDbResponseStore implements DynamoDbResponseStore {
 
   public async revokePrivateCallbackToken(executionId: string): Promise<void> {
     this.callbackTokenVault.delete(executionId);
+  }
+
+  public async putPrivateCallbackRecord(record: PrivateCallbackRecord): Promise<void> {
+    const parsed = PrivateCallbackRecordSchema.parse(record);
+    const key = `${parsed.executionId}::${parsed.phase}`;
+    if (this.privateCallbacks.has(key)) {
+      throw new ConditionalCheckFailedError(
+        'putPrivateCallbackRecord',
+        `Private callback already registered for '${key}'`,
+      );
+    }
+    this.privateCallbacks.set(key, parsed);
+    if (parsed.phase === 'execute' && !this.callbackTokenVault.has(parsed.executionId)) {
+      this.callbackTokenVault.set(parsed.executionId, parsed.tokenDigest);
+    }
+  }
+
+  public async getPrivateCallbackRecord(
+    executionId: string,
+    phase: 'execute' | 'undo',
+  ): Promise<PrivateCallbackRecord | null> {
+    return this.privateCallbacks.get(`${executionId}::${phase}`) ?? null;
+  }
+
+  public async consumePrivateCallbackRecordConditionally(params: {
+    readonly executionId: string;
+    readonly phase: 'execute' | 'undo';
+    readonly expectedVersion: number;
+  }): Promise<PrivateCallbackRecord> {
+    const key = `${params.executionId}::${params.phase}`;
+    const existing = this.privateCallbacks.get(key);
+    if (!existing || existing.version !== params.expectedVersion || existing.consumed) {
+      throw new ConditionalCheckFailedError(
+        'consumePrivateCallbackRecordConditionally',
+        `Private callback '${key}' cannot transition`,
+      );
+    }
+    const next = PrivateCallbackRecordSchema.parse({
+      ...existing,
+      version: existing.version + 1,
+      consumed: true,
+    });
+    this.privateCallbacks.set(key, next);
+    return next;
+  }
+
+  public async putTrustedPriceCatalog(catalog: PriceCatalog): Promise<void> {
+    const parsed = parsePriceCatalog(catalog);
+    this.priceCatalogs.set(parsed.priceVersion, parsed);
+  }
+
+  public async getTrustedPriceCatalog(priceVersion: string): Promise<PriceCatalog | null> {
+    return this.priceCatalogs.get(priceVersion) ?? null;
+  }
+
+  public async putTrustedFundingSnapshot(funding: Funding): Promise<void> {
+    const parsed = parseFunding(funding);
+    this.fundingSnapshots.set(parsed.accountAlias, parsed);
+  }
+
+  public async getTrustedFundingSnapshot(accountAlias: string): Promise<Funding | null> {
+    return this.fundingSnapshots.get(accountAlias) ?? null;
+  }
+
+  public async putLiveTelemetrySample(sample: FollowUpTelemetrySample): Promise<void> {
+    const parsed = FollowUpTelemetrySampleSchema.parse(sample);
+    const key = buildTargetKey({
+      accountAlias: parsed.accountAlias,
+      region: parsed.region,
+      service: 'aws-lambda',
+      resourceId: parsed.resourceId,
+    });
+    const existing = this.liveTelemetryHistory.get(key) ?? [];
+    this.liveTelemetryHistory.set(key, [...existing, parsed]);
+  }
+
+  public async getLatestLiveTelemetrySample(
+    accountAlias: string,
+    region: string,
+    resourceId: string,
+  ): Promise<FollowUpTelemetrySample | null> {
+    const key = buildTargetKey({ accountAlias, region, service: 'aws-lambda', resourceId });
+    const list = this.liveTelemetryHistory.get(key);
+    return list && list.length > 0 ? list[list.length - 1]! : null;
+  }
+
+  public async putLiveQueueSample(sample: FollowUpQueueSample): Promise<void> {
+    const parsed = FollowUpQueueSampleSchema.parse(sample);
+    const key = buildTargetKey({
+      accountAlias: parsed.accountAlias,
+      region: parsed.region,
+      service: 'aws-lambda',
+      resourceId: parsed.resourceId,
+    });
+    const existing = this.liveQueueHistory.get(key) ?? [];
+    this.liveQueueHistory.set(key, [...existing, parsed]);
+  }
+
+  public async getRecentLiveQueueSamples(
+    accountAlias: string,
+    region: string,
+    resourceId: string,
+    limit = 2,
+  ): Promise<readonly FollowUpQueueSample[]> {
+    const key = buildTargetKey({ accountAlias, region, service: 'aws-lambda', resourceId });
+    const list = this.liveQueueHistory.get(key) ?? [];
+    return list.slice(Math.max(0, list.length - limit));
+  }
+
+  public async transitionUndoApprovalAndEnqueueOutbox(params: {
+    readonly undoProposalId: string;
+    readonly expectedVersion: number;
+    readonly expectedUndoDigest: string;
+    readonly nextStatus: 'APPROVED_CONSUMED' | 'DECLINED' | 'EXPIRED';
+    readonly actorId: string | null;
+    readonly actorAccountAlias: string | null;
+    readonly actorExpectedAwsAccountId: string | null;
+    readonly decidedAtUtc: string | null;
+    readonly consumedUndoOperationKey: string | null;
+    readonly outboxItem: ApprovalOutboxRecord;
+  }): Promise<{
+    readonly approval: DurableUndoApprovalRecord;
+    readonly outboxItem: ApprovalOutboxRecord;
+  }> {
+    const parsedOutbox = ApprovalOutboxRecordSchema.parse(params.outboxItem);
+    if (this.outbox.has(parsedOutbox.outboxId)) {
+      throw new ConditionalCheckFailedError(
+        'transitionUndoApprovalAndEnqueueOutbox',
+        `Outbox '${parsedOutbox.outboxId}' already exists`,
+      );
+    }
+    const approval = await this.transitionUndoApprovalConditionally(params);
+    this.outbox.set(parsedOutbox.outboxId, parsedOutbox);
+    return { approval, outboxItem: parsedOutbox };
   }
 
   public async putApprovalIfAbsent(record: DurableApprovalRecord): Promise<void> {
@@ -376,10 +619,28 @@ export class InMemoryDynamoDbResponseStore implements DynamoDbResponseStore {
     return this.outbox.get(outboxId) ?? null;
   }
 
+  public async putOutboxItemIfAbsent(outboxItem: ApprovalOutboxRecord): Promise<void> {
+    const parsed = ApprovalOutboxRecordSchema.parse(outboxItem);
+    if (this.outbox.has(parsed.outboxId)) {
+      throw new ConditionalCheckFailedError(
+        'putOutboxItemIfAbsent',
+        `Outbox item '${parsed.outboxId}' already exists`,
+      );
+    }
+    this.outbox.set(parsed.outboxId, parsed);
+  }
+
   public async listPendingOutboxItems(proposalId: string): Promise<readonly ApprovalOutboxRecord[]> {
     return [...this.outbox.values()].filter(
       (item) => item.proposalId === proposalId && item.deliveryStatus === 'PENDING_CALLBACK',
     );
+  }
+
+  public async listAllPendingOutboxItems(limit = 25): Promise<readonly ApprovalOutboxRecord[]> {
+    return [...this.outbox.values()]
+      .filter((item) => item.deliveryStatus === 'PENDING_CALLBACK')
+      .sort((a, b) => a.createdAtUtc.localeCompare(b.createdAtUtc) || a.outboxId.localeCompare(b.outboxId))
+      .slice(0, Math.max(1, limit));
   }
 
   public async markOutboxDeliveredConditionally(
@@ -408,6 +669,51 @@ export class InMemoryDynamoDbResponseStore implements DynamoDbResponseStore {
       deliveredAtUtc,
     });
     this.outbox.set(outboxId, updated);
+    return updated;
+  }
+
+  public async claimOutboxDispatchConditionally(
+    outboxId: string,
+    expectedVersion: number,
+    claimedAtUtc: string,
+  ): Promise<ApprovalOutboxRecord> {
+    const existing = this.outbox.get(outboxId);
+    if (!existing || existing.version !== expectedVersion || existing.deliveryStatus !== 'PENDING_CALLBACK') {
+      throw new ConditionalCheckFailedError(
+        'claimOutboxDispatchConditionally',
+        `Outbox '${outboxId}' cannot be claimed at v=${expectedVersion}`,
+      );
+    }
+    const updated = ApprovalOutboxRecordSchema.parse({
+      ...existing,
+      version: existing.version + 1,
+      dispatchClaimedAtUtc: claimedAtUtc,
+    });
+    this.outbox.set(outboxId, updated);
+    return updated;
+  }
+
+  public async recordOutboxAttemptFailureConditionally(params: {
+    readonly outboxId: string;
+    readonly expectedVersion: number;
+    readonly errorMessage: string;
+    readonly deadLetter: boolean;
+  }): Promise<ApprovalOutboxRecord> {
+    const existing = this.outbox.get(params.outboxId);
+    if (!existing || existing.version !== params.expectedVersion || existing.deliveryStatus !== 'PENDING_CALLBACK') {
+      throw new ConditionalCheckFailedError(
+        'recordOutboxAttemptFailureConditionally',
+        `Outbox '${params.outboxId}' cannot record failure at v=${params.expectedVersion}`,
+      );
+    }
+    const updated = ApprovalOutboxRecordSchema.parse({
+      ...existing,
+      version: existing.version + 1,
+      attemptCount: existing.attemptCount + 1,
+      deliveryStatus: params.deadLetter ? 'DEAD_LETTERED' : 'PENDING_CALLBACK',
+      lastError: params.errorMessage.slice(0, 240),
+    });
+    this.outbox.set(params.outboxId, updated);
     return updated;
   }
 
@@ -789,6 +1095,114 @@ export class InMemoryDynamoDbResponseStore implements DynamoDbResponseStore {
     executionId: string,
   ): Promise<StepFunctionsExecutionSnapshot | null> {
     return this.executions.get(executionId) ?? null;
+  }
+
+  public async putIncidentRevisionIfNext(record: IncidentRevisionRecord): Promise<void> {
+    const parsed = IncidentRevisionRecordSchema.parse(record);
+    const list = this.incidentRevisions.get(parsed.incidentId) ?? [];
+    const expectedRevision = list.length + 1;
+    if (parsed.revision !== expectedRevision) {
+      throw new ConditionalCheckFailedError(
+        'putIncidentRevisionIfNext',
+        `Expected incident '${parsed.incidentId}' revision ${expectedRevision}, got ${parsed.revision}`,
+      );
+    }
+    this.incidentRevisions.set(parsed.incidentId, [...list, parsed]);
+  }
+
+  public async getLatestIncidentRevision(
+    incidentId: string,
+  ): Promise<IncidentRevisionRecord | null> {
+    const list = this.incidentRevisions.get(incidentId);
+    return list && list.length > 0 ? list[list.length - 1]! : null;
+  }
+
+  public async getInvestigationWakeLease(
+    incidentId: string,
+    revision: number,
+  ): Promise<IncidentWakeLease | null> {
+    return this.wakeLeases.get(`${incidentId}::${revision}`) ?? null;
+  }
+
+  public async acquireInvestigationWakeLease(params: {
+    readonly incidentId: string;
+    readonly revision: number;
+    readonly leaseOwner: string;
+    readonly nowUtc: string;
+    readonly leaseTtlSeconds?: number;
+  }): Promise<IncidentWakeLease | null> {
+    const mapKey = `${params.incidentId}::${params.revision}`;
+    const existing = this.wakeLeases.get(mapKey) ?? null;
+    const nowMs = Date.parse(params.nowUtc);
+    if (existing) {
+      if (existing.status === 'COMPLETED') return null;
+      if (nowMs < Date.parse(existing.leaseExpiresAtUtc)) return null;
+    }
+    const ttlMs = (params.leaseTtlSeconds ?? 60) * 1000;
+    const next = IncidentWakeLeaseSchema.parse({
+      schemaVersion: '1.0.0',
+      pk: `WAKE#${params.incidentId}`,
+      sk: `REV#${String(params.revision).padStart(8, '0')}`,
+      version: (existing?.version ?? 0) + 1,
+      incidentId: params.incidentId,
+      revision: params.revision,
+      status: 'LEASED',
+      leaseOwner: params.leaseOwner,
+      leasedAtUtc: params.nowUtc,
+      leaseExpiresAtUtc: new Date(nowMs + ttlMs).toISOString(),
+      completedAtUtc: null,
+      investigationSource: null,
+      fallbackReason: null,
+    });
+    this.wakeLeases.set(mapKey, next);
+    return next;
+  }
+
+  public async completeInvestigationWakeLease(params: {
+    readonly incidentId: string;
+    readonly revision: number;
+    readonly expectedVersion: number;
+    readonly completedAtUtc: string;
+    readonly investigationSource: 'deterministic' | 'strands';
+    readonly fallbackReason: string | null;
+  }): Promise<IncidentWakeLease> {
+    const mapKey = `${params.incidentId}::${params.revision}`;
+    const existing = this.wakeLeases.get(mapKey);
+    if (!existing || existing.version !== params.expectedVersion || existing.status !== 'LEASED') {
+      throw new ConditionalCheckFailedError(
+        'completeInvestigationWakeLease',
+        `Wake lease for ${params.incidentId} r${params.revision} version mismatch or not LEASED`,
+      );
+    }
+    const updated = IncidentWakeLeaseSchema.parse({
+      ...existing,
+      version: existing.version + 1,
+      status: 'COMPLETED',
+      completedAtUtc: params.completedAtUtc,
+      investigationSource: params.investigationSource,
+      fallbackReason: params.fallbackReason,
+    });
+    this.wakeLeases.set(mapKey, updated);
+    return updated;
+  }
+
+  public async putInvestigationResultIfAbsent(record: InvestigationResultRecord): Promise<void> {
+    const parsed = InvestigationResultRecordSchema.parse(record);
+    const mapKey = `${parsed.incidentId}::${parsed.revision}`;
+    if (this.investigationResults.has(mapKey)) {
+      throw new ConditionalCheckFailedError(
+        'putInvestigationResultIfAbsent',
+        `Investigation result for ${parsed.incidentId} r${parsed.revision} already exists`,
+      );
+    }
+    this.investigationResults.set(mapKey, parsed);
+  }
+
+  public async getInvestigationResult(
+    incidentId: string,
+    revision: number,
+  ): Promise<InvestigationResultRecord | null> {
+    return this.investigationResults.get(`${incidentId}::${revision}`) ?? null;
   }
 
   /**

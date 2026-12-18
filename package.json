@@ -7,7 +7,7 @@
     "node": ">=22.0.0"
   },
   "scripts": {
-    "build": "tsc -b && pnpm --filter @credit-guard/estimator run bundle:lambda",
+    "build": "tsc -b && pnpm --filter @credit-guard/estimator run bundle:lambda && pnpm --filter @credit-guard/response run bundle:workers",
     "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
     "test": "vitest run",
     "demo": "pnpm build && node services/estimator/dist/cli.js",

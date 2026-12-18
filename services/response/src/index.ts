@@ -6,3 +6,7 @@ export * from './lambda-concurrency-client.js';
 export * from './testing-simulation.js';
 export * from './executor.js';
 export * from './workflow.js';
+export * from './production-telemetry.js';
+export * from './s02-lambda-workers.js';
+export * from './scheduled-investigation.js';
+export * from './policy-and-notifications.js';

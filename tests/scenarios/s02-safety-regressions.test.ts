@@ -1122,7 +1122,8 @@ describe('R09 dispatch and measurement boundaries', () => {
   it.each([false, true])('runs persistent rehearsal through new SDK store instances (timeout=%s)', async timeout => {
     type Wire = Record<string, { S?: string }>;
     type TransactionPart = { Put?: { Item: Wire; ConditionExpression: string; ExpressionAttributeValues?: Wire };
-      ConditionCheck?: { Key: Wire; ConditionExpression: string; ExpressionAttributeValues?: Wire } };
+      ConditionCheck?: { Key: Wire; ConditionExpression: string; ExpressionAttributeValues?: Wire };
+      Delete?: { Key: Wire; ConditionExpression: string; ExpressionAttributeValues?: Wire } };
     type Input = { Key?: Wire; Item?: Wire; ConsistentRead?: boolean; TransactItems?: TransactionPart[];
       ExpressionAttributeValues?: Wire };
     const rows = new Map<string, Wire>();
@@ -1151,15 +1152,18 @@ describe('R09 dispatch and measurement boundaries', () => {
             transactionCount++;
             const parts = input.TransactItems!;
             for (const part of parts) {
-              const op = part.Put ?? part.ConditionCheck!;
-              const current = rows.get(rowKey(part.Put?.Item ?? part.ConditionCheck!.Key));
+              const op = part.Put ?? part.ConditionCheck ?? part.Delete!;
+              const current = rows.get(rowKey(part.Put?.Item ?? (part.ConditionCheck ?? part.Delete)!.Key));
               const valid = op.ConditionExpression === 'attribute_not_exists(pk)'
                 ? current === undefined
                 : current?.payload?.S === op.ExpressionAttributeValues?.[':old']?.S;
               if (!valid) throw Object.assign(new Error('Conditional transaction rejected'),
                 { name: 'TransactionCanceledException' });
             }
-            for (const part of parts) if (part.Put) rows.set(rowKey(part.Put.Item), part.Put.Item);
+            for (const part of parts) {
+              if (part.Put) rows.set(rowKey(part.Put.Item), part.Put.Item);
+              if (part.Delete) rows.delete(rowKey(part.Delete.Key));
+            }
             return {};
           }
           default: throw new Error('Unexpected fixture SDK command');

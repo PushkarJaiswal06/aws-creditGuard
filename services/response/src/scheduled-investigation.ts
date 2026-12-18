@@ -1,0 +1,319 @@
+import {
+  canonicalJson,
+  ContractValidationError,
+  IncidentRevisionRecordSchema,
+  parseWithBoundary,
+  SCHEMA_VERSION_V1,
+  UtcTimestampSchema,
+  type Funding,
+  type IncidentRevisionRecord,
+  type PriceCatalog,
+  type Proposal,
+} from '@credit-guard/contracts';
+import type { CloudWatchMetricsClient, LambdaConfigClient } from '@credit-guard/collectors';
+import {
+  evaluateReadOnlyLambdaIncident,
+} from '@credit-guard/estimator';
+
+export type ReadOnlyIncidentAssessment = Awaited<ReturnType<typeof evaluateReadOnlyLambdaIncident>>;
+import {
+  investigateIncidentWithBedrockFallback,
+  type InvestigationResult,
+} from '@credit-guard/investigator';
+import type { AgentConfig } from '@strands-agents/sdk';
+import { appendDurableAuditEntry, sha256Hex } from './audit-ledger.js';
+import type { DynamoDbResponseStore } from './dynamodb-store.js';
+
+export interface ScheduledScopedInvestigationParams {
+  readonly store: DynamoDbResponseStore;
+  readonly metricsClient: CloudWatchMetricsClient;
+  readonly lambdaConfigClient: LambdaConfigClient;
+  readonly accountAlias: string;
+  readonly expectedAwsAccountId: string;
+  readonly region: string;
+  readonly resourceId: string;
+  readonly functionName: string;
+  readonly funding?: Funding;
+  readonly priceCatalog?: PriceCatalog;
+  readonly priceVersion?: string;
+  readonly queryWindow: { readonly startUtc: string; readonly endUtc: string };
+  readonly forecastHorizon: { readonly startUtc: string; readonly endUtc: string };
+  readonly periodSeconds?: number;
+  readonly proposalHorizonHours?: number;
+  readonly maxObservationAgeSeconds?: number;
+  readonly dryRun?: boolean;
+  readonly serviceClock: () => string;
+  readonly bedrockEnabled?: boolean;
+  readonly bedrockModelId?: string;
+  readonly model?: NonNullable<AgentConfig['model']>;
+  readonly timeoutMs?: number;
+  readonly forceWake?: boolean;
+  readonly leaseOwner?: string;
+  readonly leaseTtlSeconds?: number;
+}
+
+export interface ScheduledScopedInvestigationResult {
+  readonly assessment: ReadOnlyIncidentAssessment;
+  readonly revision: IncidentRevisionRecord;
+  readonly deduped: boolean;
+  readonly wokeInvestigator: boolean;
+  readonly investigation: InvestigationResult | null;
+}
+
+/**
+ * Computes a deterministic signature for an incident revision so repeated scheduled
+ * CloudWatch sweeps with unchanged status, evidence IDs, and proposal do not wake
+ * the investigator or write duplicate revisions.
+ */
+export function computeIncidentRevisionSignature(params: {
+  readonly status: string;
+  readonly evidence: readonly {
+    readonly kind: string;
+    readonly measuredValue: number | string;
+    readonly unit: string;
+    readonly freshness: { readonly status: string };
+  }[];
+  readonly proposalAction: string | null;
+  readonly proposalConcurrency: number | null;
+}): string {
+  const evidenceSummary = [...params.evidence]
+    .map((e) => `${e.kind}:${e.measuredValue}:${e.unit}:${e.freshness.status}`)
+    .sort();
+  return sha256Hex(
+    canonicalJson({
+      status: params.status,
+      evidenceSummary,
+      proposalAction: params.proposalAction,
+      proposalConcurrency: params.proposalConcurrency,
+    }),
+  );
+}
+
+/**
+ * FR-05 / FR-10 / FR-11:
+ * Runs a scheduled, scoped, read-only CloudWatch + Lambda collector sweep,
+ * persists a conditional durable incident revision in DynamoDB only when the
+ * actionable state changes (deduping identical wakes), and wakes the Strands
+ * Bedrock investigator with explicit deterministic fallback.
+ */
+export async function runScheduledScopedInvestigation(
+  params: ScheduledScopedInvestigationParams,
+): Promise<ScheduledScopedInvestigationResult> {
+  const nowUtc = parseWithBoundary('nowUtc', UtcTimestampSchema, params.serviceClock());
+
+  const intent = await params.store.getTrustedWorkloadIntent(
+    params.accountAlias,
+    params.region,
+    params.resourceId,
+  );
+  if (!intent) {
+    throw new ContractValidationError(
+      'INVALID_CONTRACT',
+      'TrustedIntentMissing',
+      `Trusted WorkloadIntent missing for ${params.accountAlias}/${params.region}/${params.resourceId}`,
+      [{ path: 'resourceId', message: 'Trusted WorkloadIntent required for scheduled collection' }],
+    );
+  }
+
+  const catalog =
+    params.priceCatalog ??
+    (params.priceVersion ? await params.store.getTrustedPriceCatalog(params.priceVersion) : null);
+  if (!catalog) {
+    throw new ContractValidationError(
+      'INVALID_CONTRACT',
+      'TrustedPriceCatalogMissing',
+      'Trusted PriceCatalog is required for scheduled collection',
+      [{ path: 'priceCatalog', message: 'Trusted PriceCatalog required' }],
+    );
+  }
+
+  const funding =
+    params.funding ?? (await params.store.getTrustedFundingSnapshot(params.accountAlias));
+  if (!funding) {
+    throw new ContractValidationError(
+      'INVALID_CONTRACT',
+      'TrustedFundingMissing',
+      `Trusted live Funding snapshot missing for '${params.accountAlias}'`,
+      [{ path: 'funding', message: 'Trusted Funding snapshot required' }],
+    );
+  }
+
+  const assessment = await evaluateReadOnlyLambdaIncident({
+    intent,
+    funding,
+    catalog,
+    cloudWatchClient: params.metricsClient,
+    lambdaConfigClient: params.lambdaConfigClient,
+    functionName: params.functionName,
+    queryWindow: params.queryWindow,
+    forecastHorizon: params.forecastHorizon,
+    collectedAtUtc: nowUtc,
+    referenceUtc: nowUtc,
+    periodSeconds: params.periodSeconds,
+    proposalHorizonHours: params.proposalHorizonHours,
+    maxObservationAgeSeconds: params.maxObservationAgeSeconds,
+    evaluateDryRunPolicy: params.dryRun ?? true,
+    isSynthetic: false,
+    expectedAwsAccountId: params.expectedAwsAccountId,
+  });
+
+  const latest = await params.store.getLatestIncidentRevision(assessment.incident.incidentId);
+  const currentSignature = computeIncidentRevisionSignature({
+    status: assessment.incident.status,
+    evidence: assessment.evidence,
+    proposalAction: assessment.proposal?.action ?? null,
+    proposalConcurrency: assessment.proposal?.parameters.reservedConcurrentExecutions ?? null,
+  });
+
+  let targetRevision = latest;
+  let isRecoveredWake = false;
+
+  if (latest && !params.forceWake) {
+    const latestSignature = computeIncidentRevisionSignature({
+      status: latest.status,
+      evidence: latest.evidence,
+      proposalAction: latest.proposal?.action ?? null,
+      proposalConcurrency: latest.proposal?.parameters.reservedConcurrentExecutions ?? null,
+    });
+    if (latestSignature === currentSignature) {
+      const existingLease = await params.store.getInvestigationWakeLease(
+        latest.incidentId,
+        latest.revision,
+      );
+      if (existingLease?.status === 'COMPLETED') {
+        return {
+          assessment,
+          revision: latest,
+          deduped: true,
+          wokeInvestigator: false,
+          investigation: null,
+        };
+      }
+      // Prior Lambda wrote revision but crashed before completing investigation: recover without duplicating revision
+      isRecoveredWake = true;
+    }
+  }
+
+  if (!isRecoveredWake) {
+    const nextRevision = IncidentRevisionRecordSchema.parse({
+      schemaVersion: SCHEMA_VERSION_V1,
+      incidentId: assessment.incident.incidentId,
+      revision: (latest?.revision ?? 0) + 1,
+      accountAlias: assessment.incident.accountAlias,
+      region: assessment.incident.region,
+      resourceId: assessment.incident.resourceId,
+      service: 'aws-lambda',
+      status: assessment.incident.status,
+      provenance: 'aws-live',
+      evidence: assessment.evidence,
+      proposal: assessment.proposal,
+      outstandingQuestion:
+        assessment.proposal
+          ? `Awaiting approval decision on proposal '${assessment.proposal.proposalId}'`
+          : assessment.incident.explanation,
+      recordedAtUtc: nowUtc,
+    });
+    await params.store.putIncidentRevisionIfNext(nextRevision);
+    targetRevision = nextRevision;
+  }
+
+  const lease = await params.store.acquireInvestigationWakeLease({
+    incidentId: targetRevision!.incidentId,
+    revision: targetRevision!.revision,
+    leaseOwner: params.leaseOwner ?? `sched-worker-${nowUtc}`,
+    nowUtc,
+    leaseTtlSeconds: params.leaseTtlSeconds ?? 60,
+  });
+  if (!lease) {
+    return {
+      assessment,
+      revision: targetRevision!,
+      deduped: true,
+      wokeInvestigator: false,
+      investigation: null,
+    };
+  }
+
+  const existingResult = await params.store.getInvestigationResult(
+    targetRevision!.incidentId,
+    targetRevision!.revision,
+  );
+  const investigation: InvestigationResult = existingResult
+    ? {
+        incidentId: existingResult.incidentId,
+        source: existingResult.source,
+        decision: existingResult.decision,
+        evidenceIds: existingResult.evidenceIds,
+        explanation: existingResult.explanation,
+        proposalId: existingResult.proposalId,
+        fallbackReason: existingResult.fallbackReason,
+      }
+    : await investigateIncidentWithBedrockFallback(
+        {
+          incident: assessment.incident,
+          evidence: assessment.evidence,
+          proposal: assessment.proposal as Proposal | null,
+          referenceUtc: nowUtc,
+        },
+        {
+          bedrockEnabled: params.bedrockEnabled,
+          region: params.region,
+          modelId: params.bedrockModelId,
+          model: params.model,
+          timeoutMs: params.timeoutMs,
+        },
+      );
+
+  if (!existingResult) {
+    await params.store.putInvestigationResultIfAbsent({
+      schemaVersion: SCHEMA_VERSION_V1,
+      pk: `INVESTIGATION#${targetRevision!.incidentId}`,
+      sk: `REV#${String(targetRevision!.revision).padStart(8, '0')}`,
+      incidentId: targetRevision!.incidentId,
+      revision: targetRevision!.revision,
+      accountAlias: targetRevision!.accountAlias,
+      region: targetRevision!.region,
+      resourceId: targetRevision!.resourceId,
+      source: investigation.source,
+      decision: investigation.decision,
+      evidenceIds: [...investigation.evidenceIds],
+      explanation: investigation.explanation,
+      proposalId: investigation.proposalId,
+      fallbackReason: investigation.fallbackReason,
+      recordedAtUtc: nowUtc,
+    });
+    await appendDurableAuditEntry({
+      store: params.store,
+      correlationId: `sched-${targetRevision!.incidentId}-rev-${targetRevision!.revision}`,
+      accountAlias: targetRevision!.accountAlias,
+      region: targetRevision!.region,
+      resourceId: targetRevision!.resourceId,
+      actorOrPolicyRef:
+        investigation.source === 'strands' ? 'strands-bedrock-investigator' : 'deterministic-fallback',
+      phase: 'verification',
+      operationKey: `investigate-${targetRevision!.incidentId}-r${targetRevision!.revision}`,
+      proposalDigest: targetRevision!.proposal?.proposalDigest ?? '0'.repeat(64),
+      outcome: 'executed-verified',
+      verificationState: 'not-attempted',
+      reason: `Investigation (${investigation.source}${investigation.fallbackReason ? `, fallback=${investigation.fallbackReason}` : ''}${isRecoveredWake ? ', recovered-wake' : ''}): ${investigation.decision}`,
+      recordedAtUtc: nowUtc,
+    });
+  }
+
+  await params.store.completeInvestigationWakeLease({
+    incidentId: targetRevision!.incidentId,
+    revision: targetRevision!.revision,
+    expectedVersion: lease.version,
+    completedAtUtc: nowUtc,
+    investigationSource: investigation.source,
+    fallbackReason: investigation.fallbackReason,
+  });
+
+  return {
+    assessment,
+    revision: targetRevision!,
+    deduped: false,
+    wokeInvestigator: true,
+    investigation,
+  };
+}

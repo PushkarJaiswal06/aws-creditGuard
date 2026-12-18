@@ -1,0 +1,63 @@
+import { App } from 'aws-cdk-lib';
+import { CreditGuardS02ResponseStack } from './s02-response-stack.js';
+
+/**
+ * Parameterized, reproducible CDK app entry point for deploying and tearing down
+ * the scoped Credit Guard S02 response & scheduled investigation stack.
+ *
+ * Defaults:
+ * - CREDIT_GUARD_MUTATIONS_ENABLED="false"
+ * - Optional BEDROCK_MODEL_ID (if omitted, deterministic fallback is used)
+ *
+ * Deploy:
+ *   npx cdk --app "node infra/dist/s02-deploy-app.js" deploy -c accountAlias=winter-fest -c expectedAwsAccountId=111122223333 -c region=us-east-1
+ *
+ * Teardown:
+ *   npx cdk --app "node infra/dist/s02-deploy-app.js" destroy -c accountAlias=winter-fest -c expectedAwsAccountId=111122223333 -c region=us-east-1 --force
+ */
+export function buildS02DeployApp(overrides?: {
+  readonly accountAlias?: string;
+  readonly expectedAwsAccountId?: string;
+  readonly region?: string;
+  readonly targetFunctionName?: string;
+  readonly bedrockModelId?: string;
+}): App {
+  const app = new App({ analyticsReporting: false });
+  const accountAlias =
+    overrides?.accountAlias ??
+    (app.node.tryGetContext('accountAlias') as string | undefined) ??
+    process.env['CREDIT_GUARD_ACCOUNT_ALIAS'] ??
+    'winter-fest';
+  const expectedAwsAccountId =
+    overrides?.expectedAwsAccountId ??
+    (app.node.tryGetContext('expectedAwsAccountId') as string | undefined) ??
+    process.env['CREDIT_GUARD_EXPECTED_ACCOUNT_ID'] ??
+    '111122223333';
+  const region =
+    overrides?.region ??
+    (app.node.tryGetContext('region') as string | undefined) ??
+    process.env['CREDIT_GUARD_REGION'] ??
+    'us-east-1';
+  const targetFunctionName =
+    overrides?.targetFunctionName ??
+    (app.node.tryGetContext('targetFunctionName') as string | undefined) ??
+    'winter-fest-rehearsal-clip-processor';
+  const bedrockModelId =
+    overrides?.bedrockModelId ??
+    (app.node.tryGetContext('bedrockModelId') as string | undefined) ??
+    process.env['CREDIT_GUARD_BEDROCK_MODEL_ID'];
+
+  new CreditGuardS02ResponseStack(app, `CreditGuardS02ResponseStack-${accountAlias}`, {
+    accountAlias,
+    expectedAwsAccountId,
+    region,
+    targetFunctionName,
+    ...(bedrockModelId ? { bedrockModelId } : {}),
+  });
+  return app;
+}
+
+const entryArg = process.argv[1]?.replace(/\\/g, '/') ?? '';
+if (entryArg.endsWith('/s02-deploy-app.js') || entryArg.endsWith('/s02-deploy-app.ts')) {
+  buildS02DeployApp().synth();
+}

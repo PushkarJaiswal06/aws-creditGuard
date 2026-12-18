@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   AccountAliasSchema,
   AwsRegionSchema,
@@ -13,8 +16,15 @@ import {
   RemovalPolicy,
   Stack,
   type StackProps,
+  aws_apigatewayv2 as apigwv2,
+  aws_apigatewayv2_authorizers as apigwv2Authorizers,
+  aws_apigatewayv2_integrations as apigwv2Integrations,
+  aws_cognito as cognito,
   aws_dynamodb as dynamodb,
+  aws_events as events,
+  aws_events_targets as targets,
   aws_iam as iam,
+  aws_lambda as lambda,
   aws_logs as logs,
   aws_stepfunctions as sfn,
 } from 'aws-cdk-lib';
@@ -24,7 +34,12 @@ export interface CreditGuardS02ResponseStackProps extends StackProps {
   readonly accountAlias: string;
   readonly expectedAwsAccountId: string;
   readonly region: string;
-  readonly functionNamePrefix?: string;
+  readonly targetFunctionName?: string;
+  readonly jwtIssuer?: string;
+  readonly jwtAudience?: string | readonly string[];
+  readonly retryScheduleMinutes?: number;
+  readonly investigationScheduleMinutes?: number;
+  readonly bedrockModelId?: string;
 }
 
 export const READ_ONLY_INVESTIGATOR_ACTIONS = [
@@ -42,10 +57,38 @@ export const SCOPED_EXECUTOR_LAMBDA_WRITE_ACTIONS = [
   'lambda:GetFunctionConcurrency',
 ] as const;
 
+export function resolveS02WorkersAssetDir(): string {
+  const dir = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '../../services/response/dist/lambda-s02-workers',
+  );
+  if (!fs.existsSync(path.join(dir, 'index.js'))) {
+    throw new Error(
+      `Packaged S02 response workers bundle missing at ${dir}. Run "pnpm build" before synthesizing CDK.`,
+    );
+  }
+  return dir;
+}
+
 export class CreditGuardS02ResponseStack extends Stack {
   public readonly responseTable: dynamodb.Table;
   public readonly investigatorRole: iam.Role;
+  public readonly approvalCallbackRole: iam.Role;
+  public readonly controlPlaneAdminRole: iam.Role;
+  public readonly readOnlyWorkerRole: iam.Role;
   public readonly executorRole: iam.Role;
+  public readonly initCallbackFunction: lambda.Function;
+  public readonly approvalEndpointFunction: lambda.Function;
+  public readonly retryOutboxFunction: lambda.Function;
+  public readonly consumeAndLockFunction: lambda.Function;
+  public readonly executeCapFunction: lambda.Function;
+  public readonly recoverAmbiguousFunction: lambda.Function;
+  public readonly verifyFollowUpFunction: lambda.Function;
+  public readonly executeUndoFunction: lambda.Function;
+  public readonly scheduledInvestigatorFunction: lambda.Function;
+  public readonly approvalApi: apigwv2.HttpApi;
+  public readonly outboxRetryRule: events.Rule;
+  public readonly scheduledInvestigationRule: events.Rule;
   public readonly stateMachine: sfn.StateMachine;
 
   public constructor(scope: Construct, id: string, props: CreditGuardS02ResponseStackProps) {
@@ -59,10 +102,10 @@ export class CreditGuardS02ResponseStack extends Stack {
         [{ path: 'expectedAwsAccountId', message: 'Expected 12-digit AWS account ID' }],
       );
     }
-    const functionPrefix = parseWithBoundary(
-      'functionNamePrefix',
+    const targetFunctionName = parseWithBoundary(
+      'targetFunctionName',
       NonEmptyIdSchema,
-      props.functionNamePrefix ?? 'winter-fest-',
+      props.targetFunctionName ?? 'winter-fest-rehearsal-clip-processor',
     );
 
     super(scope, id, {
@@ -93,12 +136,12 @@ export class CreditGuardS02ResponseStack extends Stack {
       projectionType: dynamodb.ProjectionType.ALL,
     });
 
+    // 1. Read-Only Investigator Role (zero write execution permissions)
     this.investigatorRole = new iam.Role(this, 'InvestigatorReadOnlyRole', {
       assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
       description:
         'Read-only Strands/deterministic investigator role (zero write execution permissions).',
     });
-
     this.investigatorRole.addToPolicy(
       new iam.PolicyStatement({
         sid: 'InvestigatorReadOnlyTelemetryAndConfig',
@@ -113,7 +156,69 @@ export class CreditGuardS02ResponseStack extends Stack {
         },
       }),
     );
-
+    this.investigatorRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'InvestigatorReadOnlyIncidentMemory',
+        effect: iam.Effect.ALLOW,
+        actions: ['dynamodb:GetItem', 'dynamodb:Query', 'dynamodb:ConditionCheckItem'],
+        resources: [this.responseTable.tableArn],
+        conditions: {
+          'ForAllValues:StringLike': {
+            'dynamodb:LeadingKeys': [
+              'CONTROL#*',
+              'INTENT#*',
+              'FUNDING#*',
+              'POLICY#*',
+              'INCIDENT#*',
+              'INVESTIGATION#*',
+              'WAKE#*',
+              'TELEMETRY#*',
+              'QUEUE#*',
+              'PRICE#*',
+              'AUDIT',
+              'OP#*',
+              'TARGET#*',
+            ],
+          },
+        },
+      }),
+    );
+    this.investigatorRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'InvestigatorWriteRevisionsWakeLeasesAndAudit',
+        effect: iam.Effect.ALLOW,
+        actions: ['dynamodb:PutItem'],
+        resources: [this.responseTable.tableArn],
+        conditions: {
+          'ForAllValues:StringLike': {
+            'dynamodb:LeadingKeys': ['INCIDENT#*', 'INVESTIGATION#*', 'WAKE#*', 'AUDIT'],
+          },
+        },
+      }),
+    );
+    if (props.bedrockModelId) {
+      this.investigatorRole.addToPolicy(
+        new iam.PolicyStatement({
+          sid: 'InvestigatorScopedBedrockInvoke',
+          effect: iam.Effect.ALLOW,
+          actions: ['bedrock:InvokeModel', 'bedrock:InvokeModelWithResponseStream'],
+          resources: [`arn:aws:bedrock:${region}::foundation-model/${props.bedrockModelId}`],
+        }),
+      );
+    }
+    this.investigatorRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'DenyCallbackTokenAccessOnInvestigator',
+        effect: iam.Effect.DENY,
+        actions: ['dynamodb:*'],
+        resources: [this.responseTable.tableArn],
+        conditions: {
+          'ForAnyValue:StringLike': {
+            'dynamodb:LeadingKeys': ['CALLBACK#*'],
+          },
+        },
+      }),
+    );
     this.investigatorRole.addToPolicy(
       new iam.PolicyStatement({
         sid: 'DenyAllMutatingActionsOnInvestigator',
@@ -131,14 +236,193 @@ export class CreditGuardS02ResponseStack extends Stack {
       }),
     );
 
+    // 2. Separate Control-Plane Admin Role (exclusive writer for CONTROL#, INTENT#, ACTOR#, POLICY#, INCIDENT#)
+    this.controlPlaneAdminRole = new iam.Role(this, 'ControlPlanePolicyAdminRole', {
+      assumedBy: new iam.AccountPrincipal(props.expectedAwsAccountId),
+      description:
+        'Separately permissioned control-plane identity, intent, and standing-policy administration role.',
+    });
+    this.controlPlaneAdminRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'ManageControlIntentActorAndPolicyPartitions',
+        effect: iam.Effect.ALLOW,
+        actions: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:ConditionCheckItem'],
+        resources: [this.responseTable.tableArn],
+        conditions: {
+          'ForAllValues:StringLike': {
+            'dynamodb:LeadingKeys': ['CONTROL#*', 'INTENT#*', 'ACTOR#*', 'POLICY#*', 'INCIDENT#*'],
+          },
+        },
+      }),
+    );
+    this.controlPlaneAdminRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'DenyCallbackTokenAccessOnControlPlaneAdmin',
+        effect: iam.Effect.DENY,
+        actions: ['dynamodb:*'],
+        resources: [this.responseTable.tableArn],
+        conditions: {
+          'ForAnyValue:StringLike': {
+            'dynamodb:LeadingKeys': ['CALLBACK#*'],
+          },
+        },
+      }),
+    );
+
+    // 3. Authenticated Approval & Callback Role (PROPOSAL#, UNDO#, OUTBOX#, CALLBACK#, states:SendTaskSuccess/Failure)
+    this.approvalCallbackRole = new iam.Role(this, 'ApprovalCallbackRole', {
+      assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
+      description:
+        'Server-side authenticated approval endpoint & callback role (never writes executor concurrency or control plane).',
+    });
+    this.approvalCallbackRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'ReadControlsAndActorAndWriteApprovals',
+        effect: iam.Effect.ALLOW,
+        actions: ['dynamodb:GetItem', 'dynamodb:ConditionCheckItem', 'dynamodb:Query'],
+        resources: [this.responseTable.tableArn],
+      }),
+    );
+    this.approvalCallbackRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'WriteApprovalAndOutboxPartitions',
+        effect: iam.Effect.ALLOW,
+        actions: ['dynamodb:PutItem'],
+        resources: [this.responseTable.tableArn],
+        conditions: {
+          'ForAllValues:StringLike': {
+            'dynamodb:LeadingKeys': ['PROPOSAL#*', 'UNDO#*', 'OUTBOX#*', 'OUTBOXITEM#*', 'OUTBOX_PENDING', 'EXECUTION#*', 'CALLBACK#*', 'AUDIT'],
+          },
+        },
+      }),
+    );
+    this.approvalCallbackRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'DeletePrivateCallbackTokensOnConsume',
+        effect: iam.Effect.ALLOW,
+        actions: ['dynamodb:DeleteItem'],
+        resources: [this.responseTable.tableArn],
+        conditions: {
+          'ForAllValues:StringLike': {
+            'dynamodb:LeadingKeys': ['CALLBACK#*', 'OUTBOX_PENDING'],
+          },
+        },
+      }),
+    );
+    this.approvalCallbackRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'StsCallerIdentityForCallbackClient',
+        effect: iam.Effect.ALLOW,
+        actions: ['sts:GetCallerIdentity'],
+        resources: ['*'],
+        conditions: {
+          StringEquals: {
+            'aws:PrincipalAccount': props.expectedAwsAccountId,
+          },
+        },
+      }),
+    );
+    this.approvalCallbackRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'SendStepFunctionsTaskCallbacks',
+        effect: iam.Effect.ALLOW,
+        actions: ['states:SendTaskSuccess', 'states:SendTaskFailure', 'states:GetExecutionHistory', 'states:DescribeExecution'],
+        resources: [
+          `arn:aws:states:${region}:${props.expectedAwsAccountId}:stateMachine:credit-guard-s02-response-${accountAlias}`,
+          `arn:aws:states:${region}:${props.expectedAwsAccountId}:execution:credit-guard-s02-response-${accountAlias}:*`,
+        ],
+      }),
+    );
+    this.approvalCallbackRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'DenyWorkloadMutationOnApprovalRole',
+        effect: iam.Effect.DENY,
+        actions: ['lambda:PutFunctionConcurrency', 'lambda:DeleteFunctionConcurrency', 'iam:*'],
+        resources: ['*'],
+      }),
+    );
+
+    // 4. Read-Only Verify & Recover Worker Role
+    this.readOnlyWorkerRole = new iam.Role(this, 'ReadOnlyRecoveryAndVerifyWorkerRole', {
+      assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
+      description:
+        'Read-only Step Functions worker role for ambiguous-write read-back recovery and backlog verification.',
+    });
+    const scopedLambdaResourceArn = `arn:aws:lambda:${region}:${props.expectedAwsAccountId}:function:${targetFunctionName}`;
+    this.readOnlyWorkerRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'ReadTargetLambdaStateAndTelemetry',
+        effect: iam.Effect.ALLOW,
+        actions: [...READ_ONLY_INVESTIGATOR_ACTIONS, 'sts:GetCallerIdentity'],
+        resources: ['*'],
+        conditions: {
+          StringEquals: {
+            'aws:RequestedRegion': region,
+            'aws:PrincipalAccount': props.expectedAwsAccountId,
+          },
+        },
+      }),
+    );
+    this.readOnlyWorkerRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'ReadScopedQueueAttributesForBacklogVerification',
+        effect: iam.Effect.ALLOW,
+        actions: ['sqs:GetQueueAttributes'],
+        resources: [`arn:aws:sqs:${region}:${props.expectedAwsAccountId}:*`],
+        conditions: {
+          StringEquals: {
+            'aws:RequestedRegion': region,
+            'aws:PrincipalAccount': props.expectedAwsAccountId,
+          },
+        },
+      }),
+    );
+    this.readOnlyWorkerRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'ReadTrustedPriceAndIntentPartitions',
+        effect: iam.Effect.ALLOW,
+        actions: ['dynamodb:GetItem', 'dynamodb:ConditionCheckItem', 'dynamodb:Query'],
+        resources: [this.responseTable.tableArn],
+        conditions: {
+          'ForAllValues:StringLike': {
+            'dynamodb:LeadingKeys': ['PRICE#*', 'INTENT#*'],
+          },
+        },
+      }),
+    );
+    this.readOnlyWorkerRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'UpdateRecoveryOperationAndAuditRecords',
+        effect: iam.Effect.ALLOW,
+        actions: ['dynamodb:GetItem', 'dynamodb:ConditionCheckItem', 'dynamodb:Query', 'dynamodb:PutItem'],
+        resources: [this.responseTable.tableArn],
+        conditions: {
+          'ForAllValues:StringLike': {
+            'dynamodb:LeadingKeys': ['OP#*', 'TARGET#*', 'AUDIT', 'EXECUTION#*', 'TELEMETRY#*', 'QUEUE#*'],
+          },
+        },
+      }),
+    );
+    this.readOnlyWorkerRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'DenyCallbackTokenAccessOnReadOnlyWorker',
+        effect: iam.Effect.DENY,
+        actions: ['dynamodb:*'],
+        resources: [this.responseTable.tableArn],
+        conditions: {
+          'ForAnyValue:StringLike': {
+            'dynamodb:LeadingKeys': ['CALLBACK#*'],
+          },
+        },
+      }),
+    );
+
+    // 5. Separate Policy-Checked Executor Role (exact target ARN, zero retries, mutations off by default)
     this.executorRole = new iam.Role(this, 'ScopedLambdaExecutorRole', {
       assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
       description:
-        'Separate policy-checked executor role scoped exclusively to opted-in Lambda concurrency mutations.',
+        'Separate policy-checked executor role scoped exclusively to the authorized target Lambda.',
     });
-
-    const scopedLambdaResourceArn = `arn:aws:lambda:${region}:${props.expectedAwsAccountId}:function:${functionPrefix}*`;
-
     this.executorRole.addToPolicy(
       new iam.PolicyStatement({
         sid: 'ScopedLambdaConcurrencyWriteAndVerify',
@@ -153,7 +437,6 @@ export class CreditGuardS02ResponseStack extends Stack {
         },
       }),
     );
-
     this.executorRole.addToPolicy(
       new iam.PolicyStatement({
         sid: 'StsCallerIdentityForWriteExecutor',
@@ -167,32 +450,77 @@ export class CreditGuardS02ResponseStack extends Stack {
         },
       }),
     );
-
     this.executorRole.addToPolicy(
       new iam.PolicyStatement({
         sid: 'ReadAndCheckResponseMemory',
         effect: iam.Effect.ALLOW,
         actions: ['dynamodb:GetItem', 'dynamodb:ConditionCheckItem', 'dynamodb:Query'],
         resources: [this.responseTable.tableArn],
+        conditions: {
+          'ForAllValues:StringLike': {
+            'dynamodb:LeadingKeys': [
+              'CONTROL#*',
+              'INTENT#*',
+              'ACTOR#*',
+              'POLICY#*',
+              'PROPOSAL#*',
+              'UNDO#*',
+              'OUTBOX#*',
+              'OUTBOXITEM#*',
+              'OP#*',
+              'IDEMPOTENCY#*',
+              'TARGET#*',
+              'EXECUTION#*',
+              'AUDIT',
+            ],
+          },
+        },
       }),
     );
-    this.executorRole.addToPolicy(new iam.PolicyStatement({
-      sid: 'WriteResponseRecords',
-      actions: ['dynamodb:PutItem'],
-      resources: [this.responseTable.tableArn],
-      conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': [
-        'PROPOSAL#*', 'UNDO#*', 'OUTBOX#*', 'OUTBOXITEM#*', 'OP#*',
-        'IDEMPOTENCY#*', 'TARGET#*', 'EXECUTION#*', 'CALLBACK#*', 'AUDIT',
-      ] } },
-    }));
-
-    this.executorRole.addToPolicy(new iam.PolicyStatement({
-      sid: 'DeletePrivateCallbackDigest',
-      actions: ['dynamodb:DeleteItem'],
-      resources: [this.responseTable.tableArn],
-      conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['CALLBACK#*'] } },
-    }));
-
+    this.executorRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'DenyCallbackTokenAccessOnExecutor',
+        effect: iam.Effect.DENY,
+        actions: ['dynamodb:*'],
+        resources: [this.responseTable.tableArn],
+        conditions: {
+          'ForAnyValue:StringLike': {
+            'dynamodb:LeadingKeys': ['CALLBACK#*'],
+          },
+        },
+      }),
+    );
+    this.executorRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'WriteResponseRecords',
+        actions: ['dynamodb:PutItem'],
+        resources: [this.responseTable.tableArn],
+        conditions: {
+          'ForAllValues:StringLike': {
+            'dynamodb:LeadingKeys': [
+              'PROPOSAL#*',
+              'UNDO#*',
+              'OUTBOX#*',
+              'OUTBOXITEM#*',
+              'OP#*',
+              'IDEMPOTENCY#*',
+              'TARGET#*',
+              'EXECUTION#*',
+              'CALLBACK#*',
+              'AUDIT',
+            ],
+          },
+        },
+      }),
+    );
+    this.executorRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'DeletePrivateCallbackDigest',
+        actions: ['dynamodb:DeleteItem'],
+        resources: [this.responseTable.tableArn],
+        conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['CALLBACK#*'] } },
+      }),
+    );
     this.executorRole.addToPolicy(
       new iam.PolicyStatement({
         sid: 'DenyDestructiveOrIamEscalation',
@@ -202,6 +530,170 @@ export class CreditGuardS02ResponseStack extends Stack {
       }),
     );
 
+    const workerCode = lambda.Code.fromAsset(resolveS02WorkersAssetDir());
+    const baseWorkerEnv = {
+      CREDIT_GUARD_ACCOUNT_ALIAS: accountAlias,
+      CREDIT_GUARD_EXPECTED_ACCOUNT_ID: props.expectedAwsAccountId,
+      CREDIT_GUARD_REGION: region,
+      CREDIT_GUARD_RESPONSE_TABLE: this.responseTable.tableName,
+      CREDIT_GUARD_MUTATIONS_ENABLED: 'false',
+    };
+
+    const makeWorkerFn = (
+      constructId: string,
+      handlerName: string,
+      role: iam.Role,
+      description: string,
+      timeoutSeconds = 15,
+      extraEnv: Record<string, string> = {},
+    ) =>
+      new lambda.Function(this, constructId, {
+        runtime: lambda.Runtime.NODEJS_22_X,
+        architecture: lambda.Architecture.ARM_64,
+        handler: `index.${handlerName}`,
+        role,
+        code: workerCode,
+        timeout: Duration.seconds(timeoutSeconds),
+        environment: {
+          ...baseWorkerEnv,
+          ...extraEnv,
+        },
+        description,
+      });
+
+    // Identity provider / JWT configuration for authenticated approval HTTP API
+    let resolvedIssuer = props.jwtIssuer;
+    let resolvedAudiences = props.jwtAudience
+      ? Array.isArray(props.jwtAudience)
+        ? [...props.jwtAudience]
+        : [props.jwtAudience]
+      : undefined;
+
+    if (!resolvedIssuer) {
+      const operatorPool = new cognito.UserPool(this, 'OperatorIdentityPool', {
+        userPoolName: `credit-guard-operators-${accountAlias}`,
+        mfa: cognito.Mfa.REQUIRED,
+        mfaSecondFactor: { sms: false, otp: true },
+        signInAliases: { email: true },
+        removalPolicy: RemovalPolicy.DESTROY,
+      });
+      const operatorClient = operatorPool.addClient('OperatorApiClient', {
+        authFlows: { userSrp: true },
+        generateSecret: false,
+      });
+      resolvedIssuer = operatorPool.userPoolProviderUrl;
+      resolvedAudiences = resolvedAudiences ?? [operatorClient.userPoolClientId];
+    } else if (!resolvedAudiences || resolvedAudiences.length === 0) {
+      resolvedAudiences = ['credit-guard-operator-api'];
+    }
+
+    this.initCallbackFunction = makeWorkerFn(
+      'InitCallbackWorker',
+      'initCallbackHandler',
+      this.approvalCallbackRole,
+      'Registers Step Functions waitForTaskToken digest in private DynamoDB vault.',
+    );
+    this.approvalEndpointFunction = makeWorkerFn(
+      'ApprovalEndpointWorker',
+      'approvalEndpointHandler',
+      this.approvalCallbackRole,
+      'Authenticated server-side approval/decline/undo endpoint with outbox callback delivery.',
+      15,
+      {
+        CREDIT_GUARD_AUTH_ISSUER: resolvedIssuer,
+        CREDIT_GUARD_AUTH_AUDIENCE: resolvedAudiences[0]!,
+        CREDIT_GUARD_TRUST_APIGW_AUTH: 'true',
+      },
+    );
+    this.retryOutboxFunction = makeWorkerFn(
+      'RetryOutboxWorker',
+      'retryOutboxDeliveryHandler',
+      this.approvalCallbackRole,
+      'Scheduled outbox retry dispatcher for failed Step Functions callbacks.',
+    );
+
+    const jwtAuthorizer = new apigwv2Authorizers.HttpJwtAuthorizer(
+      'ApprovalJwtAuthorizer',
+      resolvedIssuer,
+      {
+        jwtAudience: resolvedAudiences,
+      },
+    );
+    this.approvalApi = new apigwv2.HttpApi(this, 'ApprovalHttpApi', {
+      apiName: `credit-guard-approval-api-${accountAlias}`,
+      createDefaultStage: true,
+    });
+    this.approvalApi.addRoutes({
+      path: '/v1/approvals',
+      methods: [apigwv2.HttpMethod.POST],
+      authorizer: jwtAuthorizer,
+      integration: new apigwv2Integrations.HttpLambdaIntegration(
+        'ApprovalEndpointIntegration',
+        this.approvalEndpointFunction,
+      ),
+    });
+
+    const retryMinutes = props.retryScheduleMinutes ?? 1;
+    this.outboxRetryRule = new events.Rule(this, 'OutboxRetryScheduleRule', {
+      ruleName: `credit-guard-outbox-retry-${accountAlias}`,
+      schedule: events.Schedule.rate(Duration.minutes(retryMinutes)),
+      description: 'Periodic retry dispatcher for pending Step Functions approval/undo outbox callbacks.',
+    });
+    this.outboxRetryRule.addTarget(new targets.LambdaFunction(this.retryOutboxFunction));
+
+    this.scheduledInvestigatorFunction = makeWorkerFn(
+      'ScheduledInvestigatorWorker',
+      'scheduledInvestigatorHandler',
+      this.investigatorRole,
+      'Scheduled scoped CloudWatch collector, durable incident revision writer, and Strands Bedrock investigator with deterministic fallback.',
+      30,
+      {
+        CREDIT_GUARD_BEDROCK_ENABLED: props.bedrockModelId ? 'true' : 'false',
+        CREDIT_GUARD_TARGET_RESOURCE_ID: `lambda:${targetFunctionName}`,
+        CREDIT_GUARD_TARGET_FUNCTION_NAME: targetFunctionName,
+        ...(props.bedrockModelId ? { CREDIT_GUARD_BEDROCK_MODEL_ID: props.bedrockModelId } : {}),
+      },
+    );
+    const invMinutes = props.investigationScheduleMinutes ?? 5;
+    this.scheduledInvestigationRule = new events.Rule(this, 'ScheduledInvestigationRule', {
+      ruleName: `credit-guard-scheduled-investigator-${accountAlias}`,
+      schedule: events.Schedule.rate(Duration.minutes(invMinutes)),
+      description: 'Scheduled scoped CloudWatch collection and Strands investigation sweep.',
+    });
+    this.scheduledInvestigationRule.addTarget(
+      new targets.LambdaFunction(this.scheduledInvestigatorFunction),
+    );
+    this.consumeAndLockFunction = makeWorkerFn(
+      'ConsumeAndLockWorker',
+      'consumeAndLockHandler',
+      this.approvalCallbackRole,
+      'Validates consumed single-use approval and target lock preconditions.',
+    );
+    this.executeCapFunction = makeWorkerFn(
+      'ExecuteCapWorker',
+      'executeCapHandler',
+      this.executorRole,
+      'Policy-checked Cedar & scoped Lambda concurrency cap executor (mutations disabled by default).',
+    );
+    this.recoverAmbiguousFunction = makeWorkerFn(
+      'RecoverAmbiguousWorker',
+      'recoverAmbiguousHandler',
+      this.readOnlyWorkerRole,
+      'Read-only recovery worker for ambiguous post-dispatch errors.',
+    );
+    this.verifyFollowUpFunction = makeWorkerFn(
+      'VerifyFollowUpWorker',
+      'verifyFollowUpHandler',
+      this.readOnlyWorkerRole,
+      'Verifies post-cap burn reduction, queue health, and post-undo workload recovery.',
+    );
+    this.executeUndoFunction = makeWorkerFn(
+      'ExecuteUndoWorker',
+      'executeUndoHandler',
+      this.executorRole,
+      'Policy-checked explicit undo restoring exact absent/zero/positive Lambda concurrency.',
+    );
+
     const stateMachineLogs = new logs.LogGroup(this, 'S02WorkflowLogGroup', {
       logGroupName: `/aws/vendedlogs/states/credit-guard-s02-${accountAlias}`,
       retention: logs.RetentionDays.TWO_WEEKS,
@@ -209,26 +701,27 @@ export class CreditGuardS02ResponseStack extends Stack {
     });
 
     const aslDefinition = buildS02ApprovalStateMachineDefinition({
-      consumeApprovalArn: `arn:aws:lambda:${region}:${props.expectedAwsAccountId}:function:credit-guard-s02-consume-${accountAlias}`,
-      executeActionArn: `arn:aws:lambda:${region}:${props.expectedAwsAccountId}:function:credit-guard-s02-execute-${accountAlias}`,
-      recoverAmbiguousArn: `arn:aws:lambda:${region}:${props.expectedAwsAccountId}:function:credit-guard-s02-recover-${accountAlias}`,
-      verifyFollowUpArn: `arn:aws:lambda:${region}:${props.expectedAwsAccountId}:function:credit-guard-s02-verify-${accountAlias}`,
-      undoActionArn: `arn:aws:lambda:${region}:${props.expectedAwsAccountId}:function:credit-guard-s02-undo-${accountAlias}`,
+      initCallbackArn: this.initCallbackFunction.functionArn,
+      consumeApprovalArn: this.consumeAndLockFunction.functionArn,
+      executeActionArn: this.executeCapFunction.functionArn,
+      recoverAmbiguousArn: this.recoverAmbiguousFunction.functionArn,
+      verifyFollowUpArn: this.verifyFollowUpFunction.functionArn,
+      undoActionArn: this.executeUndoFunction.functionArn,
     });
 
     const workflowRole = new iam.Role(this, 'S02StateMachineRole', {
       assumedBy: new iam.ServicePrincipal(`states.${region}.amazonaws.com`),
     });
-    workflowRole.addToPolicy(
-      new iam.PolicyStatement({
-        sid: 'InvokeScopedS02WorkflowHandlers',
-        effect: iam.Effect.ALLOW,
-        actions: ['lambda:InvokeFunction'],
-        resources: [
-          `arn:aws:lambda:${region}:${props.expectedAwsAccountId}:function:credit-guard-s02-*-${accountAlias}`,
-        ],
-      }),
-    );
+    for (const fn of [
+      this.initCallbackFunction,
+      this.consumeAndLockFunction,
+      this.executeCapFunction,
+      this.recoverAmbiguousFunction,
+      this.verifyFollowUpFunction,
+      this.executeUndoFunction,
+    ]) {
+      fn.grantInvoke(workflowRole);
+    }
 
     this.stateMachine = new sfn.StateMachine(this, 'S02ResponseStateMachine', {
       stateMachineName: `credit-guard-s02-response-${accountAlias}`,
@@ -255,6 +748,12 @@ export class CreditGuardS02ResponseStack extends Stack {
     new CfnOutput(this, 'ExecutorRoleName', {
       value: this.executorRole.roleName,
     });
+    new CfnOutput(this, 'ApprovalApiUrl', {
+      value: this.approvalApi.apiEndpoint,
+    });
+    new CfnOutput(this, 'ApprovalCallbackRoleName', {
+      value: this.approvalCallbackRole.roleName,
+    });
   }
 }
 
@@ -262,7 +761,7 @@ export function synthCreditGuardS02ResponseTemplate(params: {
   readonly accountAlias: string;
   readonly expectedAwsAccountId: string;
   readonly region: string;
-  readonly functionNamePrefix?: string;
+  readonly targetFunctionName?: string;
   readonly stackName?: string;
 }): Record<string, unknown> {
   const app = new App({ analyticsReporting: false });
@@ -271,7 +770,7 @@ export function synthCreditGuardS02ResponseTemplate(params: {
     accountAlias: params.accountAlias,
     expectedAwsAccountId: params.expectedAwsAccountId,
     region: params.region,
-    functionNamePrefix: params.functionNamePrefix,
+    targetFunctionName: params.targetFunctionName,
   });
   const assembly = app.synth();
   const artifact = assembly.getStackByName(stackName);

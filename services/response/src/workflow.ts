@@ -45,6 +45,7 @@ export interface StepFunctionsAslDefinition {
  * both cap and undo, follow-up verification, and explicit undo.
  */
 export function buildS02ApprovalStateMachineDefinition(params: {
+  readonly initCallbackArn?: string;
   readonly consumeApprovalArn: string;
   readonly executeActionArn: string;
   readonly recoverAmbiguousArn: string;
@@ -52,9 +53,10 @@ export function buildS02ApprovalStateMachineDefinition(params: {
   readonly undoActionArn: string;
   readonly approvalTopicArn?: string;
 }): StepFunctionsAslDefinition {
+  const initFnArn = params.initCallbackArn ?? params.consumeApprovalArn;
   return {
     Comment:
-      'Credit Guard S02 Step Functions Standard workflow (simulated local runner; live ASL blueprint): waitForTaskToken approval, Cedar pre-check, single-use execution, read-back recovery, backlog verification, and explicit undo.',
+      'Credit Guard S02 Step Functions Standard workflow: waitForTaskToken approval/undo callback registration, Cedar pre-check, single-use execution, read-back recovery, settled-window backlog verification, and post-undo work verification.',
     StartAt: 'WaitForApprovalCallback',
     States: {
       WaitForApprovalCallback: {
@@ -62,16 +64,20 @@ export function buildS02ApprovalStateMachineDefinition(params: {
         Resource: 'arn:aws:states:::lambda:invoke.waitForTaskToken',
         TimeoutSeconds: 3600,
         Parameters: {
-          FunctionName: params.consumeApprovalArn,
+          FunctionName: initFnArn,
           Payload: {
+            phase: 'execute',
+            'executionId.$': '$$.Execution.Id',
             'taskToken.$': '$$.Task.Token',
             'proposal.$': '$.proposal',
-            'notificationTopicArn': params.approvalTopicArn ?? 'local-offline-callback',
+            notificationTopicArn: params.approvalTopicArn ?? 'local-offline-callback',
           },
         },
+        ResultPath: '$.approvalCallback',
         Catch: [
           {
             ErrorEquals: ['States.Timeout', 'ApprovalDeclined', 'ApprovalExpired'],
+            ResultPath: '$.callbackError',
             Next: 'DeniedOrExpired',
           },
         ],
@@ -80,24 +86,32 @@ export function buildS02ApprovalStateMachineDefinition(params: {
       ConsumeApprovalAndLock: {
         Type: 'Task',
         Resource: params.consumeApprovalArn,
-        Next: 'EvaluateCedarAndPreCheck',
+        Parameters: {
+          'executionId.$': '$$.Execution.Id',
+          'proposal.$': '$.proposal',
+          'operationKey.$': '$.approvalCallback.operationKey',
+          'actorOrPolicyRef.$': '$.approvalCallback.actorOrPolicyRef',
+        },
+        ResultPath: '$.consumeResult',
         Catch: [
           {
             ErrorEquals: ['States.ALL'],
+            ResultPath: '$.consumeError',
             Next: 'DeniedOrExpired',
           },
         ],
+        Next: 'EvaluateCedarAndPreCheck',
       },
       EvaluateCedarAndPreCheck: {
         Type: 'Choice',
         Choices: [
           {
-            Variable: '$.preCheckOutcome',
+            Variable: '$.consumeResult.preCheckOutcome',
             StringEquals: 'PERMIT',
             Next: 'ExecuteCatalogAction',
           },
           {
-            Variable: '$.preCheckOutcome',
+            Variable: '$.consumeResult.preCheckOutcome',
             StringEquals: 'HOLD',
             Next: 'HeldForHumanReview',
           },
@@ -107,58 +121,133 @@ export function buildS02ApprovalStateMachineDefinition(params: {
       ExecuteCatalogAction: {
         Type: 'Task',
         Resource: params.executeActionArn,
+        Parameters: {
+          'executionId.$': '$$.Execution.Id',
+          'proposal.$': '$.proposal',
+          'operationKey.$': '$.consumeResult.operationKey',
+          'actorOrPolicyRef.$': '$.consumeResult.actorOrPolicyRef',
+        },
+        ResultPath: '$.executeResult',
         Catch: [
           {
             ErrorEquals: ['States.ALL'],
+            ResultPath: '$.executeError',
             Next: 'RecoverAmbiguousAction',
           },
         ],
-        Next: 'VerifyPostActionAndBacklog',
+        Next: 'CheckExecuteOutcome',
+      },
+      CheckExecuteOutcome: {
+        Type: 'Choice',
+        Choices: [
+          {
+            Variable: '$.executeResult.verificationState',
+            StringEquals: 'verified-applied',
+            Next: 'WaitForSettledMetrics',
+          },
+          {
+            Variable: '$.executeResult.verificationState',
+            StringEquals: 'attempted-unverified',
+            Next: 'RecoverAmbiguousAction',
+          },
+          {
+            Variable: '$.executeResult.heldForReview',
+            BooleanEquals: true,
+            Next: 'HeldForHumanReview',
+          },
+        ],
+        Default: 'DeniedOrExpired',
       },
       RecoverAmbiguousAction: {
         Type: 'Task',
         Resource: params.recoverAmbiguousArn,
+        Parameters: {
+          'executionId.$': '$$.Execution.Id',
+          'operationKey.$': '$.consumeResult.operationKey',
+          'actorOrPolicyRef.$': '$.consumeResult.actorOrPolicyRef',
+        },
+        ResultPath: '$.executeResult',
         Next: 'VerifyRecoveryOutcome',
       },
       VerifyRecoveryOutcome: {
         Type: 'Choice',
         Choices: [
           {
-            Variable: '$.verificationState',
+            Variable: '$.executeResult.verificationState',
             StringEquals: 'verified-applied',
-            Next: 'VerifyPostActionAndBacklog',
+            Next: 'WaitForSettledMetrics',
           },
           {
-            Variable: '$.verificationState',
+            Variable: '$.executeResult.verificationState',
             StringEquals: 'verified-not-applied',
             Next: 'DeniedOrExpired',
           },
         ],
         Default: 'HeldForHumanReview',
       },
+      WaitForSettledMetrics: {
+        Type: 'Wait',
+        Seconds: 300,
+        Next: 'VerifyPostActionAndBacklog',
+      },
       VerifyPostActionAndBacklog: {
         Type: 'Task',
         Resource: params.verifyFollowUpArn,
-        Next: 'AwaitingExplicitUndo',
+        Parameters: {
+          phase: 'post-cap',
+          'executionId.$': '$$.Execution.Id',
+          'incidentId.$': '$.proposal.incidentId',
+          'operationKey.$': '$.executeResult.operationKey',
+          'actorOrPolicyRef.$': '$.consumeResult.actorOrPolicyRef',
+        },
+        ResultPath: '$.followUpVerification',
+        Next: 'EvaluatePostCapVerification',
+      },
+      EvaluatePostCapVerification: {
+        Type: 'Choice',
+        Choices: [
+          {
+            Variable: '$.followUpVerification.incidentOutcomeStatus',
+            StringEquals: 'conflict-preserved',
+            Next: 'HeldForHumanReview',
+          },
+          {
+            Variable: '$.followUpVerification.incidentOutcomeStatus',
+            StringEquals: 'open-action-held',
+            Next: 'HeldForHumanReview',
+          },
+        ],
+        Default: 'AwaitingExplicitUndo',
       },
       AwaitingExplicitUndo: {
         Type: 'Task',
         Resource: 'arn:aws:states:::lambda:invoke.waitForTaskToken',
         TimeoutSeconds: 86400,
         Parameters: {
-          FunctionName: params.undoActionArn,
+          FunctionName: initFnArn,
           Payload: {
-            'undoTaskToken.$': '$$.Task.Token',
-            'originalOperationKey.$': '$.executeOperationKey',
+            phase: 'undo',
+            'executionId.$': '$$.Execution.Id',
+            'taskToken.$': '$$.Task.Token',
+            'proposal.$': '$.proposal',
+            'originalOperationKey.$': '$.executeResult.operationKey',
           },
         },
+        ResultPath: '$.undoCallback',
+        Catch: [
+          {
+            ErrorEquals: ['States.Timeout', 'UndoDeclined', 'UndoExpired'],
+            ResultPath: '$.undoCallbackError',
+            Next: 'DeniedOrExpired',
+          },
+        ],
         Next: 'VerifyUndoConflictAndPreCheck',
       },
       VerifyUndoConflictAndPreCheck: {
         Type: 'Choice',
         Choices: [
           {
-            Variable: '$.undoAuthorized',
+            Variable: '$.undoCallback.undoAuthorized',
             BooleanEquals: true,
             Next: 'ExecuteUndoAction',
           },
@@ -168,9 +257,15 @@ export function buildS02ApprovalStateMachineDefinition(params: {
       ExecuteUndoAction: {
         Type: 'Task',
         Resource: params.undoActionArn,
+        Parameters: {
+          'executionId.$': '$$.Execution.Id',
+          'undoRequest.$': '$.undoCallback.undoRequest',
+        },
+        ResultPath: '$.undoResult',
         Catch: [
           {
             ErrorEquals: ['States.ALL'],
+            ResultPath: '$.undoError',
             Next: 'RecoverAmbiguousUndo',
           },
         ],
@@ -179,20 +274,55 @@ export function buildS02ApprovalStateMachineDefinition(params: {
       RecoverAmbiguousUndo: {
         Type: 'Task',
         Resource: params.recoverAmbiguousArn,
+        Parameters: {
+          'executionId.$': '$$.Execution.Id',
+          'operationKey.$': '$.undoResult.operationKey',
+          'actorOrPolicyRef.$': '$.undoCallback.undoRequest.actor.actorId',
+        },
+        ResultPath: '$.undoResult',
         Next: 'VerifyUndoReadBack',
       },
       VerifyUndoReadBack: {
         Type: 'Choice',
         Choices: [
           {
-            Variable: '$.undoVerificationState',
+            Variable: '$.undoResult.verificationState',
             StringEquals: 'verified-applied',
-            Next: 'Completed',
+            Next: 'WaitForSettledPostUndoWork',
           },
           {
-            Variable: '$.undoVerificationState',
+            Variable: '$.undoResult.verificationState',
             StringEquals: 'verified-not-applied',
             Next: 'DeniedOrExpired',
+          },
+        ],
+        Default: 'HeldForHumanReview',
+      },
+      WaitForSettledPostUndoWork: {
+        Type: 'Wait',
+        Seconds: 180,
+        Next: 'VerifyPostUndoWork',
+      },
+      VerifyPostUndoWork: {
+        Type: 'Task',
+        Resource: params.verifyFollowUpArn,
+        Parameters: {
+          phase: 'post-undo',
+          'executionId.$': '$$.Execution.Id',
+          'incidentId.$': '$.proposal.incidentId',
+          'operationKey.$': '$.undoResult.operationKey',
+          'actorOrPolicyRef.$': '$.undoCallback.undoRequest.actor.actorId',
+        },
+        ResultPath: '$.postUndoVerification',
+        Next: 'EvaluatePostUndoVerification',
+      },
+      EvaluatePostUndoVerification: {
+        Type: 'Choice',
+        Choices: [
+          {
+            Variable: '$.postUndoVerification.incidentOutcomeStatus',
+            StringEquals: 'recovered',
+            Next: 'Completed',
           },
         ],
         Default: 'HeldForHumanReview',
@@ -203,7 +333,7 @@ export function buildS02ApprovalStateMachineDefinition(params: {
       HeldForHumanReview: {
         Type: 'Fail',
         Error: 'ActionHeldDueToUncertainState',
-        Cause: 'Target mutations stopped because AWS post-state could not be confirmed.',
+        Cause: 'Target mutations stopped because AWS post-state or post-undo work could not be confirmed.',
       },
       DeniedOrExpired: {
         Type: 'Succeed',

@@ -5,17 +5,19 @@ import {
 import {
   canonicalJson, AwsRegionSchema, parseWithBoundary, ApprovalOutboxRecordSchema, AuthenticatedActorSchema,
   DurableApprovalRecordSchema, DurableAuditEntrySchema, DurableUndoApprovalRecordSchema,
-  OperationRecordSchema, ResponseControlStateSchema, StandingPolicySchema,
-  StepFunctionsExecutionSnapshotSchema, TargetLockRecordSchema, parseWorkloadIntent, SCHEMA_VERSION_V1,
-  type DurableApprovalRecord, type DurableAuditEntry, type DurableUndoApprovalRecord,
-  type OperationRecord, type ResponseControlState, type AuthenticatedActor, type StandingPolicy,
+  FollowUpQueueSampleSchema, FollowUpTelemetrySampleSchema,
+  IncidentRevisionRecordSchema, IncidentWakeLeaseSchema, InvestigationResultRecordSchema, OperationRecordSchema, PrivateCallbackRecordSchema, ResponseControlStateSchema, StandingPolicySchema,
+  StepFunctionsExecutionSnapshotSchema, TargetLockRecordSchema, parseFunding, parsePriceCatalog, parseWorkloadIntent, SCHEMA_VERSION_V1,
+  type ApprovalOutboxRecord, type DurableApprovalRecord, type DurableAuditEntry, type DurableUndoApprovalRecord,
+  type FollowUpQueueSample, type FollowUpTelemetrySample, type Funding, type IncidentRevisionRecord, type IncidentWakeLease, type InvestigationResultRecord, type OperationRecord, type PriceCatalog,
+  type PrivateCallbackRecord, type ResponseControlState, type AuthenticatedActor, type StandingPolicy,
   type StepFunctionsExecutionSnapshot, type TargetLockRecord, type WorkloadIntent,
 } from '@credit-guard/contracts';
 import { AwsAccountIdSchema, createSdkScopeExecutor, type StsCallerIdentityClientFactory } from '@credit-guard/collectors';
 import { buildTargetKey, ConditionalCheckFailedError, GENESIS_AUDIT_DIGEST, TargetWriteHoldError, type DynamoDbResponseStore } from './dynamodb-store.js';
 
 type Key = { pk: string; sk: string };
-type Args<K extends keyof DynamoDbResponseStore> = Parameters<DynamoDbResponseStore[K]>[0];
+type Args<K extends keyof DynamoDbResponseStore> = Parameters<NonNullable<DynamoDbResponseStore[K]>>[0];
 type Parser<T> = { parse(input: unknown): T };
 const key = (pk: string, sk = 'RECORD'): Key => ({ pk, sk });
 const wireKey = (k: Key): Record<string, AttributeValue> => ({ pk: { S: k.pk }, sk: { S: k.sk } });
@@ -79,6 +81,10 @@ export class AwsDynamoDbResponseStore implements DynamoDbResponseStore {
     return { ConditionCheck: { TableName: this.table, Key: wireKey(k), ...this.condition(previous) } };
   }
 
+  private del(k: Key, previous: unknown): TransactWriteItem {
+    return { Delete: { TableName: this.table, Key: wireKey(k), ...this.condition(previous) } };
+  }
+
   private async tx(items: TransactWriteItem[]) {
     try {
       await this.scoped(() => this.client.send(new TransactWriteItemsCommand({ TransactItems: items })));
@@ -93,7 +99,7 @@ export class AwsDynamoDbResponseStore implements DynamoDbResponseStore {
     await this.scoped(() => this.client.send(new PutItemCommand({ TableName: this.table, Item: this.item(k, value) })));
   }
 
-  private async query<T>(pk: string, parser: Parser<T>, prefix?: string): Promise<T[]> {
+  private async query<T>(pk: string, parser: Parser<T>, prefix?: string, limit?: number): Promise<T[]> {
     const rows: T[] = [];
     let cursor: Record<string, AttributeValue> | undefined;
     do {
@@ -101,12 +107,13 @@ export class AwsDynamoDbResponseStore implements DynamoDbResponseStore {
         TableName: this.table, ConsistentRead: true,
         KeyConditionExpression: prefix ? 'pk = :pk AND begins_with(sk, :prefix)' : 'pk = :pk',
         ExpressionAttributeValues: { ':pk': { S: pk }, ...(prefix ? { ':prefix': { S: prefix } } : {}) },
+        ...(limit ? { Limit: Math.max(1, limit - rows.length) } : {}),
         ExclusiveStartKey: cursor,
       })));
       for (const item of response.Items ?? []) rows.push(parser.parse(decode(item)));
       cursor = response.LastEvaluatedKey;
-    } while (cursor && Object.keys(cursor).length > 0);
-    return rows;
+    } while (cursor && Object.keys(cursor).length > 0 && (!limit || rows.length < limit));
+    return limit ? rows.slice(0, limit) : rows;
   }
 
   async putTrustedControlState(state: ResponseControlState) {
@@ -151,6 +158,85 @@ export class AwsDynamoDbResponseStore implements DynamoDbResponseStore {
     await this.scoped(() => this.client.send(new DeleteItemCommand({ TableName: this.table, Key: wireKey(key('CALLBACK#' + id)) })));
   }
 
+  async putPrivateCallbackRecord(record: PrivateCallbackRecord) {
+    const parsed = PrivateCallbackRecordSchema.parse(record);
+    await this.tx([this.put(key('CALLBACK#' + parsed.executionId, 'PHASE#' + parsed.phase), parsed, null)]);
+  }
+  getPrivateCallbackRecord(executionId: string, phase: 'execute' | 'undo') {
+    return this.read(key('CALLBACK#' + executionId, 'PHASE#' + phase), PrivateCallbackRecordSchema);
+  }
+  async consumePrivateCallbackRecordConditionally(p: Args<'consumePrivateCallbackRecordConditionally'>) {
+    const k = key('CALLBACK#' + p.executionId, 'PHASE#' + p.phase);
+    const current = await this.read(k, PrivateCallbackRecordSchema);
+    if (!current || current.version !== p.expectedVersion || current.consumed) return fail('private callback');
+    const next = PrivateCallbackRecordSchema.parse({ ...current, version: current.version + 1, consumed: true });
+    await this.tx([this.put(k, next, current)]);
+    return next;
+  }
+
+  async putTrustedPriceCatalog(catalog: PriceCatalog) {
+    const parsed = parsePriceCatalog(catalog);
+    await this.overwrite(key('PRICE#' + parsed.priceVersion), parsed);
+  }
+  getTrustedPriceCatalog(priceVersion: string) {
+    return this.read(key('PRICE#' + priceVersion), { parse: parsePriceCatalog });
+  }
+  async putTrustedFundingSnapshot(funding: Funding) {
+    const parsed = parseFunding(funding);
+    await this.overwrite(key('FUNDING#' + parsed.accountAlias), parsed);
+  }
+  getTrustedFundingSnapshot(accountAlias: string) {
+    return this.read(key('FUNDING#' + accountAlias), { parse: parseFunding });
+  }
+
+  async putLiveTelemetrySample(sample: FollowUpTelemetrySample) {
+    const parsed = FollowUpTelemetrySampleSchema.parse(sample);
+    const scope = target(parsed);
+    await this.tx([this.put(key('TELEMETRY#' + scope, 'SAMPLE#' + parsed.windowEndUtc), parsed, null)]);
+  }
+  async getLatestLiveTelemetrySample(accountAlias: string, region: string, resourceId: string) {
+    const rows = await this.query('TELEMETRY#' + target({ accountAlias, region, resourceId }), FollowUpTelemetrySampleSchema, 'SAMPLE#');
+    return rows.length > 0 ? rows[rows.length - 1]! : null;
+  }
+  async putLiveQueueSample(sample: FollowUpQueueSample) {
+    const parsed = FollowUpQueueSampleSchema.parse(sample);
+    const scope = target(parsed);
+    await this.tx([this.put(key('QUEUE#' + scope, 'SAMPLE#' + parsed.observedAtUtc), parsed, null)]);
+  }
+  async getRecentLiveQueueSamples(accountAlias: string, region: string, resourceId: string, limit = 2) {
+    const rows = await this.query('QUEUE#' + target({ accountAlias, region, resourceId }), FollowUpQueueSampleSchema, 'SAMPLE#');
+    return rows.slice(Math.max(0, rows.length - limit));
+  }
+
+  async transitionUndoApprovalAndEnqueueOutbox(p: {
+    readonly undoProposalId: string;
+    readonly expectedVersion: number;
+    readonly expectedUndoDigest: string;
+    readonly nextStatus: 'APPROVED_CONSUMED' | 'DECLINED' | 'EXPIRED';
+    readonly actorId: string | null;
+    readonly actorAccountAlias: string | null;
+    readonly actorExpectedAwsAccountId: string | null;
+    readonly decidedAtUtc: string | null;
+    readonly consumedUndoOperationKey: string | null;
+    readonly outboxItem: ApprovalOutboxRecord;
+  }) {
+    const current = await this.getUndoApproval(p.undoProposalId);
+    if (!current || current.version !== p.expectedVersion || current.status !== 'PENDING' ||
+        current.undoDigest !== p.expectedUndoDigest) return fail('undo approval');
+    const next = DurableUndoApprovalRecordSchema.parse({ ...current, version: current.version + 1,
+      status: p.nextStatus, actorId: p.actorId, actorAccountAlias: p.actorAccountAlias,
+      actorExpectedAwsAccountId: p.actorExpectedAwsAccountId, decidedAtUtc: p.decidedAtUtc,
+      consumedUndoOperationKey: p.consumedUndoOperationKey });
+    const outboxItem = ApprovalOutboxRecordSchema.parse(p.outboxItem);
+    await this.tx([
+      this.put(undoKey(p.undoProposalId), next, current),
+      this.put(outboxKey(outboxItem.outboxId), outboxItem, null),
+      this.put(key('OUTBOX#' + outboxItem.proposalId, 'ITEM#' + outboxItem.outboxId), outboxItem, null),
+      this.put(key('OUTBOX_PENDING', 'ITEM#' + outboxItem.createdAtUtc + '#' + outboxItem.outboxId), outboxItem, null),
+    ]);
+    return { approval: next, outboxItem };
+  }
+
   async putApprovalIfAbsent(record: DurableApprovalRecord) {
     const parsed = DurableApprovalRecordSchema.parse(record);
     await this.tx([this.put(approvalKey(parsed.proposalId), parsed, null)]);
@@ -171,12 +257,25 @@ export class AwsDynamoDbResponseStore implements DynamoDbResponseStore {
       this.put(approvalKey(p.proposalId), approval, current),
       this.put(outboxKey(outboxItem.outboxId), outboxItem, null),
       this.put(key('OUTBOX#' + p.proposalId, 'ITEM#' + outboxItem.outboxId), outboxItem, null),
+      this.put(key('OUTBOX_PENDING', 'ITEM#' + outboxItem.createdAtUtc + '#' + outboxItem.outboxId), outboxItem, null),
     ]);
     return { approval, outboxItem };
   }
   getOutboxItem(id: string) { return this.read(outboxKey(id), ApprovalOutboxRecordSchema); }
+  async putOutboxItemIfAbsent(item: ApprovalOutboxRecord) {
+    const parsed = ApprovalOutboxRecordSchema.parse(item);
+    await this.tx([
+      this.put(outboxKey(parsed.outboxId), parsed, null),
+      this.put(key('OUTBOX#' + parsed.proposalId, 'ITEM#' + parsed.outboxId), parsed, null),
+      this.put(key('OUTBOX_PENDING', 'ITEM#' + parsed.createdAtUtc + '#' + parsed.outboxId), parsed, null),
+    ]);
+  }
   async listPendingOutboxItems(id: string) {
     return (await this.query('OUTBOX#' + id, ApprovalOutboxRecordSchema, 'ITEM#'))
+      .filter(item => item.deliveryStatus === 'PENDING_CALLBACK');
+  }
+  async listAllPendingOutboxItems(limit = 25) {
+    return (await this.query('OUTBOX_PENDING', ApprovalOutboxRecordSchema, 'ITEM#', limit))
       .filter(item => item.deliveryStatus === 'PENDING_CALLBACK');
   }
   async markOutboxDeliveredConditionally(id: string, expectedVersion: number, deliveredAtUtc: string) {
@@ -187,7 +286,35 @@ export class AwsDynamoDbResponseStore implements DynamoDbResponseStore {
     await this.tx([
       this.put(outboxKey(id), next, current),
       this.put(key('OUTBOX#' + current.proposalId, 'ITEM#' + id), next, current),
+      this.del(key('OUTBOX_PENDING', 'ITEM#' + current.createdAtUtc + '#' + id), current),
     ]);
+    return next;
+  }
+  async claimOutboxDispatchConditionally(id: string, expectedVersion: number, claimedAtUtc: string) {
+    const current = await this.getOutboxItem(id);
+    if (!current || current.version !== expectedVersion || current.deliveryStatus !== 'PENDING_CALLBACK') return fail('claim outbox');
+    const next = ApprovalOutboxRecordSchema.parse({ ...current, version: current.version + 1, dispatchClaimedAtUtc: claimedAtUtc });
+    await this.tx([
+      this.put(outboxKey(id), next, current),
+      this.put(key('OUTBOX#' + current.proposalId, 'ITEM#' + id), next, current),
+    ]);
+    return next;
+  }
+  async recordOutboxAttemptFailureConditionally(p: Args<'recordOutboxAttemptFailureConditionally'>) {
+    const current = await this.getOutboxItem(p.outboxId);
+    if (!current || current.version !== p.expectedVersion || current.deliveryStatus !== 'PENDING_CALLBACK') return fail('outbox failure');
+    const next = ApprovalOutboxRecordSchema.parse({
+      ...current, version: current.version + 1, attemptCount: current.attemptCount + 1,
+      deliveryStatus: p.deadLetter ? 'DEAD_LETTERED' : 'PENDING_CALLBACK', lastError: p.errorMessage.slice(0, 240),
+    });
+    const writes = [
+      this.put(outboxKey(p.outboxId), next, current),
+      this.put(key('OUTBOX#' + current.proposalId, 'ITEM#' + p.outboxId), next, current),
+    ];
+    if (p.deadLetter) {
+      writes.push(this.del(key('OUTBOX_PENDING', 'ITEM#' + current.createdAtUtc + '#' + p.outboxId), current));
+    }
+    await this.tx(writes);
     return next;
   }
 
@@ -296,6 +423,63 @@ export class AwsDynamoDbResponseStore implements DynamoDbResponseStore {
     await this.tx([this.put(executionKey(parsed.executionId), parsed, current)]);
   }
   getExecutionSnapshot(id: string) { return this.read(executionKey(id), StepFunctionsExecutionSnapshotSchema); }
+
+  async putIncidentRevisionIfNext(record: IncidentRevisionRecord) {
+    const parsed = IncidentRevisionRecordSchema.parse(record);
+    const latestKey = key('INCIDENT#' + parsed.incidentId, 'REV#LATEST');
+    const latest = await this.read(latestKey, IncidentRevisionRecordSchema);
+    if (parsed.revision !== (latest?.revision ?? 0) + 1) return fail('incident revision');
+    await this.tx([
+      this.put(latestKey, parsed, latest),
+      this.put(key('INCIDENT#' + parsed.incidentId, 'REV#' + String(parsed.revision).padStart(8, '0')), parsed, null),
+    ]);
+  }
+  getLatestIncidentRevision(incidentId: string) {
+    return this.read(key('INCIDENT#' + incidentId, 'REV#LATEST'), IncidentRevisionRecordSchema);
+  }
+  getInvestigationWakeLease(incidentId: string, revision: number) {
+    return this.read(key('WAKE#' + incidentId, 'REV#' + String(revision).padStart(8, '0')), IncidentWakeLeaseSchema);
+  }
+  async acquireInvestigationWakeLease(p: Args<'acquireInvestigationWakeLease'>) {
+    const k = key('WAKE#' + p.incidentId, 'REV#' + String(p.revision).padStart(8, '0'));
+    const current = await this.getInvestigationWakeLease(p.incidentId, p.revision);
+    const nowMs = Date.parse(p.nowUtc);
+    if (current) {
+      if (current.status === 'COMPLETED' || nowMs < Date.parse(current.leaseExpiresAtUtc)) return null;
+    }
+    const ttlMs = (p.leaseTtlSeconds ?? 60) * 1000;
+    const next = IncidentWakeLeaseSchema.parse({
+      schemaVersion: SCHEMA_VERSION_V1, ...k, version: (current?.version ?? 0) + 1,
+      incidentId: p.incidentId, revision: p.revision, status: 'LEASED', leaseOwner: p.leaseOwner,
+      leasedAtUtc: p.nowUtc, leaseExpiresAtUtc: new Date(nowMs + ttlMs).toISOString(),
+      completedAtUtc: null, investigationSource: null, fallbackReason: null,
+    });
+    try {
+      await this.tx([this.put(k, next, current)]);
+      return next;
+    } catch (err) {
+      if (err instanceof ConditionalCheckFailedError) return null;
+      throw err;
+    }
+  }
+  async completeInvestigationWakeLease(p: Args<'completeInvestigationWakeLease'>) {
+    const k = key('WAKE#' + p.incidentId, 'REV#' + String(p.revision).padStart(8, '0'));
+    const current = await this.getInvestigationWakeLease(p.incidentId, p.revision);
+    if (!current || current.version !== p.expectedVersion || current.status !== 'LEASED') return fail('wake lease');
+    const next = IncidentWakeLeaseSchema.parse({
+      ...current, version: current.version + 1, status: 'COMPLETED', completedAtUtc: p.completedAtUtc,
+      investigationSource: p.investigationSource, fallbackReason: p.fallbackReason,
+    });
+    await this.tx([this.put(k, next, current)]);
+    return next;
+  }
+  async putInvestigationResultIfAbsent(record: InvestigationResultRecord) {
+    const parsed = InvestigationResultRecordSchema.parse(record);
+    await this.tx([this.put(key('INVESTIGATION#' + parsed.incidentId, 'REV#' + String(parsed.revision).padStart(8, '0')), parsed, null)]);
+  }
+  getInvestigationResult(incidentId: string, revision: number) {
+    return this.read(key('INVESTIGATION#' + incidentId, 'REV#' + String(revision).padStart(8, '0')), InvestigationResultRecordSchema);
+  }
 }
 
 

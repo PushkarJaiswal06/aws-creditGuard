@@ -42,14 +42,15 @@ describe('FR-11 Strands read-only investigation', () => {
   });
 
   it('runs the real Strands loop with a scripted model and falls back on provider failure', async () => {
+    type InvestigatorModel = NonNullable<Parameters<typeof investigateIncident>[1]>['model'];
     const model = new ScriptedInvestigationModel(fixture.proposal.citedEvidenceIds);
-    const result = await investigateIncident(input, { model });
+    const result = await investigateIncident(input, { model: model as unknown as InvestigatorModel });
     expect(result.fallbackReason).toBeNull();
     expect(result).toMatchObject({
       source: 'strands', decision: 'review-existing-proposal', proposalId: fixture.proposal.proposalId,
     });
     const unavailable = new ScriptedInvestigationModel(fixture.proposal.citedEvidenceIds, true);
-    expect(await investigateIncident(input, { model: unavailable })).toMatchObject({
+    expect(await investigateIncident(input, { model: unavailable as unknown as InvestigatorModel })).toMatchObject({
       source: 'deterministic', fallbackReason: 'model-unavailable',
     });
   });

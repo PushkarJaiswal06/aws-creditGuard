@@ -8,7 +8,13 @@ import {
   canonicalJson,
   parseWithBoundary,
 } from './common.js';
-import { CatalogActionSchema, ProtectionStatusSchema } from './incident.js';
+import {
+  CatalogActionSchema,
+  EvidenceSchema,
+  IncidentStatusSchema,
+  ProposalSchema,
+  ProtectionStatusSchema,
+} from './incident.js';
 import { LambdaTriggerTypeSchema } from './observation.js';
 
 const HexSha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
@@ -132,20 +138,43 @@ export const ApprovalOutboxRecordSchema = z
     sk: NonEmptyIdSchema,
     version: z.number().int().positive(),
     outboxId: NonEmptyIdSchema,
+    phase: z.enum(['execute', 'undo']).optional(),
     executionId: NonEmptyIdSchema.nullable(),
     proposalId: NonEmptyIdSchema,
     proposalDigest: HexSha256Schema,
     operationKey: NonEmptyIdSchema,
-    decision: z.enum(['approve', 'decline', 'expire']),
+    decision: z.enum(['approve', 'decline', 'expire', 'undo']),
     taskTokenDigest: HexSha256Schema.nullable(),
     deliveryStatus: z.enum(['PENDING_CALLBACK', 'DELIVERED', 'DEAD_LETTERED']),
     attemptCount: z.number().int().nonnegative(),
     createdAtUtc: UtcTimestampSchema,
     deliveredAtUtc: UtcTimestampSchema.nullable(),
+    dispatchClaimedAtUtc: UtcTimestampSchema.nullable().optional(),
+    lastError: z.string().min(1).nullable().optional(),
   })
   .strict();
 
 export type ApprovalOutboxRecord = z.infer<typeof ApprovalOutboxRecordSchema>;
+
+export const PrivateCallbackRecordSchema = z
+  .object({
+    schemaVersion: SchemaVersionV1Schema,
+    pk: NonEmptyIdSchema,
+    sk: NonEmptyIdSchema,
+    version: z.number().int().positive(),
+    executionId: NonEmptyIdSchema,
+    phase: z.enum(['execute', 'undo']),
+    proposalId: NonEmptyIdSchema,
+    proposalDigest: HexSha256Schema,
+    expiresAtUtc: UtcTimestampSchema,
+    taskToken: NonEmptyIdSchema,
+    tokenDigest: HexSha256Schema,
+    consumed: z.boolean(),
+    createdAtUtc: UtcTimestampSchema,
+  })
+  .strict();
+
+export type PrivateCallbackRecord = z.infer<typeof PrivateCallbackRecordSchema>;
 
 export const StandingPolicySchema = z
   .object({
@@ -585,13 +614,20 @@ export const StepFunctionsStateNameSchema = z.enum([
   'ConsumeApprovalAndLock',
   'EvaluateCedarAndPreCheck',
   'ExecuteCatalogAction',
+  'CheckExecuteOutcome',
   'RecoverAmbiguousAction',
+  'VerifyRecoveryOutcome',
+  'WaitForSettledMetrics',
   'VerifyPostActionAndBacklog',
+  'EvaluatePostCapVerification',
   'AwaitingExplicitUndo',
   'VerifyUndoConflictAndPreCheck',
   'ExecuteUndoAction',
   'RecoverAmbiguousUndo',
   'VerifyUndoReadBack',
+  'WaitForSettledPostUndoWork',
+  'VerifyPostUndoWork',
+  'EvaluatePostUndoVerification',
   'Completed',
   'HeldForHumanReview',
   'DeniedOrExpired',
@@ -632,6 +668,85 @@ export const StepFunctionsExecutionSnapshotSchema = z
   .strict();
 
 export type StepFunctionsExecutionSnapshot = z.infer<typeof StepFunctionsExecutionSnapshotSchema>;
+
+export const VerifiedSessionClaimsSchema = z
+  .object({
+    schemaVersion: SchemaVersionV1Schema,
+    issuer: NonEmptyIdSchema,
+    subjectId: RedactedActorIdSchema,
+    accountAlias: AccountAliasSchema,
+    expectedAwsAccountId: AwsAccountIdSchema,
+    roles: z.array(NonEmptyIdSchema).min(1),
+    authTimeUtc: UtcTimestampSchema,
+    expiresAtUtc: UtcTimestampSchema,
+    amr: z.array(NonEmptyIdSchema).min(1),
+    tokenId: NonEmptyIdSchema,
+  })
+  .strict();
+
+export type VerifiedSessionClaims = z.infer<typeof VerifiedSessionClaimsSchema>;
+
+export const IncidentRevisionRecordSchema = z
+  .object({
+    schemaVersion: SchemaVersionV1Schema,
+    incidentId: NonEmptyIdSchema,
+    revision: z.number().int().positive(),
+    accountAlias: AccountAliasSchema,
+    region: AwsRegionSchema,
+    resourceId: NonEmptyIdSchema,
+    service: z.enum(['aws-lambda', 'aws-ec2']),
+    status: IncidentStatusSchema,
+    provenance: z.enum(['aws-live', 'synthetic-fixture']),
+    evidence: z.array(EvidenceSchema),
+    proposal: ProposalSchema.nullable(),
+    outstandingQuestion: z.string().min(1).nullable(),
+    recordedAtUtc: UtcTimestampSchema,
+  })
+  .strict();
+
+export type IncidentRevisionRecord = z.infer<typeof IncidentRevisionRecordSchema>;
+
+export const IncidentWakeLeaseSchema = z
+  .object({
+    schemaVersion: SchemaVersionV1Schema,
+    pk: NonEmptyIdSchema,
+    sk: NonEmptyIdSchema,
+    version: z.number().int().positive(),
+    incidentId: NonEmptyIdSchema,
+    revision: z.number().int().positive(),
+    status: z.enum(['LEASED', 'COMPLETED']),
+    leaseOwner: NonEmptyIdSchema,
+    leasedAtUtc: UtcTimestampSchema,
+    leaseExpiresAtUtc: UtcTimestampSchema,
+    completedAtUtc: UtcTimestampSchema.nullable(),
+    investigationSource: z.enum(['deterministic', 'strands']).nullable(),
+    fallbackReason: z.string().min(1).nullable(),
+  })
+  .strict();
+
+export type IncidentWakeLease = z.infer<typeof IncidentWakeLeaseSchema>;
+
+export const InvestigationResultRecordSchema = z
+  .object({
+    schemaVersion: SchemaVersionV1Schema,
+    pk: NonEmptyIdSchema,
+    sk: NonEmptyIdSchema,
+    incidentId: NonEmptyIdSchema,
+    revision: z.number().int().positive(),
+    accountAlias: AccountAliasSchema,
+    region: AwsRegionSchema,
+    resourceId: NonEmptyIdSchema,
+    source: z.enum(['deterministic', 'strands']),
+    decision: z.enum(['review-existing-proposal', 'investigate-further', 'monitor']),
+    evidenceIds: z.array(NonEmptyIdSchema).min(1),
+    explanation: z.string().min(1),
+    proposalId: NonEmptyIdSchema.nullable(),
+    fallbackReason: z.string().min(1).nullable(),
+    recordedAtUtc: UtcTimestampSchema,
+  })
+  .strict();
+
+export type InvestigationResultRecord = z.infer<typeof InvestigationResultRecordSchema>;
 
 export function parseApprovalSubmission(input: unknown): ApprovalSubmission {
   return parseWithBoundary('ApprovalSubmission', ApprovalSubmissionSchema, input);

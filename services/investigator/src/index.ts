@@ -1,4 +1,4 @@
-import { Agent, tool, type AgentConfig } from '@strands-agents/sdk';
+import { Agent, BedrockModel, tool, type AgentConfig } from '@strands-agents/sdk';
 import { z } from 'zod';
 import {
   canonicalJson, parseEvidence, parseIncident, parseProposal, parseWithBoundary, UtcTimestampSchema,
@@ -130,5 +130,62 @@ export async function investigateIncident(
     // Provider details may contain sensitive metadata. Expose a stable reason only.
     return session.fallback('model-unavailable');
   }
+}
+
+export const DEFAULT_BEDROCK_MODEL_ID = 'us.anthropic.claude-3-5-sonnet-20241022-v2:0';
+
+/**
+ * Creates a Strands `BedrockModel` bound to the configured region and model ID.
+ * Does not perform network calls until invoked by `investigateIncident`.
+ */
+export function createBedrockInvestigationModel(params: {
+  readonly region: string;
+  readonly modelId?: string;
+  readonly clientConfig?: Record<string, unknown>;
+}): NonNullable<AgentConfig['model']> {
+  return new BedrockModel({
+    region: params.region,
+    modelId: params.modelId ?? DEFAULT_BEDROCK_MODEL_ID,
+    ...(params.clientConfig ? { clientConfig: params.clientConfig } : {}),
+  });
+}
+
+/**
+ * Runs the Strands investigator using Bedrock when enabled (or an injected model),
+ * always falling back deterministically with an explicit `fallbackReason` on disabled,
+ * incomplete, invalid, or failing model calls.
+ */
+export async function investigateIncidentWithBedrockFallback(
+  input: Parameters<typeof createInvestigationSession>[0],
+  options?: {
+    readonly bedrockEnabled?: boolean;
+    readonly region?: string;
+    readonly modelId?: string;
+    readonly model?: NonNullable<AgentConfig['model']>;
+    readonly timeoutMs?: number;
+  },
+): Promise<InvestigationResult> {
+  if (options?.model) {
+    return investigateIncident(input, {
+      model: options.model,
+      timeoutMs: options.timeoutMs,
+    });
+  }
+  if (options?.bedrockEnabled && options.region) {
+    try {
+      const model = createBedrockInvestigationModel({
+        region: options.region,
+        modelId: options.modelId,
+      });
+      return await investigateIncident(input, {
+        model,
+        timeoutMs: options.timeoutMs,
+      });
+    } catch {
+      const session = createInvestigationSession(input);
+      return session.fallback('model-unavailable');
+    }
+  }
+  return investigateIncident(input);
 }
 
