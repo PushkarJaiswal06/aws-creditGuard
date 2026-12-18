@@ -1,5 +1,9 @@
 # Workstream handoffs
 
+## Latest assignment · December 18 · after 106-test checkpoint
+
+Read [the updated status and AWS next steps](status-and-aws-next.md). Fix the actual scheduled investigator event contract, authoritative callback recovery, durable investigation result and real Cognito claims before cloud deployment. Complete the authenticated browser dashboard and deployable installation. The local dashboard view model and response code passed tests but the live acceptance gates remain open. Keep the work uncommitted for review, and preserve the separate reviewed Project Bible commit. Nova Micro inference is blocked by AWS despite narrowly scoped invocation permissions.
+
 ## Active assignment · December 18 · resume here
 
 Read [the four checkpoints and AWS integration plan](integration-resume.md) first. This supersedes the older queue below. Antigravity owns implementation and regression tests. Codex owns AWS changes and review. Keep the pending worker and investigator changes uncommitted until reviewed. Preserve the local Project Bible.
