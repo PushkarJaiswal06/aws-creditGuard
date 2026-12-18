@@ -42,3 +42,12 @@ The CDK ingestion role (`Ec2ReadOnlyIngestionRole`) grants only the following pe
 
 - Ingestion Lambda defaults to `CREDIT_GUARD_SYNTHETIC_MODE=false`, `CREDIT_GUARD_DRY_RUN=true`, `reservedConcurrentExecutions: 5`, and `14`-day encrypted SQS DLQ retention (`RemovalPolicy.DESTROY`).
 - No live AWS deployment or read was executed during offline validation; live verification requires explicit operator credentials, authorized 12-digit account ID, region, and a dedicated tagged test resource, recorded in [evidence-log.md](planning/evidence-log.md).
+
+
+## Scoped read-only deployment assembly
+
+The live-test entry point is `infra/src/read-only-app.ts`. Build with `pnpm build`. In the authorized operator's shell set `CREDIT_GUARD_ACCOUNT_ALIAS`, `CREDIT_GUARD_EXPECTED_ACCOUNT_ID`, `CREDIT_GUARD_REGION` and `CREDIT_GUARD_ALLOWED_EC2_IDS` (comma-separated dedicated test instance IDs). Keep the values outside tracked files.
+
+Set `CDK_OUTDIR=cdk.out/read-only` in the same shell and run `node infra/dist/read-only-app.js`. The generated cloud assembly includes the template, asset manifest and bundled Lambda code. The app requires the target list, restricts EventBridge delivery and rejects an unrelated event at the handler before creating a Describe client. It disables fixture comparisons and omits the reserved-concurrency setting for this test deployment. Account and region validation remains in the ingestion path. The Describe role still has account-and-region scoped reads because the APIs require wildcard resources.
+
+A local fixture assembly and packaged-handler rejection test passed. Publishing assets and deploying the assembly require CDK CLI authentication and the separately authorized test-account provisioning window. Do not commit the assembly or actual resource IDs.

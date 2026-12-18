@@ -120,6 +120,20 @@ export function createEc2IngestionLambdaHandler(deps: Ec2IngestionLambdaDeps = {
     const isSynthetic = env['CREDIT_GUARD_SYNTHETIC_MODE'] === 'true';
     const includeSeededLambdaComparison = env['CREDIT_GUARD_INCLUDE_SEEDED_COMPARISON'] !== 'false';
     const events = extractEventBridgePayloads(rawEvent);
+    const configuredIds = env['CREDIT_GUARD_ALLOWED_EC2_IDS'];
+    if (configuredIds !== undefined) {
+      const ids = configuredIds.split(',');
+      if (ids.some(id => !/^i-[a-f0-9]{8,17}$/.test(id))) {
+        throw new Error('Invalid EC2 test instance allowlist');
+      }
+      for (const event of events) {
+        const detail = (event as { detail?: Record<string, unknown> } | null)?.detail;
+        const id = detail?.['instance-id'];
+        if (typeof id !== 'string' || !ids.includes(id)) {
+          throw new Error('EC2 event target is outside the configured test scope');
+        }
+      }
+    }
 
     const describeClient =
       deps.describeClient ??

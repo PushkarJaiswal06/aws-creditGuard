@@ -436,6 +436,39 @@ describe('Read-only EC2 EventBridge ingestion, scoped inventory, redaction, and 
     expect(SCHEMA_VERSION_V1).toBe('1.0.0');
   });
 
+  it('scopes a deployment to explicit test instances and rejects unrelated events before AWS reads', async () => {
+    const allowedId = 'i-00000000000000001';
+    const template = synthCreditGuardEc2IngestionTemplate({
+      accountAlias, expectedAwsAccountId: awsAccountId, region,
+      instanceIds: [allowedId], reserveConcurrency: false,
+    }) as { Resources: Record<string, { Type: string; Properties: Record<string, unknown> }> };
+    const resources = Object.values(template.Resources);
+    const rule = resources.find(r => r.Type === 'AWS::Events::Rule')!;
+    const fn = resources.find(r => r.Type === 'AWS::Lambda::Function')!;
+    expect(rule.Properties.EventPattern).toMatchObject({ detail: { 'instance-id': [allowedId] } });
+    expect(fn.Properties.ReservedConcurrentExecutions).toBeUndefined();
+    expect(fn.Properties.Environment).toMatchObject({ Variables: {
+      CREDIT_GUARD_ALLOWED_EC2_IDS: allowedId, CREDIT_GUARD_INCLUDE_SEEDED_COMPARISON: 'false',
+    } });
+    expect(() => synthCreditGuardEc2IngestionTemplate({
+      accountAlias, expectedAwsAccountId: awsAccountId, region, instanceIds: [],
+    })).toThrow(/instance ID/);
+
+    const bundledPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)),
+      '../../services/estimator/dist/lambda-ec2-ingestion/index.js');
+    const bundled = createRequire(import.meta.url)(bundledPath);
+    const sdk = makeFakeScopedEc2Client({});
+    const handler = bundled.createEc2IngestionLambdaHandler({
+      env: { CREDIT_GUARD_ACCOUNT_ALIAS: accountAlias, CREDIT_GUARD_EXPECTED_ACCOUNT_ID: awsAccountId,
+        CREDIT_GUARD_REGION: region, CREDIT_GUARD_ALLOWED_EC2_IDS: allowedId },
+      nowUtc: () => '2026-12-18T18:05:02Z',
+      ec2SdkClient: sdk.sdkClient,
+      stsClientFactory: sdk.stsFactory,
+    });
+    await expect(handler({ detail: { 'instance-id': 'i-00000000000000002' } }))
+      .rejects.toThrow(/outside the configured test scope/);
+  });
+
   it('invokes the packaged CommonJS Lambda bundle locally with fake AWS clients and emits a redacted inventory and common view record (FR-03 / S01)', async () => {
     const requireFn = createRequire(import.meta.url);
     const bundledPath = path.resolve(

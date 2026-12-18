@@ -29,6 +29,8 @@ function validateIngestionStackProps(props: CreditGuardEc2IngestionStackProps): 
   readonly region: string;
   readonly maxEventRetries: number;
   readonly dlqRetentionDays: number;
+  readonly instanceIds?: readonly string[];
+  readonly reserveConcurrency: boolean;
 } {
   const accountAlias = parseWithBoundary('accountAlias', AccountAliasSchema, props.accountAlias);
   const region = parseWithBoundary('region', AwsRegionSchema, props.region);
@@ -58,7 +60,12 @@ function validateIngestionStackProps(props: CreditGuardEc2IngestionStackProps): 
       [{ path: 'dlqRetentionDays', message: 'Expected integer in [1, 14]' }],
     );
   }
+  if (props.instanceIds !== undefined && (props.instanceIds.length === 0 || props.instanceIds.some(id => !/^i-[a-f0-9]{8,17}$/.test(id)))) {
+    throw new Error('Expected at least one valid EC2 instance ID for scoped ingestion');
+  }
   return {
+    instanceIds: props.instanceIds,
+    reserveConcurrency: props.reserveConcurrency ?? true,
     accountAlias,
     expectedAwsAccountId: props.expectedAwsAccountId,
     region,
@@ -73,6 +80,8 @@ export interface CreditGuardEc2IngestionStackProps extends StackProps {
   readonly region: string;
   readonly maxEventRetries?: number;
   readonly dlqRetentionDays?: number;
+  readonly instanceIds?: readonly string[];
+  readonly reserveConcurrency?: boolean;
 }
 
 export const READ_ONLY_INGESTION_EC2_ACTIONS = [
@@ -205,7 +214,7 @@ export class CreditGuardEc2IngestionStack extends Stack {
       handler: 'index.handler',
       role: this.ingestionRole,
       logGroup,
-      reservedConcurrentExecutions: 5,
+      reservedConcurrentExecutions: validated.reserveConcurrency ? 5 : undefined,
       timeout: Duration.seconds(15),
       deadLetterQueueEnabled: true,
       deadLetterQueue: this.dlq,
@@ -216,7 +225,8 @@ export class CreditGuardEc2IngestionStack extends Stack {
         CREDIT_GUARD_EXPECTED_ACCOUNT_ID: validated.expectedAwsAccountId,
         CREDIT_GUARD_REGION: validated.region,
         CREDIT_GUARD_SYNTHETIC_MODE: 'false',
-        CREDIT_GUARD_INCLUDE_SEEDED_COMPARISON: 'true',
+        CREDIT_GUARD_INCLUDE_SEEDED_COMPARISON: validated.instanceIds ? 'false' : 'true',
+        ...(validated.instanceIds ? { CREDIT_GUARD_ALLOWED_EC2_IDS: validated.instanceIds.join(',') } : {}),
         CREDIT_GUARD_DRY_RUN: 'true',
       },
       code: lambda.Code.fromAsset(resolveIngestionHandlerAssetDir()),
@@ -230,6 +240,7 @@ export class CreditGuardEc2IngestionStack extends Stack {
         detailType: ['EC2 Instance State-change Notification'],
         account: [validated.expectedAwsAccountId],
         detail: {
+          ...(validated.instanceIds ? { 'instance-id': [...validated.instanceIds] } : {}),
           state: ['pending', 'running', 'stopping', 'stopped', 'shutting-down', 'terminated'],
         },
       },
@@ -261,6 +272,8 @@ export function synthCreditGuardEc2IngestionTemplate(params: {
   readonly stackName?: string;
   readonly maxEventRetries?: number;
   readonly dlqRetentionDays?: number;
+  readonly instanceIds?: readonly string[];
+  readonly reserveConcurrency?: boolean;
 }): Record<string, unknown> {
   const app = new App({ analyticsReporting: false });
   const stackName = params.stackName ?? 'CreditGuardEc2IngestionStack';
@@ -270,6 +283,8 @@ export function synthCreditGuardEc2IngestionTemplate(params: {
     region: params.region,
     maxEventRetries: params.maxEventRetries,
     dlqRetentionDays: params.dlqRetentionDays,
+    instanceIds: params.instanceIds,
+    reserveConcurrency: params.reserveConcurrency,
   });
   const assembly = app.synth();
   const artifact = assembly.getStackByName(stackName);
