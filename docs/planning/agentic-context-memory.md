@@ -16,7 +16,7 @@
   - `executor.ts` & `workflow.ts`: Ask/dry-run defaults, `killSwitchEngaged`, Step Functions Standard ASL definition (`buildS02ApprovalStateMachineDefinition`).
   - `s02-lambda-workers.ts` & `scheduled-investigation.ts`: All 9 packaged CJS Lambda handlers (`initCallbackHandler`, `approvalEndpointHandler`, `retryOutboxDeliveryHandler`, `consumeAndLockHandler`, `executeCapHandler`, `recoverAmbiguousHandler`, `verifyFollowUpHandler`, `executeUndoHandler`, `scheduledInvestigatorHandler`) + `cedar_wasm_bg.wasm`.
   - `policy-and-notifications.ts`: Standing policy >=3 approvals + revocation (`FR-20`), timed opt-in brake (`FR-21`), unified dashboard/email/chat notifications (`FR-13 / EXT-06`).
-- **`services/dashboard`**: Authenticated operator console (`createDashboardHttpServer`, `buildDemoDashboardServer`, `renderDashboardHtml`) with Cognito MFA session verification, onboarding (Free/Paid, regions, contact, protection), policies, incident timeline, audit history, approve/decline/undo (`Alt+A/D/U`), and 390px mobile layout.
+- **`services/dashboard`**: Authenticated operator console (`createDashboardHttpServer`, `buildDemoDashboardServer`, `renderDashboardHtml`) with Cognito MFA session verification, `GET /api/state` & `GET /api/dashboard-state`, static serving of the light-mode React 18 + Vite + Tailwind CSS v4 UI (`services/dashboard/web`), 3-card KPI hero strip (SVG Credit Runway ring, Protected Workload Shield, Avoidable Impact & SQS queue health), structured dry-run diff, clickable `ev_*` evidence table, tabbed Cedar/Timeline/Hash-Chained Audit Log/Notifications, Guardrails slide-over drawer, and `Alt+A/D/U` controls.
 - **`infra`**:
   - `ec2-ingestion-stack.ts` & `read-only-app.ts`: Scoped read-only EC2 S01 EventBridge ingestion stack (live-verified `R14`).
   - `s02-response-stack.ts` & `s02-deploy-app.ts`: S02 Step Functions Standard + DynamoDB + API Gateway v2 `HttpJwtAuthorizer` + Cognito `UserPool` + 9 scoped Lambda workers + EventBridge retry & investigation schedules (`CREDIT_GUARD_MUTATIONS_ENABLED="false"`).
@@ -53,10 +53,13 @@
 
 ## 4. Verification Log
 
-- **`R17` (Dec 18, 2026 · Latest)**:
+- **`R17` (Dec 18, 2026)**:
   - `pnpm install:verify` (`scripts/install-and-verify.ps1 -Offline`): **passed in 70.6s** (`19/19` test files, `110/110` tests, offline CDK synths, all 6 demos, `git diff --check`).
   - Frozen scope & safety rules added to `AGENTS.md`: HS256 blocked in deployed Lambda runtime, single allow-listed ARN + expiring `CREDIT_GUARD_MUTATIONS_ARMED_UNTIL_UTC`, SNS email notification publisher, and `docs/planning/claims-ledger.md` (`LIVE-MEASURED` / `FIXTURE` / `MODELED`).
   - Consolidated status matrix created at [docs/planning/full-status-matrix.md](full-status-matrix.md) covering `S01–S05`, `A01–A09`, `FR-01–FR-26`, `EXT-01–EXT-06`, and `V1–V16`.
+- **`R18` (Dec 18, 2026 · Latest)**:
+  - Added light-mode React 18 + Vite + Tailwind CSS v4 + Lucide frontend in `services/dashboard/web` (`@credit-guard/dashboard-web`), wired into `services/dashboard/src/server.ts` (`GET /` serves `web/dist` when built while preserving `renderDashboardHtml`, plus `GET /api/state`, `GET /api/dashboard-state`, CORS headers, and `/assets/*` traversal guard) and `services/dashboard/src/cli.ts` (populated `protectedWorkloads` with `$45.00` live reserve, `cedarPolicyText`, `revisions`, `auditHistory`, `investigation`, `earnedAutonomy`, `paidForecast`, and local demo `Approve -> PHASE#undo -> Verified Undo` state machine transitions).
+  - Verified with `pnpm build`, `pnpm typecheck`, `pnpm test` (`19/19` test files, `111/111` tests), both offline CDK synths, and `git diff --check`. Left uncommitted per instructions.
 
 ---
 

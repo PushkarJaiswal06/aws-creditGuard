@@ -261,4 +261,142 @@ describe('FR-01/02/08/12/13/17/25 Operator dashboard, onboarding, accessibility,
       await new Promise<void>((resolve) => ctx.server.close(() => resolve()));
     }
   });
+
+  it('serves built React bundle assets safely, exposes enriched /api/state, and switches Free/Paid forecasts', async () => {
+    const ctx = await buildDemoDashboardServer();
+    await new Promise<void>((resolve) => ctx.server.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const port = (ctx.server.address() as AddressInfo).port;
+      const base = `http://127.0.0.1:${port}`;
+
+      const indexRes = await fetch(`${base}/`);
+      expect(indexRes.status).toBe(200);
+      const indexHtml = await indexRes.text();
+      expect(indexHtml).toContain('Incident Timeline &amp; Revisions');
+      expect(indexHtml).toContain('<div id="root"></div>');
+
+      const assetMatch = indexHtml.match(/\/assets\/[^"']+\.js/);
+      expect(assetMatch).not.toBeNull();
+      const assetRes = await fetch(`${base}${assetMatch![0]}`);
+      expect(assetRes.status).toBe(200);
+      expect(assetRes.headers.get('content-type')).toContain('application/javascript');
+
+      const traversalRes = await fetch(`${base}/assets/../package.json`);
+      expect(traversalRes.status).toBe(404);
+
+      const stateRes = await fetch(`${base}/api/dashboard-state`);
+      expect(stateRes.status).toBe(200);
+      const stateJson = (await stateRes.json()) as {
+        executionId?: string;
+        protectedWorkloads?: {
+          resourceId: string;
+          lastOutcome: string;
+          reservedBudgetUsd?: string;
+        }[];
+        cedarPolicyText?: string;
+        auditHistory?: unknown[];
+        revisions?: unknown[];
+        investigation?: { source: string };
+        forecast?: { accountMode: string };
+        proposalStatus?: string;
+      };
+      expect(stateJson.executionId).toBe(ctx.executionId);
+      expect(stateJson.protectedWorkloads?.[0]?.lastOutcome).toBe('denied-protected');
+      expect(stateJson.protectedWorkloads?.[0]?.reservedBudgetUsd).toBe('45.00');
+      expect(stateJson.cedarPolicyText).toContain('forbid-protected-status');
+      expect((stateJson.auditHistory ?? []).length).toBeGreaterThanOrEqual(2);
+      expect((stateJson.revisions ?? []).length).toBeGreaterThanOrEqual(2);
+      expect(stateJson.investigation?.source).toBe('deterministic');
+      expect(stateJson.forecast?.accountMode).toBe('free');
+      expect(stateJson.proposalStatus).toBe('pending');
+
+      await fetch(`${base}/api/onboarding`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ accountMode: 'paid', monthlyBudgetUsd: 250 }),
+      });
+      const paidState = (await (await fetch(`${base}/api/state`)).json()) as {
+        forecast?: { accountMode: string };
+        onboarding: { mutationsEnabled: boolean };
+      };
+      expect(paidState.forecast?.accountMode).toBe('paid');
+      expect(paidState.onboarding.mutationsEnabled).toBe(false);
+
+      // Verify full Approve -> Verified Undo transition via authenticated /v1/approvals
+      const headerB64 = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' }), 'utf8').toString('base64url');
+      const payloadB64 = Buffer.from(
+        JSON.stringify({
+          iss: ctx.issuer,
+          aud: ctx.audience,
+          sub: 'operator-winter-fest',
+          'cognito:groups': ['credit-guard:approver', 'credit-guard:undo-operator'],
+          'cognito:amr': ['SOFTWARE_TOKEN_MFA'],
+          auth_time: Math.floor(Date.parse('2026-12-18T22:00:00Z') / 1000),
+          exp: Math.floor(Date.parse('2026-12-19T06:00:00Z') / 1000),
+          jti: 'demo-approve-undo-jti',
+        }),
+        'utf8',
+      ).toString('base64url');
+      const sigB64 = createHmac('sha256', ctx.hmacSha256Secret)
+        .update(`${headerB64}.${payloadB64}`)
+        .digest('base64url');
+      const jwt = `${headerB64}.${payloadB64}.${sigB64}`;
+
+      const approveRes = await fetch(`${base}/v1/approvals`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${jwt}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          action: 'approve',
+          executionId: ctx.executionId,
+          proposal: ctx.getState().proposal,
+        }),
+      });
+      expect(approveRes.status).toBe(200);
+      expect(await approveRes.json()).toMatchObject({
+        accepted: true,
+        outcome: 'executed-verified',
+        callbackDelivered: true,
+      });
+
+      const afterApproveState = (await (await fetch(`${base}/api/state`)).json()) as {
+        proposalStatus?: string;
+        undoRequest?: Record<string, unknown> | null;
+        earnedAutonomy?: { cleanApprovals: number };
+      };
+      expect(afterApproveState.proposalStatus).toBe('approved');
+      expect(afterApproveState.undoRequest).toBeTruthy();
+      expect(afterApproveState.earnedAutonomy?.cleanApprovals).toBe(1);
+
+      const undoRes = await fetch(`${base}/v1/approvals`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${jwt}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          action: 'undo',
+          executionId: ctx.executionId,
+          undoRequest: afterApproveState.undoRequest,
+        }),
+      });
+      expect(undoRes.status).toBe(200);
+      expect(await undoRes.json()).toMatchObject({
+        accepted: true,
+        outcome: 'undo-registered',
+        callbackDelivered: true,
+      });
+
+      const afterUndoState = (await (await fetch(`${base}/api/state`)).json()) as {
+        proposalStatus?: string;
+        undoRequest?: Record<string, unknown> | null;
+      };
+      expect(afterUndoState.proposalStatus).toBe('undone');
+      expect(afterUndoState.undoRequest).toBeNull();
+    } finally {
+      await new Promise<void>((resolve) => ctx.server.close(() => resolve()));
+    }
+  });
 });

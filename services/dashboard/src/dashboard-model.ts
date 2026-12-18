@@ -38,28 +38,68 @@ export interface DashboardNotification {
   readonly recordedAtUtc: string;
 }
 
+export interface ProtectedWorkloadSummary {
+  readonly resourceId: string;
+  readonly displayName: string;
+  readonly windowLabel: string;
+  readonly protectionStatus: 'protected' | 'opted-in' | 'unmanaged';
+  readonly policyDecision: string;
+  readonly lastOutcome: string;
+  readonly reservedBudgetUsd?: string;
+  readonly observedHourlyCostUsd?: string;
+  readonly unchangedStateConfirmed: boolean;
+}
+
+export interface InvestigationSummary {
+  readonly source: 'deterministic' | 'strands';
+  readonly fallbackReason: string | null;
+  readonly summary: string;
+  readonly citedEvidenceIds: readonly string[];
+}
+
+export interface AuditHistoryEntry {
+  readonly sequence: number;
+  readonly phase: string;
+  readonly outcome: string;
+  readonly reason: string;
+  readonly recordedAtUtc: string;
+  readonly actorOrPolicyRef?: string;
+  readonly proposalDigest?: string;
+  readonly previousDigest?: string;
+  readonly entryDigest?: string;
+}
+
+export interface EarnedAutonomySummary {
+  readonly cleanApprovals: number;
+  readonly requiredApprovals: number;
+  readonly standingPolicyEligible: boolean;
+}
+
 export interface DashboardState {
   readonly provenance: 'aws-live' | 'synthetic-fixture';
+  readonly executionId?: string;
   readonly session: OperatorSessionSummary;
   readonly onboarding: OnboardingProfile;
   readonly incident: Incident | null;
+  readonly investigation?: InvestigationSummary | null;
+  readonly protectedWorkloads?: readonly ProtectedWorkloadSummary[];
   readonly revisions?: readonly IncidentRevisionRecord[];
-  readonly auditHistory?: readonly {
-    readonly sequence: number;
-    readonly phase: string;
-    readonly outcome: string;
-    readonly reason: string;
-    readonly recordedAtUtc: string;
-  }[];
+  readonly auditHistory?: readonly AuditHistoryEntry[];
   readonly policies?: readonly {
     readonly policyId: string;
     readonly policyVersion: string;
     readonly status: 'active' | 'revoked' | 'expired';
     readonly summary: string;
   }[];
+  readonly cedarPolicyText?: string;
+  readonly earnedAutonomy?: EarnedAutonomySummary;
   readonly evidence: readonly Evidence[];
   readonly proposal: Proposal | null;
+  readonly proposalStatus?: 'pending' | 'approved' | 'declined' | 'undone';
+  readonly undoRequest?: UndoRequest | null;
   readonly forecast: Forecast | null;
+  readonly freeForecast?: Forecast | null;
+  readonly paidForecast?: Forecast | null;
   readonly notifications: readonly DashboardNotification[];
 }
 

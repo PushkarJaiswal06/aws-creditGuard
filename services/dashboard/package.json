@@ -12,7 +12,7 @@
     }
   },
   "scripts": {
-    "build": "tsc -b",
+    "build": "tsc -b && pnpm --dir web build",
     "start": "node dist/cli.js"
   },
   "dependencies": {
