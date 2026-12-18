@@ -3,6 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { describe, expect, it } from 'vitest';
 import {
   buildBrowserApprovalHttpRequest,
+  buildDemoDashboardServer,
   createDashboardHttpServer,
   createInitialDashboardState,
   renderDashboardHtml,
@@ -194,6 +195,61 @@ describe('FR-01/02/08/12/13/17/25 Operator dashboard, onboarding, accessibility,
       expect(await appRes.json()).toMatchObject({ accepted: true });
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('wires buildDemoDashboardServer to InMemoryDynamoDbResponseStore and S02 approvalEndpointHandler end-to-end', async () => {
+    const ctx = await buildDemoDashboardServer();
+    await new Promise<void>((resolve) => ctx.server.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const port = (ctx.server.address() as AddressInfo).port;
+      const base = `http://127.0.0.1:${port}`;
+
+      const stateRes = await fetch(`${base}/api/state`);
+      expect(stateRes.status).toBe(200);
+      const stateText = await stateRes.text();
+      expect(stateText).not.toContain('local-demo-private-callback-token');
+
+      const headerB64 = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' }), 'utf8').toString('base64url');
+      const payloadB64 = Buffer.from(
+        JSON.stringify({
+          iss: ctx.issuer,
+          aud: ctx.audience,
+          sub: 'operator-winter-fest',
+          'cognito:groups': ['credit-guard:approver'],
+          'cognito:amr': ['SOFTWARE_TOKEN_MFA'],
+          auth_time: Math.floor(Date.parse('2026-12-18T22:00:00Z') / 1000),
+          exp: Math.floor(Date.parse('2026-12-19T06:00:00Z') / 1000),
+          jti: 'demo-cli-jti-1',
+        }),
+        'utf8',
+      ).toString('base64url');
+      const sigB64 = createHmac('sha256', ctx.hmacSha256Secret)
+        .update(`${headerB64}.${payloadB64}`)
+        .digest('base64url');
+      const jwt = `${headerB64}.${payloadB64}.${sigB64}`;
+
+      const proposal = ctx.getState().proposal!;
+      const approveRes = await fetch(`${base}/v1/approvals`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${jwt}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          action: 'approve',
+          executionId: ctx.executionId,
+          proposal,
+        }),
+      });
+      expect(approveRes.status).toBe(200);
+      expect(await approveRes.json()).toMatchObject({
+        accepted: true,
+        callbackDelivered: true,
+      });
+      expect((await ctx.store.getApproval(proposal.proposalId))?.status).toBe('APPROVED_CONSUMED');
+    } finally {
+      await new Promise<void>((resolve) => ctx.server.close(() => resolve()));
     }
   });
 });

@@ -20,6 +20,7 @@
     "demo:ingest:json": "tsc -b && node services/estimator/dist/cli.js --ingest-ec2 --json",
     "demo:response": "pnpm build && node scripts/demo-response.mjs",
     "demo:investigate": "pnpm build && node scripts/demo-investigation.mjs",
+    "start:dashboard": "pnpm build && node services/dashboard/dist/cli.js",
     "synth:infra": "pnpm --filter @credit-guard/infra synth"
   },
   "devDependencies": {
