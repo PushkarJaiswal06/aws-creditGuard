@@ -6,15 +6,21 @@ The Winter Hacks story follows a campus winter-fest tech lead protecting tomorro
 
 ## Start here
 
-The first implementation checkpoint is a local replay of a rehearsal Lambda spike. The [coding handoff](docs/planning/antigravity-handoff.md) defines its scope. Track verified behavior and remaining work in the [capability register](docs/planning/capabilities.md).
+The local prototype combines EC2 lifecycle and Lambda usage evidence with Free and Paid forecasts. Start with the [team briefing](docs/planning/team-brief-2026-12-18.md), [active handoff](docs/planning/handoff.md) and [capability register](docs/planning/capabilities.md). The live AWS milestones and response safety checks remain open.
 
 Run the synthetic replay locally with Node 22 and pnpm 10. The replay uses fixture prices, needs no AWS credentials and performs no cloud writes.
 
 ```sh
 pnpm install --frozen-lockfile
+pnpm build
 pnpm typecheck
 pnpm test
 pnpm demo
+pnpm demo:collector
+pnpm demo:view
+pnpm demo:ingest
+pnpm demo:investigate
+pnpm demo:response
 ```
 
 Use `pnpm --silent demo:json` for machine-readable output. Compare the protected window with the post-rehearsal proposal. The modeled reduction covers the forecast period. Queued clips may still cost money to process later.

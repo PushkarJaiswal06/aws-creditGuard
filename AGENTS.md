@@ -8,6 +8,8 @@ Build the full product goal across Free and Paid accounts. Maintain a deployable
 
 ## Collaboration
 
+- Antigravity starts with the current assignment at the top of [the shared handoff](docs/planning/handoff.md). Older entries are historical.
+- For the active Antigravity workstream, leave the implementation uncommitted for Codex review. Send the changed files, requirement IDs and test results, then wait for feedback. After addressing findings, get Codex approval on the final diff before committing it.
 - Establish the workstream owner and files before editing shared contracts. Sync interface changes with producers and consumers in the same change where possible.
 - Use the repository's chosen tooling once it exists. Build through normal entry points and use the seeded scenarios to exercise integrations consistently.
 - Preserve teammate changes and surface conflicting edits before overwriting them. Keep PRs focused and include the relevant requirement or scenario ID.

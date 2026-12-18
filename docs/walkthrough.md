@@ -4,7 +4,7 @@
 
 Imagine opening Credit Guard at the end of a campus winter-fest rehearsal. You want an answer to a practical question: **“Can I leave everything as it is tonight and still run tomorrow’s livestream?”** A forecast tells you whether the money is likely to last. The agent goes further. It identifies the workload putting the livestream at risk, checks whether it still has a job to do, proposes a specific intervention, and follows through.
 
-The **product is currently at the design stage**. The workspace contains the architecture, action contracts, scenarios, and acceptance criteria. The walkthrough below describes the intended experience. Live detection speed, containment, and recovery still need to be demonstrated on AWS. [Product goals](product.md) · [Capability register](planning/capabilities.md)
+The **local prototype** demonstrates detection, funding projections and incident previews. This walkthrough describes the intended operator experience. Live detection speed, containment and recovery still need AWS evidence. The [18 December review](planning/team-brief-2026-12-18.md) separates implemented behavior from simulations and outstanding work. [Product goals](product.md) · [Capability register](planning/capabilities.md)
 
 ## Walkthrough from the user’s perspective
 

@@ -1,6 +1,6 @@
 # Verification and demo
 
-This is the team’s proposed scenario library. The supplied Bible names S01–S05 and A01–A09 but ends before their definitions. Keep these mappings versioned when the team adds fixtures. Every scenario currently has planning status. Record runs in the [evidence and cost log](planning/evidence-log.md) and link results from the [capability register](planning/capabilities.md).
+The team defines S01–S05 and A01–A09 here because the supplied Bible ends before their definitions. Keep these mappings versioned. S01, S02, S04 and S05 have local examples. S03 and live AWS proof remain open. The [18 December review](planning/team-brief-2026-12-18.md) records additional failing checks alongside the passing suite. Record each run in the [evidence and cost log](planning/evidence-log.md) and link it from the [capability register](planning/capabilities.md).
 
 ## Product scenarios
 
