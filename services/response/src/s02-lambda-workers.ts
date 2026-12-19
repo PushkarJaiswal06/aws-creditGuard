@@ -418,6 +418,14 @@ export function createAwsSdkStepFunctionsExecutionStarter(params: {
         return { executionArn: res.executionArn };
       });
     },
+    async describeExecutionInput(input) {
+      return executeScoped(async () => {
+        const desc = await sdkClient.send(
+          new DescribeExecutionCommand({ executionArn: input.executionArn }),
+        );
+        return typeof desc.input === 'string' ? desc.input : null;
+      });
+    },
   };
 }
 
@@ -1670,6 +1678,15 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
           [{ path: 'resourceId', message: 'Target configuration required' }],
         );
       }
+      const trustedControls = await deps.store.getTrustedControlState(
+        deps.accountAlias,
+        deps.region,
+        resourceId,
+      );
+      // Derive execution mode from fresh trusted controls; event cannot turn dryRun: true into false.
+      const effectiveDryRun = trustedControls
+        ? trustedControls.dryRun || (event?.dryRun ?? false)
+        : true;
       return runScheduledScopedInvestigation({
         store: deps.store,
         metricsClient: deps.telemetryClients.metricsClient,
@@ -1685,7 +1702,7 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
           event?.priceVersion ?? deps.investigatorConfig?.defaultPriceVersion ?? 'lambda-rates-v1.0.0',
         queryWindow,
         forecastHorizon,
-        dryRun: event?.dryRun ?? true,
+        dryRun: effectiveDryRun,
         serviceClock: deps.serviceClock,
         bedrockEnabled: deps.investigatorConfig?.bedrockEnabled,
         bedrockModelId: deps.investigatorConfig?.bedrockModelId,
@@ -1715,6 +1732,7 @@ function buildRuntimeHandlersFromEnv(): S02WorkerHandlers {
   const stateMachineArn = process.env['CREDIT_GUARD_STATE_MACHINE_ARN'] ?? '';
   const topicArn = process.env['CREDIT_GUARD_OPERATOR_TOPIC_ARN'] ?? '';
   const approvalApiUrl = process.env['CREDIT_GUARD_APPROVAL_API_URL'] ?? '';
+  const dashboardBaseUrl = process.env['CREDIT_GUARD_DASHBOARD_URL'] ?? '';
 
   if (!accountAlias || !/^\d{12}$/.test(expectedAwsAccountId) || !region || !tableName) {
     throw new Error(
@@ -1785,6 +1803,7 @@ function buildRuntimeHandlersFromEnv(): S02WorkerHandlers {
           snsClient: createAwsSdkSnsPublishClient({ region, expectedAwsAccountId, topicArn }),
           topicArn,
           approvalApiUrl,
+          ...(dashboardBaseUrl ? { dashboardBaseUrl } : {}),
         },
       } : {}),
     },

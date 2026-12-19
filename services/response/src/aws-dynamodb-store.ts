@@ -14,7 +14,7 @@ import {
   type StepFunctionsExecutionSnapshot, type TargetLockRecord, type WorkloadIntent,
 } from '@credit-guard/contracts';
 import { AwsAccountIdSchema, createSdkScopeExecutor, type StsCallerIdentityClientFactory } from '@credit-guard/collectors';
-import { buildTargetKey, ConditionalCheckFailedError, GENESIS_AUDIT_DIGEST, TargetWriteHoldError, type DynamoDbResponseStore } from './dynamodb-store.js';
+import { buildTargetKey, ConditionalCheckFailedError, GENESIS_AUDIT_DIGEST, TargetWriteHoldError, type DynamoDbResponseStore, type ExecutionHandoffRecord } from './dynamodb-store.js';
 
 type Key = { pk: string; sk: string };
 type Args<K extends keyof DynamoDbResponseStore> = Parameters<NonNullable<DynamoDbResponseStore[K]>>[0];
@@ -517,31 +517,36 @@ export class AwsDynamoDbResponseStore implements DynamoDbResponseStore {
   getInvestigationResult(incidentId: string, revision: number) {
     return this.read(key('INVESTIGATION#' + incidentId, 'REV#' + String(revision).padStart(8, '0')), InvestigationResultRecordSchema);
   }
-  async putExecutionHandoffIfAbsent(record: {
-    readonly incidentId: string;
-    readonly revision: number;
-    readonly executionId: string;
-    readonly proposalDigest: string;
-    readonly executionArn: string;
-    readonly startedAtUtc: string;
-    readonly notificationMessageId?: string | null;
-  }) {
+  async putExecutionHandoffIfAbsent(record: ExecutionHandoffRecord) {
     await this.tx([
       this.put(key('WAKE#' + record.incidentId, 'HANDOFF#REV#' + String(record.revision).padStart(8, '0')), record, null),
     ]);
   }
+  async updateExecutionHandoffNotification(p: {
+    readonly incidentId: string;
+    readonly revision: number;
+    readonly notificationStatus: 'PENDING' | 'SENT' | 'RETRY_PENDING';
+    readonly notificationMessageId: string | null;
+    readonly notificationLastError?: string | null;
+    readonly updatedAtUtc: string;
+  }): Promise<ExecutionHandoffRecord> {
+    const k = key('WAKE#' + p.incidentId, 'HANDOFF#REV#' + String(p.revision).padStart(8, '0'));
+    const current = await this.read(k, { parse: (v) => v as ExecutionHandoffRecord });
+    if (!current) return fail('execution handoff notification');
+    const next: ExecutionHandoffRecord = {
+      ...current,
+      notificationStatus: p.notificationStatus,
+      notificationMessageId: p.notificationMessageId,
+      notificationLastError: p.notificationLastError ?? null,
+      notificationUpdatedAtUtc: p.updatedAtUtc,
+    };
+    await this.tx([this.put(k, next, current)]);
+    return next;
+  }
   getExecutionHandoff(incidentId: string, revision: number) {
     return this.read(
       key('WAKE#' + incidentId, 'HANDOFF#REV#' + String(revision).padStart(8, '0')),
-      { parse: (v) => v as {
-        readonly incidentId: string;
-        readonly revision: number;
-        readonly executionId: string;
-        readonly proposalDigest: string;
-        readonly executionArn: string;
-        readonly startedAtUtc: string;
-        readonly notificationMessageId?: string | null;
-      } },
+      { parse: (v) => v as ExecutionHandoffRecord },
     );
   }
 }

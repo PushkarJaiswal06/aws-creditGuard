@@ -38,7 +38,11 @@ export function App() {
         setError(null);
         return;
       }
-      const res = await fetch('/api/state', {
+      const incidentId = new URLSearchParams(window.location.search).get('incidentId');
+      const stateUrl = incidentId
+        ? `/api/state?incidentId=${encodeURIComponent(incidentId)}`
+        : '/api/state';
+      const res = await fetch(stateUrl, {
         headers: {
           authorization: `Bearer ${token}`,
         },

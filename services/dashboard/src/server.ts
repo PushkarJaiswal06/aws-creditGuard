@@ -16,6 +16,8 @@ import {
   type OnboardingProfile,
 } from './dashboard-model.js';
 
+import type { DashboardIncidentDataProvider } from './durable-state-provider.js';
+
 export interface DashboardSettingsPersistence {
   loadOnboarding(scopeKey: string): Promise<Partial<OnboardingProfile> | null> | Partial<OnboardingProfile> | null;
   saveOnboarding(scopeKey: string, profile: OnboardingProfile): Promise<void> | void;
@@ -31,6 +33,7 @@ export interface DashboardServerOptions {
   readonly allowedOrigins?: readonly string[];
   readonly serviceClock?: () => string;
   readonly settingsPersistence?: DashboardSettingsPersistence;
+  readonly stateProvider?: DashboardIncidentDataProvider;
   readonly simulatorLoopbackOnly?: boolean;
   readonly onApprovalResult?: (params: {
     readonly state: DashboardState;
@@ -338,8 +341,17 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
           sendJson(res, cors.headers, auth.status, { error: auth.error });
           return;
         }
+        const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+        const requestedIncidentId = parsedUrl.searchParams.get('incidentId');
         const userState = await getOrInitUserState(auth.claims, auth.mfaAssured);
-        sendJson(res, cors.headers, 200, userState);
+        const payload = options.stateProvider
+          ? await options.stateProvider.loadAuthenticatedDashboardState({
+              claims: auth.claims,
+              requestedIncidentId,
+              baseState: userState,
+            })
+          : userState;
+        sendJson(res, cors.headers, 200, payload);
         return;
       }
 

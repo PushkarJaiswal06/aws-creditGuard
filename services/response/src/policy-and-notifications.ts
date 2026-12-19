@@ -270,6 +270,7 @@ export interface IncidentNotificationPayload {
   readonly status: Incident['status'];
   readonly proposalId: string | null;
   readonly authenticatedActionUrl: string;
+  readonly approvalEndpointUrl?: string;
   readonly publishLatencyMs: number;
   readonly measuredReceiptDelayMs: number | null;
   readonly summary: string;
@@ -285,14 +286,24 @@ export function buildAuthenticatedIncidentNotification(params: {
   readonly incident: Incident;
   readonly proposal: Proposal | null;
   readonly approvalApiUrl: string;
+  readonly dashboardBaseUrl?: string;
   readonly publishLatencyMs?: number;
   readonly measuredReceiptDelayMs?: number | null;
   readonly measuredDeliveryDelayMs?: number;
 }): IncidentNotificationPayload {
-  const base = params.approvalApiUrl.replace(/\/$/, '');
-  const actionUrl = params.proposal
-    ? `${base}/v1/approvals?incidentId=${encodeURIComponent(params.incident.incidentId)}&proposalId=${encodeURIComponent(params.proposal.proposalId)}`
-    : `${base}/v1/incidents/${encodeURIComponent(params.incident.incidentId)}`;
+  const apiBase = params.approvalApiUrl.replace(/\/$/, '');
+  const approvalEndpointUrl = params.proposal
+    ? `${apiBase}/v1/approvals?incidentId=${encodeURIComponent(params.incident.incidentId)}&proposalId=${encodeURIComponent(params.proposal.proposalId)}`
+    : `${apiBase}/v1/incidents/${encodeURIComponent(params.incident.incidentId)}`;
+  // Prefer browser-navigable GET operator console URL when configured (POST-only /v1/approvals cannot approve via GET).
+  const actionUrl = params.dashboardBaseUrl
+    ? (() => {
+        const dashBase = params.dashboardBaseUrl.replace(/\/$/, '');
+        return params.proposal
+          ? `${dashBase}/?incidentId=${encodeURIComponent(params.incident.incidentId)}&proposalId=${encodeURIComponent(params.proposal.proposalId)}`
+          : `${dashBase}/?incidentId=${encodeURIComponent(params.incident.incidentId)}`;
+      })()
+    : approvalEndpointUrl;
   const deduplicationKey = `${params.incident.incidentId}:${params.incident.status}:${params.proposal?.proposalId ?? 'none'}:${params.channel}`;
   return {
     channel: params.channel,
@@ -303,6 +314,7 @@ export function buildAuthenticatedIncidentNotification(params: {
     status: params.incident.status,
     proposalId: params.proposal?.proposalId ?? null,
     authenticatedActionUrl: actionUrl,
+    approvalEndpointUrl,
     publishLatencyMs: Math.max(0, params.publishLatencyMs ?? params.measuredDeliveryDelayMs ?? 0),
     measuredReceiptDelayMs:
       params.measuredReceiptDelayMs === undefined || params.measuredReceiptDelayMs === null
@@ -333,6 +345,7 @@ export async function publishIncidentNotificationViaSns(params: {
   readonly incident: Incident;
   readonly proposal: Proposal | null;
   readonly approvalApiUrl: string;
+  readonly dashboardBaseUrl?: string;
   readonly clockMs?: () => number;
   readonly observedReceiptAtMs?: number | null;
   readonly sentDeduplicationKeys?: Set<string>;
@@ -344,6 +357,7 @@ export async function publishIncidentNotificationViaSns(params: {
     incident: params.incident,
     proposal: params.proposal,
     approvalApiUrl: params.approvalApiUrl,
+    dashboardBaseUrl: params.dashboardBaseUrl,
     publishLatencyMs: 0,
     measuredReceiptDelayMs: null,
   });

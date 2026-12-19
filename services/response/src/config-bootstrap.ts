@@ -1,10 +1,11 @@
 import {
+  AuthenticatedActorSchema,
   ContractValidationError,
+  canonicalJson,
   parseFunding,
   parsePriceCatalog,
   parseResponseControlState,
   parseWorkloadIntent,
-  AuthenticatedActorSchema,
   type AuthenticatedActor,
   type Funding,
   type PriceCatalog,
@@ -29,13 +30,33 @@ export interface LiveConfigurationBootstrapResult {
   readonly priceVersion: string;
   readonly actorCount: number;
   readonly dryRunEnforced: boolean;
+  readonly verifiedReadBack: true;
+}
+
+function assertReadBackMatches<T>(label: string, expected: T, actual: T | null): void {
+  if (!actual) {
+    throw new ContractValidationError(
+      'INVALID_CONTRACT',
+      'BootstrapReadBackMismatch',
+      `Bootstrap read-back failed: '${label}' missing after write`,
+      [{ path: label, message: 'Record missing on read-back verification' }],
+    );
+  }
+  if (canonicalJson(expected) !== canonicalJson(actual)) {
+    throw new ContractValidationError(
+      'INVALID_CONTRACT',
+      'BootstrapReadBackMismatch',
+      `Bootstrap read-back mismatch: '${label}' differs from validated payload`,
+      [{ path: label, message: 'Read-back payload mismatch' }],
+    );
+  }
 }
 
 /**
  * Scoped control-plane bootstrap writer for live stacks. Validates every trusted
- * record at the contract boundary, checks cross-record scope consistency, and
- * persists CONTROL#, INTENT#, PRICE#, FUNDING#, and optional ACTOR# snapshots.
- * Defaults remain safe (Ask mode / dry-run controlled externally by stack arming).
+ * record at the contract boundary, checks cross-record scope and operator claims,
+ * persists PRICE#, FUNDING#, INTENT#, CONTROL#, and optional ACTOR# snapshots,
+ * then reads every written record back and confirms canonical equality.
  */
 export async function bootstrapLiveConfigurationSnapshot(
   input: LiveConfigurationBootstrapInput,
@@ -72,6 +93,22 @@ export async function bootstrapLiveConfigurationSnapshot(
         [{ path: 'actors', message: 'Actor scope mismatch' }],
       );
     }
+    if (!parsed.roles.some((r) => r.startsWith('credit-guard:'))) {
+      throw new ContractValidationError(
+        'INVALID_CONTRACT',
+        'BootstrapActorRoleInvalid',
+        `Actor '${parsed.actorId}' must declare at least one credit-guard:* role.`,
+        [{ path: 'actors', message: 'Missing credit-guard:* role' }],
+      );
+    }
+    if (Date.parse(parsed.sessionExpiresAtUtc) <= Date.parse(parsed.authenticatedAtUtc)) {
+      throw new ContractValidationError(
+        'INVALID_CONTRACT',
+        'BootstrapActorWindowInvalid',
+        `Actor '${parsed.actorId}' sessionExpiresAtUtc must follow authenticatedAtUtc.`,
+        [{ path: 'actors', message: 'Invalid session timestamp window' }],
+      );
+    }
     return parsed;
   });
 
@@ -83,6 +120,31 @@ export async function bootstrapLiveConfigurationSnapshot(
     await input.store.putTrustedActorIdentity(actor);
   }
 
+  // Read back every record and verify canonical equality before reporting ready.
+  const [readCatalog, readFunding, readIntent, readControls] = await Promise.all([
+    input.store.getTrustedPriceCatalog(priceCatalog.priceVersion),
+    input.store.getTrustedFundingSnapshot(funding.accountAlias),
+    input.store.getTrustedWorkloadIntent(
+      intent.accountAlias,
+      intent.region,
+      intent.resourceId,
+    ),
+    input.store.getTrustedControlState(
+      controlState.accountAlias,
+      controlState.region,
+      controlState.resourceId,
+    ),
+  ]);
+  assertReadBackMatches(`PRICE#${priceCatalog.priceVersion}`, priceCatalog, readCatalog);
+  assertReadBackMatches(`FUNDING#${funding.accountAlias}`, funding, readFunding);
+  assertReadBackMatches(`INTENT#${intent.resourceId}`, intent, readIntent);
+  assertReadBackMatches(`CONTROL#${controlState.resourceId}`, controlState, readControls);
+
+  for (const actor of parsedActors) {
+    const readActor = await input.store.getTrustedActorIdentity(actor.actorId);
+    assertReadBackMatches(`ACTOR#${actor.actorId}`, actor, readActor);
+  }
+
   return {
     accountAlias: controlState.accountAlias,
     region: controlState.region,
@@ -90,6 +152,7 @@ export async function bootstrapLiveConfigurationSnapshot(
     priceVersion: priceCatalog.priceVersion,
     actorCount: parsedActors.length,
     dryRunEnforced: controlState.dryRun,
+    verifiedReadBack: true,
   };
 }
 
@@ -124,4 +187,15 @@ export async function evaluateLiveReadiness(params: {
     ready: missing.length === 0,
     missing,
   };
+}
+
+export interface BootstrapConfigDocument {
+  readonly tableName: string;
+  readonly region: string;
+  readonly expectedAwsAccountId: string;
+  readonly controlState: ResponseControlState;
+  readonly intent: WorkloadIntent;
+  readonly priceCatalog: PriceCatalog;
+  readonly funding: Funding;
+  readonly actors?: readonly AuthenticatedActor[];
 }

@@ -1,5 +1,9 @@
 # Workstream handoffs
 
+## Current assignment after R20
+
+Read [the R20 pillar review](r20-pillar-review.md) first. Prioritize live dashboard launch, authenticated approval and undo, durable handoff recovery, readiness and the pilot runbook. Codex owns the incident/forecast persistence and read-only AWS preflight. Coordinate shared files and leave the next diff uncommitted.
+
 ## Current review after R18 · 30928a2
 
 R19 follow-up: [integration review and remaining gates](r19-integration-review.md). Codex has connected the SNS SDK publisher. Antigravity should focus on scoped bootstrap, durable workflow handoff recovery and the real operator data path.

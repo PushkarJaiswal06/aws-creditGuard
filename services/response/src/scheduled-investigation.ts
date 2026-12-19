@@ -34,6 +34,20 @@ export interface StepFunctionsExecutionStarter {
     readonly name: string;
     readonly input: string;
   }): Promise<{ readonly executionArn: string }>;
+  /**
+   * Optional read-back check invoked on `ExecutionAlreadyExists` to verify the
+   * recovered execution carries the exact intended proposal digest, incidentId, and revision.
+   */
+  describeExecutionInput?(input: {
+    readonly executionArn: string;
+  }): Promise<string | null>;
+}
+
+export class ExecutionIdentityMismatchError extends Error {
+  public constructor(message: string) {
+    super(message);
+    this.name = 'ExecutionIdentityMismatchError';
+  }
 }
 
 export interface ScheduledScopedInvestigationParams {
@@ -68,6 +82,7 @@ export interface ScheduledScopedInvestigationParams {
     readonly snsClient: SnsPublishClient;
     readonly topicArn: string;
     readonly approvalApiUrl: string;
+    readonly dashboardBaseUrl?: string;
   };
 }
 
@@ -174,7 +189,8 @@ export async function runScheduledScopedInvestigation(
     periodSeconds: params.periodSeconds,
     proposalHorizonHours: params.proposalHorizonHours,
     maxObservationAgeSeconds: params.maxObservationAgeSeconds,
-    evaluateDryRunPolicy: params.dryRun ?? true,
+    evaluateDryRunPolicy: true,
+    dryRun: params.dryRun ?? true,
     isSynthetic: false,
     expectedAwsAccountId: params.expectedAwsAccountId,
   });
@@ -218,7 +234,12 @@ export async function runScheduledScopedInvestigation(
           latest.evidence.every((e) => e.freshness.status === 'fresh') &&
           !existingHandoffForLatest,
       );
-      if (existingLease?.status === 'COMPLETED' && !needsExecutionHandoff) {
+      const needsNotificationRetry = Boolean(
+        params.notification &&
+          existingHandoffForLatest &&
+          existingHandoffForLatest.notificationStatus !== 'SENT',
+      );
+      if (existingLease?.status === 'COMPLETED' && !needsExecutionHandoff && !needsNotificationRetry) {
         return {
           assessment,
           revision: latest,
@@ -247,6 +268,8 @@ export async function runScheduledScopedInvestigation(
       status: assessment.incident.status,
       provenance: 'aws-live',
       evidence: assessment.evidence,
+      incident: assessment.incident,
+      fundingForecast: assessment.forecast,
       proposal: assessment.proposal,
       outstandingQuestion:
         assessment.proposal
@@ -345,7 +368,7 @@ export async function runScheduledScopedInvestigation(
       phase: 'verification',
       operationKey: `investigate-${targetRevision!.incidentId}-r${targetRevision!.revision}`,
       proposalDigest: targetRevision!.proposal?.proposalDigest ?? '0'.repeat(64),
-      outcome: 'executed-verified',
+      outcome: 'investigation-recorded',
       verificationState: 'not-attempted',
       reason: `Investigation (${investigation.source}${investigation.fallbackReason ? `, fallback=${investigation.fallbackReason}` : ''}${isRecoveredWake ? ', recovered-wake' : ''}): ${investigation.decision}`,
       recordedAtUtc: nowUtc,
@@ -379,26 +402,28 @@ export async function runScheduledScopedInvestigation(
   );
 
   if (canStartWorkflow && eligibleProposal && params.executionStarter && params.stateMachineArn) {
-    const existingHandoff = params.store.getExecutionHandoff
+    let handoff = params.store.getExecutionHandoff
       ? await params.store.getExecutionHandoff(targetRevision!.incidentId, targetRevision!.revision)
       : null;
-    if (existingHandoff) {
-      executionId = existingHandoff.executionId;
-      notificationMessageId = existingHandoff.notificationMessageId ?? null;
+    if (handoff) {
+      executionId = handoff.executionId;
+      notificationMessageId = handoff.notificationMessageId ?? null;
     } else {
       executionId = `cg-s02-${sha256Hex(`${eligibleProposal.accountAlias}:${eligibleProposal.resourceId}:${eligibleProposal.proposalDigest}`).slice(0, 32)}`;
+      const intendedInput = JSON.stringify({
+        proposal: eligibleProposal,
+        incidentId: targetRevision!.incidentId,
+        revision: targetRevision!.revision,
+        investigationSource: investigation.source,
+        fallbackReason: investigation.fallbackReason,
+      });
+      const inputDigest = sha256Hex(intendedInput);
       let executionArn = `${params.stateMachineArn.replace(':stateMachine:', ':execution:')}:${executionId}`;
       try {
         const started = await params.executionStarter.startExecution({
           stateMachineArn: params.stateMachineArn,
           name: executionId,
-          input: JSON.stringify({
-            proposal: eligibleProposal,
-            incidentId: targetRevision!.incidentId,
-            revision: targetRevision!.revision,
-            investigationSource: investigation.source,
-            fallbackReason: investigation.fallbackReason,
-          }),
+          input: intendedInput,
         });
         executionArn = started.executionArn;
         executionStarted = true;
@@ -407,36 +432,98 @@ export async function runScheduledScopedInvestigation(
         if (errName !== 'ExecutionAlreadyExists') {
           throw err;
         }
+        // Verify recovered execution matches exact intended input before accepting ExecutionAlreadyExists!
+        if (params.executionStarter.describeExecutionInput) {
+          const actualInput = await params.executionStarter.describeExecutionInput({ executionArn });
+          if (!actualInput) {
+            throw new ExecutionIdentityMismatchError(
+              `Execution '${executionArn}' already exists but its input could not be read back for verification.`,
+            );
+          }
+          let parsedActual: {
+            readonly proposal?: { readonly proposalDigest?: string };
+            readonly incidentId?: string;
+            readonly revision?: number;
+          } | null = null;
+          try {
+            parsedActual = JSON.parse(actualInput) as {
+              readonly proposal?: { readonly proposalDigest?: string };
+              readonly incidentId?: string;
+              readonly revision?: number;
+            };
+          } catch {
+            throw new ExecutionIdentityMismatchError(
+              `Execution '${executionArn}' already exists with unparseable input.`,
+            );
+          }
+          if (
+            parsedActual?.proposal?.proposalDigest !== eligibleProposal.proposalDigest ||
+            parsedActual?.incidentId !== targetRevision!.incidentId ||
+            parsedActual?.revision !== targetRevision!.revision
+          ) {
+            throw new ExecutionIdentityMismatchError(
+              `Execution '${executionArn}' already exists with mismatched proposalDigest, incidentId, or revision.`,
+            );
+          }
+        }
         executionStarted = false;
       }
 
-      if (params.notification) {
-        try {
-          const notified = await publishIncidentNotificationViaSns({
-            snsClient: params.notification.snsClient,
-            topicArn: params.notification.topicArn,
-            incident: assessment.incident,
-            proposal: eligibleProposal,
-            approvalApiUrl: params.notification.approvalApiUrl,
-          });
-          notificationMessageId = notified.messageId;
-        } catch {
-          notificationMessageId = null;
-        }
-      }
-
+      // Persist durable handoff BEFORE dispatching notification. Never swallow persistence errors!
+      handoff = {
+        incidentId: targetRevision!.incidentId,
+        revision: targetRevision!.revision,
+        executionId,
+        proposalDigest: eligibleProposal.proposalDigest,
+        inputDigest,
+        executionArn,
+        startedAtUtc: nowUtc,
+        notificationStatus: params.notification ? 'PENDING' : 'SENT',
+        notificationMessageId: null,
+        notificationLastError: null,
+        notificationUpdatedAtUtc: nowUtc,
+      };
       if (params.store.putExecutionHandoffIfAbsent) {
-        await params.store
-          .putExecutionHandoffIfAbsent({
+        await params.store.putExecutionHandoffIfAbsent(handoff);
+      }
+    }
+
+    // Separate, independently retryable notification delivery after handoff is durably saved.
+    if (params.notification && handoff.notificationStatus !== 'SENT') {
+      try {
+        const notified = await publishIncidentNotificationViaSns({
+          snsClient: params.notification.snsClient,
+          topicArn: params.notification.topicArn,
+          incident: assessment.incident,
+          proposal: eligibleProposal,
+          approvalApiUrl: params.notification.approvalApiUrl,
+          dashboardBaseUrl: params.notification.dashboardBaseUrl,
+        });
+        notificationMessageId = notified.messageId;
+        if (params.store.updateExecutionHandoffNotification) {
+          await params.store.updateExecutionHandoffNotification({
             incidentId: targetRevision!.incidentId,
             revision: targetRevision!.revision,
-            executionId,
-            proposalDigest: eligibleProposal.proposalDigest,
-            executionArn,
-            startedAtUtc: nowUtc,
-            notificationMessageId,
-          })
-          .catch(() => undefined);
+            notificationStatus: 'SENT',
+            notificationMessageId: notified.messageId,
+            notificationLastError: null,
+            updatedAtUtc: nowUtc,
+          });
+        }
+      } catch (err) {
+        notificationMessageId = null;
+        if (params.store.updateExecutionHandoffNotification) {
+          await params.store
+            .updateExecutionHandoffNotification({
+              incidentId: targetRevision!.incidentId,
+              revision: targetRevision!.revision,
+              notificationStatus: 'RETRY_PENDING',
+              notificationMessageId: null,
+              notificationLastError: (err instanceof Error ? err.message : String(err)).slice(0, 240),
+              updatedAtUtc: nowUtc,
+            })
+            .catch(() => undefined);
+        }
       }
     }
   }

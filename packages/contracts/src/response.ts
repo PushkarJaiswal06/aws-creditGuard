@@ -11,6 +11,8 @@ import {
 import {
   CatalogActionSchema,
   EvidenceSchema,
+  ForecastSchema,
+  IncidentSchema,
   IncidentStatusSchema,
   ProposalSchema,
   ProtectionStatusSchema,
@@ -73,6 +75,7 @@ export const ResponseOutcomeSchema = z.enum([
   'recovered-readback-verified-applied',
   'recovered-readback-not-applied',
   'held-ambiguous-write',
+  'investigation-recorded',
 ]);
 
 export type ResponseOutcome = z.infer<typeof ResponseOutcomeSchema>;
@@ -700,6 +703,8 @@ export const IncidentRevisionRecordSchema = z
     status: IncidentStatusSchema,
     provenance: z.enum(['aws-live', 'synthetic-fixture']),
     evidence: z.array(EvidenceSchema),
+    incident: IncidentSchema.optional(),
+    fundingForecast: ForecastSchema.optional(),
     proposal: ProposalSchema.nullable(),
     outstandingQuestion: z.string().min(1).nullable(),
     recordedAtUtc: UtcTimestampSchema,

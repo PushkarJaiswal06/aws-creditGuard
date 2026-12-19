@@ -292,27 +292,33 @@ export interface DynamoDbResponseStore {
     revision: number,
   ): Promise<InvestigationResultRecord | null>;
 
-  putExecutionHandoffIfAbsent?(record: {
+  putExecutionHandoffIfAbsent?(record: ExecutionHandoffRecord): Promise<void>;
+  updateExecutionHandoffNotification?(params: {
     readonly incidentId: string;
     readonly revision: number;
-    readonly executionId: string;
-    readonly proposalDigest: string;
-    readonly executionArn: string;
-    readonly startedAtUtc: string;
-    readonly notificationMessageId?: string | null;
-  }): Promise<void>;
+    readonly notificationStatus: 'PENDING' | 'SENT' | 'RETRY_PENDING';
+    readonly notificationMessageId: string | null;
+    readonly notificationLastError?: string | null;
+    readonly updatedAtUtc: string;
+  }): Promise<ExecutionHandoffRecord>;
   getExecutionHandoff?(
     incidentId: string,
     revision: number,
-  ): Promise<{
-    readonly incidentId: string;
-    readonly revision: number;
-    readonly executionId: string;
-    readonly proposalDigest: string;
-    readonly executionArn: string;
-    readonly startedAtUtc: string;
-    readonly notificationMessageId?: string | null;
-  } | null>;
+  ): Promise<ExecutionHandoffRecord | null>;
+}
+
+export interface ExecutionHandoffRecord {
+  readonly incidentId: string;
+  readonly revision: number;
+  readonly executionId: string;
+  readonly proposalDigest: string;
+  readonly inputDigest?: string;
+  readonly executionArn: string;
+  readonly startedAtUtc: string;
+  readonly notificationStatus?: 'PENDING' | 'SENT' | 'RETRY_PENDING';
+  readonly notificationMessageId?: string | null;
+  readonly notificationLastError?: string | null;
+  readonly notificationUpdatedAtUtc?: string;
 }
 
 /**
@@ -334,15 +340,7 @@ export class InMemoryDynamoDbResponseStore implements DynamoDbResponseStore {
   private readonly investigationResults = new Map<string, InvestigationResultRecord>();
   private readonly liveTelemetryHistory = new Map<string, FollowUpTelemetrySample[]>();
   private readonly preActionTelemetryBaselines = new Map<string, FollowUpTelemetrySample>();
-  private readonly executionHandoffs = new Map<string, {
-    readonly incidentId: string;
-    readonly revision: number;
-    readonly executionId: string;
-    readonly proposalDigest: string;
-    readonly executionArn: string;
-    readonly startedAtUtc: string;
-    readonly notificationMessageId?: string | null;
-  }>();
+  private readonly executionHandoffs = new Map<string, ExecutionHandoffRecord>();
   private readonly liveQueueHistory = new Map<string, FollowUpQueueSample[]>();
 
   private readonly approvals = new Map<string, DurableApprovalRecord>();
@@ -1305,15 +1303,7 @@ export class InMemoryDynamoDbResponseStore implements DynamoDbResponseStore {
     return this.investigationResults.get(`${incidentId}::${revision}`) ?? null;
   }
 
-  public async putExecutionHandoffIfAbsent(record: {
-    readonly incidentId: string;
-    readonly revision: number;
-    readonly executionId: string;
-    readonly proposalDigest: string;
-    readonly executionArn: string;
-    readonly startedAtUtc: string;
-    readonly notificationMessageId?: string | null;
-  }): Promise<void> {
+  public async putExecutionHandoffIfAbsent(record: ExecutionHandoffRecord): Promise<void> {
     const mapKey = `${record.incidentId}::${record.revision}`;
     if (this.executionHandoffs.has(mapKey)) {
       throw new ConditionalCheckFailedError(
@@ -1324,7 +1314,34 @@ export class InMemoryDynamoDbResponseStore implements DynamoDbResponseStore {
     this.executionHandoffs.set(mapKey, record);
   }
 
-  public async getExecutionHandoff(incidentId: string, revision: number) {
+  public async updateExecutionHandoffNotification(params: {
+    readonly incidentId: string;
+    readonly revision: number;
+    readonly notificationStatus: 'PENDING' | 'SENT' | 'RETRY_PENDING';
+    readonly notificationMessageId: string | null;
+    readonly notificationLastError?: string | null;
+    readonly updatedAtUtc: string;
+  }): Promise<ExecutionHandoffRecord> {
+    const mapKey = `${params.incidentId}::${params.revision}`;
+    const existing = this.executionHandoffs.get(mapKey);
+    if (!existing) {
+      throw new ConditionalCheckFailedError(
+        'updateExecutionHandoffNotification',
+        `Execution handoff for ${params.incidentId} r${params.revision} not found`,
+      );
+    }
+    const updated: ExecutionHandoffRecord = {
+      ...existing,
+      notificationStatus: params.notificationStatus,
+      notificationMessageId: params.notificationMessageId,
+      notificationLastError: params.notificationLastError ?? null,
+      notificationUpdatedAtUtc: params.updatedAtUtc,
+    };
+    this.executionHandoffs.set(mapKey, updated);
+    return updated;
+  }
+
+  public async getExecutionHandoff(incidentId: string, revision: number): Promise<ExecutionHandoffRecord | null> {
     return this.executionHandoffs.get(`${incidentId}::${revision}`) ?? null;
   }
 

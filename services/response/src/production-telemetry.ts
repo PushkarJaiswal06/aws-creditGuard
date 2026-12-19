@@ -294,7 +294,56 @@ export async function collectLiveFollowUpTelemetry(params: {
         queueUrl: cfg.queueUrl,
         observedAtUtc: nowUtc,
       });
-      if (q.approximateNumberOfMessages !== null && q.approximateAgeOfOldestMessageSeconds !== null) {
+      let ageSeconds = q.approximateAgeOfOldestMessageSeconds;
+      if (ageSeconds === null) {
+        // Real SQS GetQueueAttributes cannot supply ApproximateAgeOfOldestMessage;
+        // query CloudWatch AWS/SQS over the settled window for the trusted QueueName.
+        const queueNameMatch = cfg.queueUrl.match(/\/([^/?#]+)$/);
+        const queueName = queueNameMatch?.[1] ?? null;
+        if (queueName) {
+          try {
+            const cwRes = await params.metricsClient.getMetricData({
+              StartTime: new Date(startUtc),
+              EndTime: new Date(endUtc),
+              MetricDataQueries: [
+                {
+                  Id: 'sqs_oldest_age',
+                  MetricStat: {
+                    Metric: {
+                      Namespace: 'AWS/SQS',
+                      MetricName: 'ApproximateAgeOfOldestMessage',
+                      Dimensions: [{ Name: 'QueueName', Value: queueName }],
+                    },
+                    Period: Math.max(60, Math.floor(Math.min(300, intervalSeconds) / 60) * 60),
+                    Stat: 'Maximum',
+                  },
+                  ReturnData: true,
+                },
+              ],
+            });
+            const series = cwRes.MetricDataResults?.find((r) => r.Id === 'sqs_oldest_age');
+            if (
+              series &&
+              series.StatusCode === 'Complete' &&
+              Array.isArray(series.Values) &&
+              series.Values.length > 0
+            ) {
+              const latestVal = series.Values[series.Values.length - 1];
+              if (typeof latestVal === 'number' && Number.isFinite(latestVal) && latestVal >= 0) {
+                ageSeconds = Math.round(latestVal);
+              }
+            } else {
+              warnings.push('CloudWatch AWS/SQS ApproximateAgeOfOldestMessage missing or incomplete.');
+            }
+          } catch (err) {
+            warnings.push(
+              `CloudWatch AWS/SQS ApproximateAgeOfOldestMessage query failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+      }
+
+      if (q.approximateNumberOfMessages !== null && ageSeconds !== null) {
         const prevSamples = await params.store.getRecentLiveQueueSamples(
           cfg.accountAlias,
           cfg.region,
@@ -311,7 +360,7 @@ export async function collectLiveFollowUpTelemetry(params: {
           backlogTrend = 'growing';
           warnings.push('Single non-zero queue sample without prior comparable sample; marking growing.');
         } else if (
-          q.approximateAgeOfOldestMessageSeconds > prev.oldestItemAgeSeconds ||
+          ageSeconds > prev.oldestItemAgeSeconds ||
           q.approximateNumberOfMessages >= prev.queuedItems
         ) {
           backlogTrend = 'growing';
@@ -324,14 +373,14 @@ export async function collectLiveFollowUpTelemetry(params: {
           region: cfg.region,
           resourceId: cfg.resourceId,
           queuedItems: q.approximateNumberOfMessages,
-          oldestItemAgeSeconds: q.approximateAgeOfOldestMessageSeconds,
+          oldestItemAgeSeconds: ageSeconds,
           backlogTrend,
           observedAtUtc: q.observedAtUtc,
           maxAgeSeconds: cfg.maxQueueAgeSeconds,
         });
         await params.store.putLiveQueueSample(queueSample);
       } else {
-        warnings.push('Live SQS attributes incomplete; missing values distinguished from zero.');
+        warnings.push('Live SQS attributes or CloudWatch ApproximateAgeOfOldestMessage incomplete; missing values distinguished from zero.');
       }
     } catch (err) {
       warnings.push(

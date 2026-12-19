@@ -62,6 +62,7 @@ export interface EvaluateReadOnlyIncidentParams {
   readonly additionalServiceUsage?: readonly AdditionalServiceUsage[];
   readonly expectedAwsAccountId?: string;
   readonly evaluateDryRunPolicy?: boolean;
+  readonly dryRun?: boolean;
   readonly isSynthetic?: boolean;
 }
 
@@ -228,6 +229,7 @@ export async function evaluateReadOnlyLambdaIncident(
     configEffectiveSinceUtc: runtimeConfig.lastModifiedUtc,
     horizonHours: proposalHorizonHours,
     maxObservationAgeSeconds,
+    dryRun: params.dryRun ?? true,
   });
 
   // 4. Optional non-mutating dry-run policy verification when a proposal is produced
