@@ -62,7 +62,11 @@ export function TopBar({ state, onOpenSettings, onOpenSignIn, onSignOut }: TopBa
               <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-medium text-emerald-800">
                 <Sparkles className="h-3.5 w-3.5 text-emerald-600" />
                 <span className="font-mono">{state.session.actorId}</span>
-                <span className="hidden text-emerald-700 sm:inline">· MFA Verified</span>
+                <span className="hidden text-emerald-700 sm:inline">
+                  · {state.session.mfaAssurance === 'pool-required-totp'
+                    ? 'MFA: pool-required-totp'
+                    : 'MFA: claim-amr'}
+                </span>
               </span>
               <button
                 type="button"

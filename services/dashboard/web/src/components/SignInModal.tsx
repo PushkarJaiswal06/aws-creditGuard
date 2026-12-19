@@ -43,9 +43,24 @@ export function SignInModal({
           authorization: `Bearer ${trimmed}`,
         },
       });
-      const payload = (await res.json()) as { signedIn?: boolean; mfaAssured?: boolean; error?: string };
+      const payload = (await res.json()) as {
+        signedIn?: boolean;
+        mfaAssured?: boolean;
+        error?: string;
+        diagnostic?: { reasonCode?: string; tokenUse?: string; claimNames?: readonly string[] };
+      };
       if (!res.ok || payload.error || !payload.signedIn || !payload.mfaAssured) {
-        setError(payload.error ?? 'Token rejected or missing MFA assurance.');
+        const base = payload.error ?? 'Token rejected or missing MFA assurance.';
+        const diag = payload.diagnostic;
+        if (diag?.reasonCode) {
+          const claims =
+            Array.isArray(diag.claimNames) && diag.claimNames.length > 0
+              ? diag.claimNames.join(', ')
+              : 'none';
+          setError(`${base} [reason=${diag.reasonCode}, token_use=${diag.tokenUse ?? 'absent'}, claims=${claims}]`);
+        } else {
+          setError(base);
+        }
         return;
       }
       onAuthenticated(trimmed);

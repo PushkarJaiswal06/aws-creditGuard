@@ -29,6 +29,10 @@ const RedactedActorIdSchema = NonEmptyIdSchema.refine(
   },
 );
 
+export const MfaAssuranceSchema = z.enum(['claim-amr', 'pool-required-totp']);
+
+export type MfaAssurance = z.infer<typeof MfaAssuranceSchema>;
+
 export const AuthenticatedActorSchema = z
   .object({
     actorId: RedactedActorIdSchema,
@@ -39,6 +43,7 @@ export const AuthenticatedActorSchema = z
     authenticatedAtUtc: UtcTimestampSchema,
     sessionExpiresAtUtc: UtcTimestampSchema,
     mfaVerified: z.boolean(),
+    mfaAssurance: MfaAssuranceSchema.optional(),
   })
   .strict();
 
@@ -125,6 +130,7 @@ export const DurableApprovalRecordSchema = z
     actorId: RedactedActorIdSchema.nullable(),
     actorAccountAlias: AccountAliasSchema.nullable(),
     actorExpectedAwsAccountId: AwsAccountIdSchema.nullable(),
+    mfaAssurance: MfaAssuranceSchema.nullable().optional(),
     decision: z.enum(['approve', 'decline']).nullable(),
     decidedAtUtc: UtcTimestampSchema.nullable(),
     expiresAtUtc: UtcTimestampSchema,
@@ -401,6 +407,7 @@ export const DurableAuditEntrySchema = z
     entryDigest: HexSha256Schema,
     outcome: ResponseOutcomeSchema,
     verificationState: ResponseVerificationStateSchema,
+    mfaAssurance: MfaAssuranceSchema.optional(),
     reason: z.string().min(1),
     recordedAtUtc: UtcTimestampSchema,
   })
@@ -421,6 +428,7 @@ export interface DurableAuditDigestInput {
   readonly previousDigest: string;
   readonly outcome: ResponseOutcome;
   readonly verificationState: ResponseVerificationState;
+  readonly mfaAssurance?: MfaAssurance;
   readonly reason: string;
   readonly recordedAtUtc: string;
 }
@@ -439,6 +447,7 @@ export function canonicalizeDurableAuditForDigest(input: DurableAuditDigestInput
     previousDigest: input.previousDigest,
     outcome: input.outcome,
     verificationState: input.verificationState,
+    ...(input.mfaAssurance !== undefined ? { mfaAssurance: input.mfaAssurance } : {}),
     reason: input.reason,
     recordedAtUtc: input.recordedAtUtc,
   });
@@ -679,15 +688,31 @@ export const VerifiedSessionClaimsSchema = z
     schemaVersion: SchemaVersionV1Schema,
     issuer: NonEmptyIdSchema,
     subjectId: RedactedActorIdSchema,
+    username: NonEmptyIdSchema.optional(),
     accountAlias: AccountAliasSchema,
     expectedAwsAccountId: AwsAccountIdSchema,
     roles: z.array(NonEmptyIdSchema).min(1),
     authTimeUtc: UtcTimestampSchema,
     expiresAtUtc: UtcTimestampSchema,
-    amr: z.array(NonEmptyIdSchema).min(1),
+    amr: z.array(NonEmptyIdSchema),
+    mfaAssurance: MfaAssuranceSchema.optional(),
     tokenId: NonEmptyIdSchema,
   })
-  .strict();
+  .strict()
+  .superRefine((claims, ctx) => {
+    // Allow empty `amr` ONLY when server-side pool-level MFA + AdminGetUser TOTP check succeeded.
+    // Never synthesize `amr: ['mfa']` when the token did not carry one.
+    if (claims.mfaAssurance === 'pool-required-totp') {
+      return;
+    }
+    if (claims.amr.length === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['amr'],
+        message: 'Array must contain at least 1 element(s) unless mfaAssurance is pool-required-totp',
+      });
+    }
+  });
 
 export type VerifiedSessionClaims = z.infer<typeof VerifiedSessionClaimsSchema>;
 

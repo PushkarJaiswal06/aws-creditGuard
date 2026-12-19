@@ -3,6 +3,7 @@ import type {
   Forecast,
   Incident,
   IncidentRevisionRecord,
+  MfaAssurance,
   Proposal,
   UndoRequest,
 } from '@credit-guard/contracts';
@@ -13,6 +14,7 @@ export interface OperatorSessionSummary {
   readonly issuer: string;
   readonly audience: string;
   readonly mfaAssured: boolean;
+  readonly mfaAssurance?: MfaAssurance | null;
   readonly roles: readonly string[];
   readonly expiresAtUtc: string | null;
 }

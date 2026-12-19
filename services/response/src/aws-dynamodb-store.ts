@@ -285,7 +285,9 @@ export class AwsDynamoDbResponseStore implements DynamoDbResponseStore {
         current.proposalDigest !== p.expectedDigest || current.executionId !== p.expectedExecutionId) return fail('approval');
     const approval = DurableApprovalRecordSchema.parse({ ...current, version: current.version + 1,
       status: p.nextStatus, actorId: p.actorId, actorAccountAlias: p.actorAccountAlias,
-      actorExpectedAwsAccountId: p.actorExpectedAwsAccountId, decision: p.decision,
+      actorExpectedAwsAccountId: p.actorExpectedAwsAccountId,
+      ...(p.mfaAssurance !== undefined ? { mfaAssurance: p.mfaAssurance } : {}),
+      decision: p.decision,
       decidedAtUtc: p.decidedAtUtc, consumedOperationKey: p.consumedOperationKey });
     const outboxItem = ApprovalOutboxRecordSchema.parse(p.outboxItem);
     if (outboxItem.proposalId !== p.proposalId || outboxItem.proposalDigest !== p.expectedDigest ||

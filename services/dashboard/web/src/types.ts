@@ -4,6 +4,7 @@ export interface OperatorSessionSummary {
   readonly issuer: string;
   readonly audience: string;
   readonly mfaAssured: boolean;
+  readonly mfaAssurance?: 'claim-amr' | 'pool-required-totp' | null;
   readonly roles: readonly string[];
   readonly expiresAtUtc: string | null;
 }

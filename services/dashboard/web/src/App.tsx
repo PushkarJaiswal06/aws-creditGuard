@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { KeyRound, RefreshCw, ShieldCheck } from 'lucide-react';
 import { BottomTabs } from './components/BottomTabs';
 import { GuardrailsDrawer } from './components/GuardrailsDrawer';
@@ -7,7 +7,23 @@ import { IncidentWorkspace } from './components/IncidentWorkspace';
 import { SignInModal } from './components/SignInModal';
 import { TopBar } from './components/TopBar';
 import type { DashboardState, OperatorSessionSummary } from './types';
-import { completeCognitoLogin } from './cognito-login';
+import { completeCognitoLogin, resetCognitoCallbackState } from './cognito-login';
+
+interface SafeAuthDiagnosticPayload {
+  readonly reasonCode?: string;
+  readonly tokenUse?: string;
+  readonly claimNames?: readonly string[];
+}
+
+function formatSessionFailure(payload: { error?: string; diagnostic?: SafeAuthDiagnosticPayload } | null): string {
+  const base = payload?.error ?? 'Operator MFA session could not be verified';
+  const diag = payload?.diagnostic;
+  if (!diag?.reasonCode) return base;
+  const claims = Array.isArray(diag.claimNames) && diag.claimNames.length > 0
+    ? diag.claimNames.join(', ')
+    : 'none';
+  return `${base} [reason=${diag.reasonCode}, token_use=${diag.tokenUse ?? 'absent'}, claims=${claims}]`;
+}
 
 interface PublicConfig {
   readonly issuer: string;
@@ -41,6 +57,7 @@ export function App() {
   const [bearerToken, setBearerToken] = useState('');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [signInOpen, setSignInOpen] = useState(false);
+  const callbackAttemptedRef = useRef(false);
 
   const loadState = useCallback(async (tokenOverride?: string, incidentOverride?: string) => {
     let token = tokenOverride ?? bearerToken;
@@ -49,7 +66,8 @@ export function App() {
       if (cfgRes.ok) {
         const config = (await cfgRes.json()) as PublicConfig;
         setPublicConfig(config);
-        if (!token && config.cognitoDomain) {
+        if (!token && config.cognitoDomain && !callbackAttemptedRef.current) {
+          callbackAttemptedRef.current = true;
           const returnedToken = await completeCognitoLogin({
             domain: config.cognitoDomain, clientId: config.audience,
             redirectUri: config.cognitoRedirectUri ?? `${window.location.origin}/`,
@@ -58,7 +76,12 @@ export function App() {
             const sessionResponse = await fetch('/api/session', {
               method: 'POST', headers: { authorization: `Bearer ${returnedToken}` },
             });
-            if (!sessionResponse.ok) throw new Error('Operator MFA session could not be verified');
+            if (!sessionResponse.ok) {
+              const payload = (await sessionResponse.json().catch(() => null)) as
+                | { error?: string; diagnostic?: SafeAuthDiagnosticPayload }
+                | null;
+              throw new Error(formatSessionFailure(payload));
+            }
             token = returnedToken;
             setBearerToken(returnedToken);
           }
@@ -67,7 +90,6 @@ export function App() {
       if (!token) {
         setState(null);
         setIncidents([]);
-        setError(null);
         return;
       }
       const listRes = await fetch('/api/incidents', {
@@ -114,6 +136,8 @@ export function App() {
 
   async function handleSignOut() {
     const token = bearerToken;
+    resetCognitoCallbackState();
+    callbackAttemptedRef.current = false;
     setBearerToken('');
     setState(null);
     try {

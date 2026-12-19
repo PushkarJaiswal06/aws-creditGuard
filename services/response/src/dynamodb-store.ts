@@ -154,6 +154,7 @@ export interface DynamoDbResponseStore {
     readonly actorId: string | null;
     readonly actorAccountAlias: string | null;
     readonly actorExpectedAwsAccountId: string | null;
+    readonly mfaAssurance?: DurableApprovalRecord['mfaAssurance'];
     readonly decision: 'approve' | 'decline' | null;
     readonly decidedAtUtc: string | null;
     readonly consumedOperationKey: string | null;
@@ -656,6 +657,7 @@ export class InMemoryDynamoDbResponseStore implements DynamoDbResponseStore {
     readonly actorId: string | null;
     readonly actorAccountAlias: string | null;
     readonly actorExpectedAwsAccountId: string | null;
+    readonly mfaAssurance?: DurableApprovalRecord['mfaAssurance'];
     readonly decision: 'approve' | 'decline' | null;
     readonly decidedAtUtc: string | null;
     readonly consumedOperationKey: string | null;
@@ -710,6 +712,7 @@ export class InMemoryDynamoDbResponseStore implements DynamoDbResponseStore {
       actorId: params.actorId,
       actorAccountAlias: params.actorAccountAlias,
       actorExpectedAwsAccountId: params.actorExpectedAwsAccountId,
+      ...(params.mfaAssurance !== undefined ? { mfaAssurance: params.mfaAssurance } : {}),
       decision: params.decision,
       decidedAtUtc: params.decidedAtUtc,
       consumedOperationKey: params.consumedOperationKey,

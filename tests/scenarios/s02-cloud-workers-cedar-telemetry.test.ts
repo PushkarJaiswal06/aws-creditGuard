@@ -72,7 +72,7 @@ function buildJwtPayload(overrides?: Record<string, unknown>): Record<string, un
     account_alias: WINTER_FEST_ACCOUNT,
     aws_account_id: EXPECTED_ACCOUNT_ID,
     roles: ['credit-guard:approver', 'credit-guard:undo-operator'],
-    auth_time: Math.floor(Date.parse('2026-12-18T22:00:00Z') / 1000),
+    auth_time: Math.floor(Date.parse('2026-12-18T22:25:00Z') / 1000),
     exp: Math.floor(Date.parse('2026-12-19T02:00:00Z') / 1000),
     amr: ['pwd', 'mfa'],
     jti: 'jti-session-123',
@@ -528,7 +528,7 @@ describe('S02 cloud workers, authenticated approval boundary, real Cedar WASM, l
                 sub: 'operator-winter-fest',
                 'cognito:groups': ['credit-guard:approver'],
                 'cognito:amr': ['SOFTWARE_TOKEN_MFA'],
-                auth_time: Math.floor(Date.parse('2026-12-18T22:00:00Z') / 1000),
+                auth_time: Math.floor(Date.parse('2026-12-18T22:25:00Z') / 1000),
                 exp: Math.floor(Date.parse('2026-12-19T02:00:00Z') / 1000),
                 jti: 'cognito-jti-1',
               },
@@ -1274,10 +1274,16 @@ describe('S02 cloud workers, authenticated approval boundary, real Cedar WASM, l
       decidedAtUtc: '2026-12-18T22:30:00Z',
       reason: 'Restore concurrency after backlog growth',
     };
+    const undoBearer = `Bearer ${signHs256Jwt(
+      buildJwtPayload({
+        auth_time: Math.floor(Date.parse('2026-12-18T22:31:00Z') / 1000),
+        jti: 'jti-undo-reauth',
+      }),
+    )}`;
     const undoReg = await workers.approvalEndpointHandler({
       action: 'undo',
       executionId,
-      authorizationHeader: bearer,
+      authorizationHeader: undoBearer,
       undoRequest: undoReq,
     });
     expect(undoReg.accepted).toBe(true);
