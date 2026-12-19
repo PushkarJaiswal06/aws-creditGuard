@@ -84,4 +84,4 @@ Last reviewed December 19, 2026 against `89e42de` (main) and the planning docs l
 
 - Lambda quota of 10 with the 1,001 request `CASE_OPENED` is superseded by R9 (400 on Dec 19).
 - Bedrock Nova Micro `NOT_AUTHORIZED` is superseded by I2 (successful direct probe on Dec 19).
-- The 19-file / 110-test install figure is superseded by L2 (26 files / 143 tests).
+- The 19-file / 110-test install figure is superseded by L2 (27 files / 147 tests).
