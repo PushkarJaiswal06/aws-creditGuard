@@ -1,45 +1,97 @@
 # Credit Guard
 
-Credit Guard is a self-hosted AWS cost guard for Free-plan builders, Paid-plan developers, and teams spending against promotional credits. It detects costly resources and runaway usage, explains what changed, and applies scoped, verifiable actions with the owner's approval or an explicitly accepted policy.
+Credit Guard is a self-hosted AWS cost guard for Free-plan builders, Paid-plan developers and teams spending promotional credits. It watches for forgotten resources and runaway usage, explains what changed with cited evidence, forecasts what it will cost, and applies a scoped, reversible action only after an operator approves it.
 
-The Winter Hacks story follows a campus winter-fest tech lead protecting tomorrow's livestream reserve after tonight's rehearsal. The two account modes apply the same detection and response workflow to different financial consequences.
+It was built for AWS Winter Hacks 2026. The demo story follows a campus winter-fest tech lead whose overnight rehearsal clip processor starts burning through the credits reserved for tomorrow's livestream.
 
-## Start here
+> **Status.** Every claim in this README carries an evidence status in the [claims ledger](docs/planning/claims-ledger.md). In short: EC2 lifecycle ingestion and pricing have run live on AWS. The full detect, approve, act, verify and undo loop runs locally against fixtures and fake AWS transports. Both S02 stacks are deployed live and disarmed, and the live callback isolation check passed. The live Pause and Undo run is in progress.
 
-The local prototype combines EC2 lifecycle and Lambda usage evidence with Free and Paid forecasts. Start with the [team briefing](docs/planning/team-brief-2026-12-18.md), [active handoff](docs/planning/handoff.md) and [capability register](docs/planning/capabilities.md). The live AWS milestones and response safety checks remain open.
+## What it does
 
-Run the synthetic replay locally with Node 22 and pnpm 10. The replay uses fixture prices, needs no AWS credentials and performs no cloud writes.
+1. **Observe.** Read-only collectors ingest EC2 lifecycle events from EventBridge and Lambda usage from CloudWatch, and read Free-plan credit balance and expiry.
+2. **Estimate.** A versioned price catalog turns usage into hourly burn. The forecaster tracks Free-plan runway, Paid-plan budget exposure and promotional-credit grants separately, and labels coverage gaps instead of guessing.
+3. **Detect and investigate.** Deterministic detectors flag spikes and forgotten resources. A Strands agent with read-only tools writes the explanation, with a deterministic fallback when the model is unavailable or returns unsupported claims.
+4. **Propose and approve.** The proposal (for example, pause a Lambda by setting reserved concurrency to 0, or cap it at 2) is bound to an exact target and digest. A Cognito MFA operator approves it in the dashboard or from an SNS email link. Cedar policy is evaluated again before every write.
+5. **Act, verify and undo.** A Step Functions workflow makes one effective change, reads it back, checks telemetry, and can restore the exact prior state (absent, zero or a positive value).
+
+Safety defaults: Ask mode and dry-run are on, mutations are disabled, protected workloads and the Guard's own resources are refused, and arming mutations allows exactly one Lambda ARN and expires after 60 minutes. See [action safety](docs/action-safety.md).
+
+## Repository layout
+
+| Path | Contents |
+| --- | --- |
+| `packages/contracts` | Shared Zod contracts for observations, funding, incidents, proposals, approvals and audit |
+| `services/collectors` | Read-only AWS SDK adapters (EC2, CloudWatch, Lambda, STS, Price List) |
+| `services/estimator` | Price catalogs, detectors, Free/Paid forecaster, common incident view, demo CLI |
+| `services/investigator` | Strands SDK investigator with Bedrock and deterministic fallback |
+| `services/response` | Cedar policy, DynamoDB store, Step Functions workflow, nine Lambda workers, SNS notifications |
+| `services/dashboard` | Authenticated operator console (Node server plus React UI in `web/`) |
+| `infra` | CDK stacks: read-only EC2 ingestion and the S02 response stack |
+| `scripts` | Demos, S02 preflight, live-config preparation, install-and-verify and teardown |
+| `tests/scenarios` | Vitest scenario suites named after scenario and requirement IDs |
+
+## Quick start (local, no AWS)
+
+Requires Node 22 and pnpm 10. Everything below uses fixture prices and synthetic data, needs no AWS credentials, and makes no cloud calls.
 
 ```sh
 pnpm install --frozen-lockfile
 pnpm build
 pnpm typecheck
-pnpm test
-pnpm demo
-pnpm demo:collector
-pnpm demo:view
-pnpm demo:ingest
-pnpm demo:investigate
-pnpm demo:response
+pnpm test                                  # 27 files, 147 tests
+node --test scripts/s02-preflight.test.mjs # 13 tests
 ```
 
-Use `pnpm --silent demo:json` for machine-readable output. Compare the protected window with the post-rehearsal proposal. The modeled reduction covers the forecast period. Queued clips may still cost money to process later.
+On a clean Linux checkout on December 19, 2026, install took about 2 s with a warm store, build about 12 s, typecheck about 9 s and the test suite about 22 s. On Windows, `pnpm install:verify` runs the same steps plus the offline CDK synths in one command.
 
-Read the [product walkthrough](docs/walkthrough.md) for the operator experience, account modes and high-level workflow. The notebook follows the same rehearsal incident through verified undo.
+### Demos
 
-Explore the incident lifecycle, decision traces and recovery experiments in the [system design notebook](docs/system-design.ipynb).
+| Command | Shows |
+| --- | --- |
+| `pnpm demo` | S02 replay: the protected live window is preserved, the identical spike after rehearsal gets a dry-run cap proposal, plus Free runway (S04) and Paid exposure (S05) |
+| `pnpm demo:collector` | Lambda CloudWatch collection over fixtures |
+| `pnpm demo:view` | Common incident view across EC2 and Lambda |
+| `pnpm demo:ingest` | EC2 lifecycle ingestion and priced inventory |
+| `pnpm demo:investigate` | Strands investigator with a scripted model and fallback |
+| `pnpm demo:response` | Full simulated approve, cap, verify and undo workflow with audit chain check |
+
+Add `--json` variants (`pnpm --silent demo:json`, `demo:view:json`, and so on) for machine-readable output. All dollar figures in demos are **modeled from synthetic usage**, not AWS bills.
+
+### Operator dashboard
+
+```sh
+pnpm start:dashboard        # http://127.0.0.1:4173
+```
+
+The local server prints a demo operator token for the loopback session. API routes reject requests without a valid token. `pnpm start:dashboard:live` starts the console against a deployed stack and verifies real Cognito access tokens.
+
+### Offline infrastructure synth
+
+```sh
+pnpm synth:infra                         # EC2 ingestion stack
+node infra/dist/synth-cli.js --s02       # S02 response stack
+node infra/dist/s02-deploy-app.js        # S02 deploy app
+```
+
+## Deploying to AWS
+
+Live deployment is a gated, human-authorized step. Follow the [S02 live pilot runbook](docs/planning/s02-live-pilot-runbook.md) and the [preflight guide](docs/planning/s02-preflight.md): read-only preflight, deploy disarmed with the schedule disabled, bootstrap configuration with `pnpm bootstrap:s02 --dry-run` then `--verify-only`, arm one ARN for one bounded run, verify, undo, disarm and tear down with `scripts/teardown.ps1`. Keep account IDs, emails, ARNs and raw logs out of tracked files.
+
+## Documentation
 
 | Document | Use it to |
 | --- | --- |
-| [Product and goals](docs/product.md) | Align on the expanded scope, account journeys, and success criteria |
-| [Architecture and contracts](docs/architecture.md) | Build compatible components across workstreams |
-| [Action safety](docs/action-safety.md) | Define what investigation, approval, execution, and undo can do |
-| [Verification and demo](docs/verification.md) | Track AWS assumptions, scenarios, measurable outcomes, and submission evidence |
-| [Team and workspace](docs/team-workspace.md) | Assign work, open the IDE workspace, and coordinate integration |
-| [Agent instructions](AGENTS.md) | Give coding agents the same working rules and handoff format |
+| [Claims ledger](docs/planning/claims-ledger.md) | Check the evidence status of every product claim |
+| [Product walkthrough](docs/walkthrough.md) | Follow the operator experience and account modes |
+| [Product and goals](docs/product.md) | Understand scope, account journeys and success criteria |
+| [Architecture and contracts](docs/architecture.md) | Build compatible components |
+| [Action safety](docs/action-safety.md) | See what investigation, approval, execution and undo may do |
+| [Verification and demo](docs/verification.md) | Find scenario IDs (S01–S05, A01–A09) and evidence standards |
+| [Status matrix](docs/planning/full-status-matrix.md) | See done and pending work per requirement |
+| [Evidence log](docs/planning/evidence-log.md) | Read every local and live run with its cost and cleanup |
+| [System design notebook](docs/system-design.ipynb) | Trace the rehearsal incident through verified undo |
+| [Agent instructions](AGENTS.md) | Apply the working rules for coding agents |
 
 ## Build window
 
-The official build window runs from Thursday, December 17, 2026 at 08:00 IST through midnight IST at the end of Sunday, December 20. [Winter Hacks schedule](https://www.wemakedevs.org/aws/winter#schedule) · [Official rules](https://www.wemakedevs.org/aws/winter/rules)
-
-This foundation builds on the supplied Project Bible through §6.10 and the AWS CreditGuard proposal. The Bible refers to §§7–22, which were outside the supplied attachment. The architecture, action contracts, verification matrix, and team plan here are new planning decisions for the team to review.
+Built during AWS Winter Hacks 2026, December 17 08:00 IST through December 20 midnight IST. [Schedule](https://www.wemakedevs.org/aws/winter#schedule) · [Rules](https://www.wemakedevs.org/aws/winter/rules)
