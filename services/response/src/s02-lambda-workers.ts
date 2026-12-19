@@ -1781,6 +1781,14 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
         executionStarter: deps.investigatorConfig?.executionStarter,
         stateMachineArn: deps.investigatorConfig?.stateMachineArn,
         notification: deps.investigatorConfig?.notification,
+        ...(deps.telemetryClients.sqsClient && deps.telemetryClients.queueUrlResolver
+          ? {
+              queueTelemetry: {
+                sqsClient: deps.telemetryClients.sqsClient,
+                queueUrlResolver: deps.telemetryClients.queueUrlResolver,
+              },
+            }
+          : {}),
       });
     },
   };

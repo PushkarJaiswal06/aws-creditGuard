@@ -760,6 +760,7 @@ export class CreditGuardS02ResponseStack extends Stack {
         CREDIT_GUARD_BEDROCK_ENABLED: props.bedrockModelId ? 'true' : 'false',
         CREDIT_GUARD_TARGET_RESOURCE_ID: `lambda:${targetFunctionName}`,
         CREDIT_GUARD_TARGET_FUNCTION_NAME: targetFunctionName,
+        CREDIT_GUARD_SQS_BASE_URL: `https://sqs.${region}.amazonaws.com/${props.expectedAwsAccountId}`,
         CREDIT_GUARD_STATE_MACHINE_ARN: scopedStateMachineArn,
         ...(props.bedrockModelId ? { CREDIT_GUARD_BEDROCK_MODEL_ID: props.bedrockModelId } : {}),
         ...(props.dashboardBaseUrl ? { CREDIT_GUARD_DASHBOARD_URL: props.dashboardBaseUrl } : {}),
