@@ -10,14 +10,14 @@ Every claim in the README, writeup and demo video must appear here with an evide
 
 **Nature of a number** (kept from the earlier ledger): `MEASURED` (observed), `MODELED` (calculated from versioned rates, not an invoice), `FIXTURE` (synthetic input).
 
-Last reviewed December 19, 2026 against `df96813` (main) and the planning docs listed in each row. Local rows were re-run on a clean Linux checkout of `df96813` the same day.
+Last reviewed December 19, 2026 against `89e42de` (main) and the planning docs listed in each row. Local rows were re-run on a clean Linux checkout the same day. Live rows also draw on [the live handoff](claude-code-live-handoff.md). A live session is adding the remaining S02 measurements.
 
 ## Local build and test
 
 | # | Claim | Status | Nature | Evidence |
 |---|---|---|---|---|
 | L1 | Clean checkout installs, builds and typechecks with Node 22 and pnpm 10 | Verified locally | MEASURED | Clean Linux checkout, Dec 19: install 2 s (warm store), build 12 s, typecheck 9 s, all exit 0 |
-| L2 | Scenario suite passes: 26 files, 143 tests | Verified locally | MEASURED | `pnpm test`, Dec 19, 22 s. Supersedes R21's 23 files / 131 tests |
+| L2 | Scenario suite passes: 27 files, 147 tests | Verified locally | MEASURED | `pnpm test` on `89e42de`, Dec 19. Supersedes R21's 23 files / 131 tests |
 | L3 | S02 preflight script tests pass: 13 of 13 | Verified locally | MEASURED | `node --test scripts/s02-preflight.test.mjs`, Dec 19 |
 | L4 | All six demos run | Verified locally | MEASURED | `demo`, `demo:collector`, `demo:view`, `demo:ingest`, `demo:investigate`, `demo:response` all exit 0, Dec 19 |
 | L5 | Three offline CDK synths succeed (EC2 ingestion 8 resources; S02 response 36 resources incl. 9 Lambda workers) | Verified locally | MEASURED | `synth:infra`, `synth-cli.js --s02`, `s02-deploy-app.js`, Dec 19 |
@@ -62,10 +62,10 @@ Last reviewed December 19, 2026 against `df96813` (main) and the planning docs l
 | R7 | Hash-chained audit ledger detects tampering (A09) | Verified locally | FIXTURE | `s02-approval-verification-undo.test.ts` |
 | R8 | Server-side MFA assurance and single-use PKCE for operator sign-in | Verified locally | FIXTURE | `mfa-assurance.test.ts`, `cognito-auth-diagnostics.test.ts` (commit `dd2360f`) |
 | R9 | Regional Lambda concurrency quota allows a positive cap (400 total, 400 unreserved) | Verified live | MEASURED | `GetAccountSettings` Dec 19 ([runbook](s02-live-pilot-runbook.md)). Supersedes the Dec 18 quota of 10 |
-| R10 | Dedicated S02 rehearsal workload deployed; 3 bounded SQS messages produced 3 Lambda invocations and the queue drained | Verified live (needs confirmation) | MEASURED | [S02 checkpoint](s02-live-deployment-checkpoint.md), "Subsequent pilot status". A later paragraph in the same file reports a CreateStack denial; confirm which is current |
-| R11 | S02 response stack deployed on AWS | Pending | — | Two attempts rolled back (event-source tagging and Cognito MFA permissions; then API Gateway stage tags). Retry after cleanup |
+| R10 | Dedicated S02 rehearsal workload deployed (128 MiB, SQS batch 1, max concurrency 2); 3 smoke plus 30 bounded burst messages produced 33 Lambda REPORT records | Verified live | MEASURED | `CreditGuardS02PilotWorkload` CREATE_COMPLETE, [live handoff](claude-code-live-handoff.md). Original reserved concurrency verified absent (null) |
+| R11 | S02 response stack deployed on AWS, disarmed, schedule disabled; bootstrap configuration applied and read back | Verified live | MEASURED | `CreditGuardS02ResponseStack-s02-pilot` CREATE_COMPLETE with 9 workers, Cognito, Step Functions, DynamoDB, API Gateway, SNS ([live handoff](claude-code-live-handoff.md)). Target-corrected stack update was still pending at handoff |
 | R12 | Live Pause (reserved concurrency 0) with exact Undo on the dedicated Lambda | Pending | — | Needs R11 and the owner's typed authorization for one ARN |
-| R13 | Live `CALLBACK#*` AccessDenied for roles other than the callback role | Pending | — | Synthesized IAM denies verified locally only |
+| R13 | Live `CALLBACK#*` AccessDenied for roles other than the callback role | Verified live | MEASURED | Ephemeral probe Lambda under the real investigator role: CONTROL read allowed, synthetic `CALLBACK#` read denied ([live handoff](claude-code-live-handoff.md)). Probe deleted |
 | R14 | Live Cognito MFA sign-in with verified token claims | Pending | — | No live signed operator token observed yet |
 | R15 | SNS email notification arrives with a measured delivery delay | Pending | — | Publisher verified locally (`sns-runtime.test.ts`); receipt delay is `null` until measured |
 

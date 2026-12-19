@@ -4,7 +4,7 @@ Credit Guard is a self-hosted AWS cost guard for Free-plan builders, Paid-plan d
 
 It was built for AWS Winter Hacks 2026. The demo story follows a campus winter-fest tech lead whose overnight rehearsal clip processor starts burning through the credits reserved for tomorrow's livestream.
 
-> **Status.** Every claim in this README carries an evidence status in the [claims ledger](docs/planning/claims-ledger.md). In short: EC2 lifecycle ingestion and pricing have run live on AWS. The full detect, approve, act, verify and undo loop runs locally against fixtures and fake AWS transports. The live S02 response run on AWS is still pending.
+> **Status.** Every claim in this README carries an evidence status in the [claims ledger](docs/planning/claims-ledger.md). In short: EC2 lifecycle ingestion and pricing have run live on AWS. The full detect, approve, act, verify and undo loop runs locally against fixtures and fake AWS transports. Both S02 stacks are deployed live and disarmed, and the live callback isolation check passed. The live Pause and Undo run is in progress.
 
 ## What it does
 
@@ -38,7 +38,7 @@ Requires Node 22 and pnpm 10. Everything below uses fixture prices and synthetic
 pnpm install --frozen-lockfile
 pnpm build
 pnpm typecheck
-pnpm test                                  # 26 files, 143 tests
+pnpm test                                  # 27 files, 147 tests
 node --test scripts/s02-preflight.test.mjs # 13 tests
 ```
 
