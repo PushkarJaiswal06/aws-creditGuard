@@ -7,12 +7,19 @@ import {
   type ApprovalHttpOrApiEvent,
   type ServerJwtAuthConfig,
 } from '@credit-guard/response';
+import type { VerifiedSessionClaims } from '@credit-guard/contracts';
 import {
   renderDashboardHtml,
   signInOperatorSession,
   updateOnboardingProfile,
   type DashboardState,
+  type OnboardingProfile,
 } from './dashboard-model.js';
+
+export interface DashboardSettingsPersistence {
+  loadOnboarding(scopeKey: string): Promise<Partial<OnboardingProfile> | null> | Partial<OnboardingProfile> | null;
+  saveOnboarding(scopeKey: string, profile: OnboardingProfile): Promise<void> | void;
+}
 
 export interface DashboardServerOptions {
   readonly initialState: DashboardState;
@@ -21,6 +28,10 @@ export interface DashboardServerOptions {
   readonly expectedAwsAccountId: string;
   readonly approvalHandler: (event: ApprovalHttpOrApiEvent) => Promise<unknown>;
   readonly webDistDir?: string;
+  readonly allowedOrigins?: readonly string[];
+  readonly serviceClock?: () => string;
+  readonly settingsPersistence?: DashboardSettingsPersistence;
+  readonly simulatorLoopbackOnly?: boolean;
   readonly onApprovalResult?: (params: {
     readonly state: DashboardState;
     readonly rawBody: string;
@@ -30,11 +41,47 @@ export interface DashboardServerOptions {
 
 const DEFAULT_WEB_DIST_DIR = fileURLToPath(new URL('../web/dist', import.meta.url));
 
-const CORS_HEADERS: Record<string, string> = {
-  'access-control-allow-origin': '*',
-  'access-control-allow-methods': 'GET, POST, OPTIONS',
-  'access-control-allow-headers': 'content-type, authorization',
-};
+function isLoopbackOrigin(origin: string): boolean {
+  try {
+    const parsed = new URL(origin);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function resolveCorsHeaders(
+  req: IncomingMessage,
+  allowedOrigins?: readonly string[],
+): { readonly headers: Record<string, string>; readonly originAllowed: boolean } {
+  const origin = typeof req.headers['origin'] === 'string' ? req.headers['origin'] : undefined;
+  const baseHeaders: Record<string, string> = {
+    'access-control-allow-methods': 'GET, POST, OPTIONS',
+    'access-control-allow-headers': 'content-type, authorization',
+    'x-content-type-options': 'nosniff',
+    'cache-control': 'no-store',
+  };
+  if (!origin) {
+    return { headers: baseHeaders, originAllowed: true };
+  }
+  const explicitlyAllowed = allowedOrigins
+    ? allowedOrigins.includes(origin)
+    : isLoopbackOrigin(origin);
+  if (!explicitlyAllowed) {
+    return { headers: baseHeaders, originAllowed: false };
+  }
+  return {
+    headers: {
+      ...baseHeaders,
+      'access-control-allow-origin': origin,
+      vary: 'Origin',
+    },
+    originAllowed: true,
+  };
+}
 
 function contentTypeForPath(filePath: string): string {
   switch (extname(filePath).toLowerCase()) {
@@ -58,7 +105,12 @@ function contentTypeForPath(filePath: string): string {
   }
 }
 
-function tryServeStaticAsset(res: ServerResponse, webDistDir: string, urlPath: string): boolean {
+function tryServeStaticAsset(
+  res: ServerResponse,
+  corsHeaders: Record<string, string>,
+  webDistDir: string,
+  urlPath: string,
+): boolean {
   const indexPath = resolve(webDistDir, 'index.html');
   if (!existsSync(indexPath)) {
     return false;
@@ -75,7 +127,7 @@ function tryServeStaticAsset(res: ServerResponse, webDistDir: string, urlPath: s
   }
 
   res.writeHead(200, {
-    ...CORS_HEADERS,
+    ...corsHeaders,
     'content-type': contentTypeForPath(resolvedPath),
   });
   res.end(readFileSync(resolvedPath));
@@ -92,71 +144,222 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
   return JSON.parse(raw) as Record<string, unknown>;
 }
 
-function sendJson(res: ServerResponse, statusCode: number, payload: unknown): void {
+function sendJson(
+  res: ServerResponse,
+  corsHeaders: Record<string, string>,
+  statusCode: number,
+  payload: unknown,
+): void {
   res.writeHead(statusCode, {
-    ...CORS_HEADERS,
+    ...corsHeaders,
     'content-type': 'application/json; charset=utf-8',
   });
   res.end(JSON.stringify(payload));
 }
 
+function isAuthorizedDashboardRole(claims: VerifiedSessionClaims): boolean {
+  return claims.roles.some((r) => r.startsWith('credit-guard:'));
+}
+
 /**
- * Creates a runnable authenticated HTTP server for the Credit Guard operator dashboard.
- * Never exposes Step Functions callback tokens and forwards `/v1/approvals` requests
- * with verified `Authorization` headers to `approvalHandler`.
+ * Creates a runnable, session-isolated, authenticated HTTP server for the Credit Guard
+ * operator dashboard. Never exposes Step Functions callback tokens, rejects unauthenticated
+ * reads and mutations, restricts CORS origins, and isolates state per authenticated user/account.
  */
 export function createDashboardHttpServer(options: DashboardServerOptions): {
   readonly server: Server;
   readonly getState: () => DashboardState;
+  readonly getStateForActor: (actorId: string) => DashboardState | null;
 } {
-  let state = options.initialState;
   const webDistDir = options.webDistDir ?? DEFAULT_WEB_DIST_DIR;
+  const serviceClock = options.serviceClock ?? (() => new Date().toISOString());
+  const sessionStates = new Map<string, DashboardState>();
+  const revokedTokenIds = new Set<string>();
+
+  const scopeKeyForClaims = (claims: VerifiedSessionClaims): string =>
+    `${claims.accountAlias}::${claims.subjectId}`;
+
+  const authenticateRequest = (
+    req: IncomingMessage,
+  ):
+    | { readonly ok: true; readonly claims: VerifiedSessionClaims; readonly scopeKey: string; readonly mfaAssured: boolean }
+    | { readonly ok: false; readonly status: number; readonly error: string } => {
+    const authHeader = req.headers['authorization'];
+    if (typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) {
+      return { ok: false, status: 401, error: 'AuthenticationRequired' };
+    }
+    let claims: VerifiedSessionClaims;
+    try {
+      claims = verifyInboundIdentityClaims({
+        event: {
+          authorizationHeader: authHeader,
+          headers: { authorization: authHeader },
+        },
+        authConfig: options.authConfig,
+        expectedAccountAlias: options.expectedAccountAlias,
+        expectedAwsAccountId: options.expectedAwsAccountId,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        status: 401,
+        error: err instanceof Error ? err.message : 'InvalidBearerToken',
+      };
+    }
+
+    const nowMs = Date.parse(serviceClock());
+    if (nowMs < Date.parse(claims.authTimeUtc) || nowMs >= Date.parse(claims.expiresAtUtc)) {
+      return { ok: false, status: 401, error: 'SessionExpired' };
+    }
+    if (claims.tokenId && revokedTokenIds.has(claims.tokenId)) {
+      return { ok: false, status: 401, error: 'SessionRevoked' };
+    }
+    if (
+      claims.accountAlias !== options.expectedAccountAlias ||
+      claims.expectedAwsAccountId !== options.expectedAwsAccountId
+    ) {
+      return { ok: false, status: 403, error: 'AccountScopeDenied' };
+    }
+    const mfaAssured =
+      claims.amr.includes('mfa') || claims.amr.includes('hwk') || claims.amr.includes('otp');
+    if (!mfaAssured) {
+      return { ok: false, status: 401, error: 'MfaRequired' };
+    }
+    if (!isAuthorizedDashboardRole(claims)) {
+      return { ok: false, status: 403, error: 'InsufficientRole' };
+    }
+    return {
+      ok: true,
+      claims,
+      scopeKey: scopeKeyForClaims(claims),
+      mfaAssured,
+    };
+  };
+
+  const getOrInitUserState = async (
+    claims: VerifiedSessionClaims,
+    mfaAssured: boolean,
+  ): Promise<DashboardState> => {
+    const scopeKey = scopeKeyForClaims(claims);
+    let userState = sessionStates.get(scopeKey);
+    if (!userState) {
+      userState = structuredClone(options.initialState);
+      if (options.settingsPersistence) {
+        const saved = await options.settingsPersistence.loadOnboarding(scopeKey);
+        if (saved) {
+          userState = updateOnboardingProfile(userState, saved);
+          const nextForecast =
+            userState.onboarding.accountMode === 'paid'
+              ? (userState.paidForecast ?? userState.forecast)
+              : (userState.freeForecast ?? userState.forecast);
+          userState = { ...userState, forecast: nextForecast };
+        }
+      }
+    }
+    userState = signInOperatorSession(userState, {
+      actorId: claims.subjectId,
+      issuer: claims.issuer,
+      audience: options.authConfig.expectedAudience,
+      mfaAssured,
+      roles: claims.roles,
+      expiresAtUtc: claims.expiresAtUtc,
+    });
+    sessionStates.set(scopeKey, userState);
+    return userState;
+  };
 
   const server = createServer(async (req, res) => {
     const urlPath = (req.url ?? '/').split('?')[0] ?? '/';
     const method = (req.method ?? 'GET').toUpperCase();
+    const cors = resolveCorsHeaders(req, options.allowedOrigins);
+
+    if (!cors.originAllowed) {
+      sendJson(res, cors.headers, 403, { error: 'OriginNotAllowed' });
+      return;
+    }
 
     if (method === 'OPTIONS') {
-      res.writeHead(204, CORS_HEADERS);
+      res.writeHead(204, cors.headers);
       res.end();
       return;
     }
 
     try {
       if (method === 'GET' && urlPath === '/') {
-        if (tryServeStaticAsset(res, webDistDir, '/')) {
+        if (tryServeStaticAsset(res, cors.headers, webDistDir, '/')) {
           return;
         }
         res.writeHead(200, {
-          ...CORS_HEADERS,
+          ...cors.headers,
           'content-type': 'text/html; charset=utf-8',
         });
-        res.end(renderDashboardHtml(state));
+        // Render only unauthenticated shell metadata on GET /; never leak incident/funding data
+        res.end(
+          renderDashboardHtml({
+            ...options.initialState,
+            incident: null,
+            evidence: [],
+            proposal: null,
+            forecast: null,
+            freeForecast: null,
+            paidForecast: null,
+            notifications: [],
+            protectedWorkloads: [],
+            revisions: [],
+            auditHistory: [],
+          }),
+        );
         return;
       }
 
       if (method === 'GET' && urlPath.startsWith('/assets/')) {
-        if (tryServeStaticAsset(res, webDistDir, urlPath)) {
+        if (tryServeStaticAsset(res, cors.headers, webDistDir, urlPath)) {
           return;
         }
-        sendJson(res, 404, { error: 'AssetNotFound' });
+        sendJson(res, cors.headers, 404, { error: 'AssetNotFound' });
+        return;
+      }
+
+      if (method === 'GET' && urlPath === '/api/public-config') {
+        sendJson(res, cors.headers, 200, {
+          issuer: options.authConfig.expectedIssuer,
+          audience: options.authConfig.expectedAudience,
+          accountAlias: options.expectedAccountAlias,
+          region: options.initialState.onboarding.region,
+          provenance: options.initialState.provenance,
+          simulatorLoopbackOnly: options.simulatorLoopbackOnly ?? true,
+        });
         return;
       }
 
       if (method === 'GET' && (urlPath === '/api/state' || urlPath === '/api/dashboard-state')) {
-        sendJson(res, 200, state);
+        const auth = authenticateRequest(req);
+        if (!auth.ok) {
+          sendJson(res, cors.headers, auth.status, { error: auth.error });
+          return;
+        }
+        const userState = await getOrInitUserState(auth.claims, auth.mfaAssured);
+        sendJson(res, cors.headers, 200, userState);
         return;
       }
 
       if (method === 'POST' && urlPath === '/api/onboarding') {
+        const auth = authenticateRequest(req);
+        if (!auth.ok) {
+          sendJson(res, cors.headers, auth.status, { error: auth.error });
+          return;
+        }
+        const currentUserState = await getOrInitUserState(auth.claims, auth.mfaAssured);
         const body = await readJsonBody(req);
-        const updatedOnboarding = updateOnboardingProfile(state, {
+        const updatedOnboarding = updateOnboardingProfile(currentUserState, {
           ...(body['accountMode'] === 'free' || body['accountMode'] === 'paid'
             ? { accountMode: body['accountMode'] }
             : {}),
           ...(typeof body['monthlyBudgetUsd'] === 'number'
             ? { monthlyBudgetUsd: Math.max(0, body['monthlyBudgetUsd']) }
-            : {}),
+            : body['monthlyBudgetUsd'] === null
+              ? { monthlyBudgetUsd: null }
+              : {}),
           ...(body['protectionStatus'] === 'opted-in' ||
           body['protectionStatus'] === 'protected' ||
           body['protectionStatus'] === 'unmanaged'
@@ -171,48 +374,45 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
         });
         const nextForecast =
           updatedOnboarding.onboarding.accountMode === 'paid'
-            ? (state.paidForecast ?? state.forecast)
-            : (state.freeForecast ?? state.forecast);
-        state = {
+            ? (currentUserState.paidForecast ?? currentUserState.forecast)
+            : (currentUserState.freeForecast ?? currentUserState.forecast);
+        const savedState: DashboardState = {
           ...updatedOnboarding,
           forecast: nextForecast,
         };
-        sendJson(res, 200, state.onboarding);
+        sessionStates.set(auth.scopeKey, savedState);
+        if (options.settingsPersistence) {
+          await options.settingsPersistence.saveOnboarding(auth.scopeKey, savedState.onboarding);
+        }
+        sendJson(res, cors.headers, 200, savedState.onboarding);
         return;
       }
 
       if (method === 'POST' && urlPath === '/api/session') {
-        const authHeader = req.headers['authorization'];
-        const claims = verifyInboundIdentityClaims({
-          event: {
-            authorizationHeader: typeof authHeader === 'string' ? authHeader : undefined,
-            headers: {
-              authorization: typeof authHeader === 'string' ? authHeader : undefined,
-            },
-          },
-          authConfig: options.authConfig,
-          expectedAccountAlias: options.expectedAccountAlias,
-          expectedAwsAccountId: options.expectedAwsAccountId,
-        });
-        const mfaAssured =
-          claims.amr.includes('mfa') || claims.amr.includes('hwk') || claims.amr.includes('otp');
-        state = signInOperatorSession(state, {
-          actorId: claims.subjectId,
-          issuer: claims.issuer,
-          audience: options.authConfig.expectedAudience,
-          mfaAssured,
-          roles: claims.roles,
-          expiresAtUtc: claims.expiresAtUtc,
-        });
-        sendJson(res, 200, state.session);
+        const auth = authenticateRequest(req);
+        if (!auth.ok) {
+          sendJson(res, cors.headers, auth.status, { error: auth.error });
+          return;
+        }
+        const userState = await getOrInitUserState(auth.claims, auth.mfaAssured);
+        sendJson(res, cors.headers, 200, userState.session);
         return;
       }
 
       if (method === 'POST' && urlPath === '/api/session/sign-out') {
-        state = {
-          ...state,
+        const auth = authenticateRequest(req);
+        if (!auth.ok) {
+          sendJson(res, cors.headers, auth.status, { error: auth.error });
+          return;
+        }
+        if (auth.claims.tokenId) {
+          revokedTokenIds.add(auth.claims.tokenId);
+        }
+        const current = await getOrInitUserState(auth.claims, auth.mfaAssured);
+        const signedOut: DashboardState = {
+          ...current,
           session: {
-            ...state.session,
+            ...current.session,
             signedIn: false,
             actorId: null,
             mfaAssured: false,
@@ -220,11 +420,17 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
             expiresAtUtc: null,
           },
         };
-        sendJson(res, 200, state.session);
+        sessionStates.set(auth.scopeKey, signedOut);
+        sendJson(res, cors.headers, 200, signedOut.session);
         return;
       }
 
       if (method === 'POST' && urlPath === '/v1/approvals') {
+        const auth = authenticateRequest(req);
+        if (!auth.ok) {
+          sendJson(res, cors.headers, auth.status, { error: auth.error });
+          return;
+        }
         const rawChunks: Buffer[] = [];
         for await (const chunk of req) {
           rawChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
@@ -245,15 +451,17 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
           },
         });
         if (options.onApprovalResult) {
-          state = await options.onApprovalResult({ state, rawBody, result });
+          const userState = await getOrInitUserState(auth.claims, auth.mfaAssured);
+          const nextState = await options.onApprovalResult({ state: userState, rawBody, result });
+          sessionStates.set(auth.scopeKey, nextState);
         }
-        sendJson(res, 200, result);
+        sendJson(res, cors.headers, 200, result);
         return;
       }
 
-      sendJson(res, 404, { error: 'NotFound' });
+      sendJson(res, cors.headers, 404, { error: 'NotFound' });
     } catch (err) {
-      sendJson(res, 401, {
+      sendJson(res, cors.headers, 401, {
         error: err instanceof Error ? err.message : 'Request rejected',
       });
     }
@@ -261,6 +469,9 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
 
   return {
     server,
-    getState: () => state,
+    // Read-only base snapshot so no caller can accidentally observe another operator's session state
+    getState: () => options.initialState,
+    getStateForActor: (actorId: string) =>
+      sessionStates.get(`${options.expectedAccountAlias}::${actorId}`) ?? null,
   };
 }

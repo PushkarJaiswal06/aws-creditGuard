@@ -174,6 +174,7 @@ export async function collectLiveFollowUpTelemetry(params: {
   readonly windowStartUtc: string;
   readonly windowEndUtc: string;
   readonly serviceClock: () => string;
+  readonly persistTelemetrySample?: boolean;
 }): Promise<LiveTelemetryCollectionResult> {
   const cfg = ProductionTelemetryConfigSchema.parse(params.config);
   const nowUtc = parseWithBoundary('nowUtc', UtcTimestampSchema, params.serviceClock());
@@ -275,7 +276,9 @@ export async function collectLiveFollowUpTelemetry(params: {
         hourlyBurnUsd,
         requestsPerMinute: (totalRequests * 60) / intervalSeconds,
       });
-      await params.store.putLiveTelemetrySample(telemetrySample);
+      if (params.persistTelemetrySample !== false) {
+        await params.store.putLiveTelemetrySample(telemetrySample);
+      }
     }
   } catch (err) {
     warnings.push(

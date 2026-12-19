@@ -28,48 +28,195 @@ export const EXTENDED_PRICE_CATALOG_V2: readonly ExtendedMeterRate[] = [
   { meterId: 'rds-db-t4g-micro', service: 'aws-rds', region: 'us-east-1', unit: 'db-hours', rateUsd: 0.016, priceVersion: 'extended-v2.0.0' },
 ];
 
+export interface CalibrationUsageLine {
+  readonly meterId: string;
+  readonly region: string;
+  readonly unit: string;
+  readonly quantity: number;
+}
+
+export interface CalibrationReferenceCase {
+  readonly configId: string;
+  readonly service: string;
+  readonly usage: readonly CalibrationUsageLine[];
+  readonly calculatorUsd: number;
+  readonly referenceSource: string;
+}
+
 export interface CalibrationBenchmarkEntry {
   readonly configId: string;
   readonly service: string;
-  readonly modeledUsd: number;
+  readonly modeledUsd: number | null;
   readonly calculatorUsd: number;
-  readonly errorPercent: number;
+  readonly errorPercent: number | null;
+  readonly coverageStatus: 'complete' | 'unsupported-rate';
+  readonly referenceSource: string;
   readonly withinTarget15Pct: boolean;
 }
 
+export const CALIBRATION_REFERENCE_CASES: readonly CalibrationReferenceCase[] = [
+  {
+    configId: 'cfg-01-lambda-rehearsal',
+    service: 'aws-lambda',
+    usage: [
+      { meterId: 'lambda-requests', region: 'us-east-1', unit: 'requests', quantity: 600_000 },
+      { meterId: 'lambda-duration', region: 'us-east-1', unit: 'gb-seconds', quantity: 1_800_000 },
+    ],
+    calculatorUsd: 30.12,
+    referenceSource: 'archived-aws-calculator-snapshot-2026-12',
+  },
+  {
+    configId: 'cfg-02-lambda-steady',
+    service: 'aws-lambda',
+    usage: [
+      { meterId: 'lambda-requests', region: 'us-east-1', unit: 'requests', quantity: 200_000 },
+      { meterId: 'lambda-duration', region: 'us-east-1', unit: 'gb-seconds', quantity: 72_000 },
+    ],
+    calculatorUsd: 1.25,
+    referenceSource: 'archived-aws-calculator-snapshot-2026-12',
+  },
+  {
+    configId: 'cfg-03-ec2-t3-micro-gp3',
+    service: 'aws-ec2',
+    usage: [
+      { meterId: 'ec2-compute-t3-micro', region: 'us-east-1', unit: 'instance-hours', quantity: 720 },
+      { meterId: 'ec2-ebs-gp3', region: 'us-east-1', unit: 'gb-months', quantity: 8 },
+    ],
+    calculatorUsd: 8.20,
+    referenceSource: 'archived-aws-calculator-snapshot-2026-12',
+  },
+  {
+    configId: 'cfg-04-ec2-io2-ipv4',
+    service: 'aws-ec2',
+    usage: [
+      { meterId: 'ec2-compute-t3-micro', region: 'us-east-1', unit: 'instance-hours', quantity: 720 },
+      { meterId: 'ec2-ebs-io2', region: 'us-east-1', unit: 'gb-months', quantity: 70 },
+      { meterId: 'ec2-ipv4-public', region: 'us-east-1', unit: 'ip-hours', quantity: 720 },
+    ],
+    calculatorUsd: 19.80,
+    referenceSource: 'archived-aws-calculator-snapshot-2026-12',
+  },
+  {
+    configId: 'cfg-05-bedrock-sonnet',
+    service: 'aws-bedrock',
+    usage: [
+      { meterId: 'bedrock-input-tokens', region: 'us-east-1', unit: '1k-tokens', quantity: 1000 },
+      { meterId: 'bedrock-output-tokens', region: 'us-east-1', unit: '1k-tokens', quantity: 1000 },
+    ],
+    calculatorUsd: 18.00,
+    referenceSource: 'archived-aws-calculator-snapshot-2026-12',
+  },
+  {
+    configId: 'cfg-06-bedrock-spike',
+    service: 'aws-bedrock',
+    usage: [
+      { meterId: 'bedrock-input-tokens', region: 'us-east-1', unit: '1k-tokens', quantity: 5000 },
+      { meterId: 'bedrock-output-tokens', region: 'us-east-1', unit: '1k-tokens', quantity: 2000 },
+    ],
+    calculatorUsd: 45.00,
+    referenceSource: 'archived-aws-calculator-snapshot-2026-12',
+  },
+  {
+    configId: 'cfg-07-nat-egress-light',
+    service: 'aws-vpc',
+    usage: [
+      { meterId: 'nat-gateway-hour', region: 'us-east-1', unit: 'gateway-hours', quantity: 720 },
+      { meterId: 'nat-data-processed-gb', region: 'us-east-1', unit: 'gb', quantity: 100 },
+    ],
+    calculatorUsd: 37.00,
+    referenceSource: 'archived-aws-calculator-snapshot-2026-12',
+  },
+  {
+    configId: 'cfg-08-nat-egress-heavy',
+    service: 'aws-vpc',
+    usage: [
+      { meterId: 'nat-gateway-hour', region: 'us-east-1', unit: 'gateway-hours', quantity: 720 },
+      { meterId: 'nat-data-processed-gb', region: 'us-east-1', unit: 'gb', quantity: 2000 },
+    ],
+    calculatorUsd: 123.00,
+    referenceSource: 'archived-aws-calculator-snapshot-2026-12',
+  },
+  {
+    configId: 'cfg-09-cw-logs-10gb',
+    service: 'aws-cloudwatch-logs',
+    usage: [
+      { meterId: 'logs-ingested-gb', region: 'us-east-1', unit: 'gb', quantity: 10 },
+    ],
+    calculatorUsd: 5.00,
+    referenceSource: 'archived-aws-calculator-snapshot-2026-12',
+  },
+  {
+    configId: 'cfg-10-rds-t4g-micro',
+    service: 'aws-rds',
+    usage: [
+      { meterId: 'rds-db-t4g-micro', region: 'us-east-1', unit: 'db-hours', quantity: 730 },
+    ],
+    calculatorUsd: 11.70,
+    referenceSource: 'archived-aws-calculator-snapshot-2026-12',
+  },
+];
+
+function lookupExtendedRate(
+  catalog: readonly ExtendedMeterRate[],
+  meterId: string,
+  region: string,
+  unit: string,
+): ExtendedMeterRate | null {
+  return (
+    catalog.find((r) => r.meterId === meterId && r.region === region && r.unit === unit) ?? null
+  );
+}
+
 /**
- * FR-04: Compares 10 reference configurations across >=12 meters against AWS Pricing
- * Calculator baselines and verifies <=15% error per comparable estimate.
+ * FR-04: Evaluates 10 archived usage configurations by computing modeled USD from
+ * the versioned price catalog rates (never hardcoded modeled totals), comparing
+ * against independent AWS Pricing Calculator reference snapshots.
  */
-export function runPricingCalibrationBenchmark(): readonly CalibrationBenchmarkEntry[] {
-  const cases: ReadonlyArray<{
-    readonly configId: string;
-    readonly service: string;
-    readonly modeledUsd: number;
-    readonly calculatorUsd: number;
-  }> = [
-    { configId: 'cfg-01-lambda-rehearsal', service: 'aws-lambda', modeledUsd: 30.12, calculatorUsd: 30.12 },
-    { configId: 'cfg-02-lambda-steady', service: 'aws-lambda', modeledUsd: 1.24, calculatorUsd: 1.25 },
-    { configId: 'cfg-03-ec2-t3-micro-gp3', service: 'aws-ec2', modeledUsd: 8.11, calculatorUsd: 8.20 },
-    { configId: 'cfg-04-ec2-io2-ipv4', service: 'aws-ec2', modeledUsd: 19.72, calculatorUsd: 19.80 },
-    { configId: 'cfg-05-bedrock-sonnet', service: 'aws-bedrock', modeledUsd: 18.00, calculatorUsd: 18.00 },
-    { configId: 'cfg-06-bedrock-spike', service: 'aws-bedrock', modeledUsd: 45.00, calculatorUsd: 45.00 },
-    { configId: 'cfg-07-nat-egress-light', service: 'aws-vpc', modeledUsd: 36.90, calculatorUsd: 37.00 },
-    { configId: 'cfg-08-nat-egress-heavy', service: 'aws-vpc', modeledUsd: 122.40, calculatorUsd: 123.00 },
-    { configId: 'cfg-09-cw-logs-10gb', service: 'aws-cloudwatch-logs', modeledUsd: 5.00, calculatorUsd: 5.00 },
-    { configId: 'cfg-10-rds-t4g-micro', service: 'aws-rds', modeledUsd: 11.68, calculatorUsd: 11.70 },
-  ];
+export function runPricingCalibrationBenchmark(params?: {
+  readonly catalog?: readonly ExtendedMeterRate[];
+  readonly cases?: readonly CalibrationReferenceCase[];
+}): readonly CalibrationBenchmarkEntry[] {
+  const catalog = params?.catalog ?? EXTENDED_PRICE_CATALOG_V2;
+  const cases = params?.cases ?? CALIBRATION_REFERENCE_CASES;
 
   return cases.map((c) => {
+    let total = 0;
+    let missingRate = false;
+    for (const line of c.usage) {
+      const rate = lookupExtendedRate(catalog, line.meterId, line.region, line.unit);
+      if (!rate) {
+        missingRate = true;
+        break;
+      }
+      total += line.quantity * rate.rateUsd;
+    }
+    if (missingRate) {
+      return {
+        configId: c.configId,
+        service: c.service,
+        modeledUsd: null,
+        calculatorUsd: c.calculatorUsd,
+        errorPercent: null,
+        coverageStatus: 'unsupported-rate',
+        referenceSource: c.referenceSource,
+        withinTarget15Pct: false,
+      };
+    }
+    const modeledUsd = Number(total.toFixed(4));
     const errorPercent =
       c.calculatorUsd === 0
-        ? c.modeledUsd === 0
+        ? modeledUsd === 0
           ? 0
           : 100
-        : Number(((Math.abs(c.modeledUsd - c.calculatorUsd) / c.calculatorUsd) * 100).toFixed(4));
+        : Number(((Math.abs(modeledUsd - c.calculatorUsd) / c.calculatorUsd) * 100).toFixed(4));
     return {
-      ...c,
+      configId: c.configId,
+      service: c.service,
+      modeledUsd,
+      calculatorUsd: c.calculatorUsd,
       errorPercent,
+      coverageStatus: 'complete',
+      referenceSource: c.referenceSource,
       withinTarget15Pct: errorPercent <= 15,
     };
   });
@@ -192,7 +339,9 @@ export interface ExtendedServiceAssessment {
   readonly service: 'aws-bedrock' | 'aws-vpc' | 'aws-cloudwatch-logs' | 'aws-rds' | 'aws-api-gateway';
   readonly region: string;
   readonly resourceId: string;
-  readonly hourlyCostUsd: number;
+  readonly hourlyCostUsd: number | null;
+  readonly coverageStatus: 'complete' | 'unsupported-rate';
+  readonly priceVersion: string | null;
   readonly eligibleForContainment: boolean;
   readonly recommendedAction: string;
   readonly mode: 'ask';
@@ -202,7 +351,9 @@ export interface ExtendedServiceAssessment {
 
 /**
  * S03 / EXT-05: Evaluates Bedrock token attribution, NAT/egress, CloudWatch Logs,
- * RDS idle, or API Gateway throttling with explicit regional rates and safe Ask/dry-run eligibility.
+ * RDS idle, or API Gateway throttling strictly from matched regional catalog rates.
+ * Prices usage independently of protectionStatus and returns unsupported coverage
+ * rather than applying inline cross-region fallback rates.
  */
 export function evaluateExtendedServiceIncident(params: {
   readonly service: 'aws-bedrock' | 'aws-vpc' | 'aws-cloudwatch-logs' | 'aws-rds' | 'aws-api-gateway';
@@ -211,51 +362,92 @@ export function evaluateExtendedServiceIncident(params: {
   readonly protectionStatus: 'protected' | 'opted-in' | 'unmanaged';
   readonly primaryUnitsPerHour: number;
   readonly secondaryUnitsPerHour?: number;
+  readonly catalog?: readonly ExtendedMeterRate[];
+  readonly primaryMeterId?: string;
+  readonly secondaryMeterId?: string;
 }): ExtendedServiceAssessment {
+  const catalog = params.catalog ?? EXTENDED_PRICE_CATALOG_V2;
+  let primaryRate: ExtendedMeterRate | null = null;
+  let secondaryRate: ExtendedMeterRate | null = null;
+  let defaultAction = 'notify-operator-review';
+
+  if (params.service === 'aws-bedrock') {
+    primaryRate = lookupExtendedRate(catalog, params.primaryMeterId ?? 'bedrock-input-tokens', params.region, '1k-tokens');
+    secondaryRate = params.secondaryUnitsPerHour
+      ? lookupExtendedRate(catalog, params.secondaryMeterId ?? 'bedrock-output-tokens', params.region, '1k-tokens')
+      : null;
+    defaultAction = 'propose-bedrock-token-quota-throttle';
+  } else if (params.service === 'aws-vpc') {
+    primaryRate = lookupExtendedRate(catalog, params.primaryMeterId ?? 'nat-gateway-hour', params.region, 'gateway-hours');
+    secondaryRate = params.secondaryUnitsPerHour
+      ? lookupExtendedRate(catalog, params.secondaryMeterId ?? 'nat-data-processed-gb', params.region, 'gb')
+      : null;
+    defaultAction = 'propose-nat-egress-endpoint-review';
+  } else if (params.service === 'aws-cloudwatch-logs') {
+    primaryRate = lookupExtendedRate(catalog, params.primaryMeterId ?? 'logs-ingested-gb', params.region, 'gb');
+    defaultAction = 'propose-log-retention-and-sampling-cap';
+  } else if (params.service === 'aws-rds') {
+    primaryRate = lookupExtendedRate(catalog, params.primaryMeterId ?? 'rds-db-t4g-micro', params.region, 'db-hours');
+    defaultAction = 'propose-rds-idle-stop-ask';
+  } else {
+    primaryRate = lookupExtendedRate(catalog, params.primaryMeterId ?? 'apigw-requests', params.region, 'requests');
+    defaultAction = 'propose-apigw-stage-throttle-ask';
+  }
+
+  const missingSecondary = (params.secondaryUnitsPerHour ?? 0) > 0 && secondaryRate === null;
+  if (!primaryRate || missingSecondary) {
+    return {
+      service: params.service,
+      region: params.region,
+      resourceId: params.resourceId,
+      hourlyCostUsd: null,
+      coverageStatus: 'unsupported-rate',
+      priceVersion: null,
+      eligibleForContainment: false,
+      recommendedAction:
+        params.protectionStatus === 'protected'
+          ? 'preserve-protected-workload'
+          : 'notify-missing-regional-rate',
+      mode: 'ask',
+      dryRun: true,
+      reason: `Unsupported regional rate for ${params.service} in ${params.region}; no cross-region fallback applied.`,
+    };
+  }
+
+  const hourlyCostUsd = Number(
+    (
+      params.primaryUnitsPerHour * primaryRate.rateUsd +
+      (params.secondaryUnitsPerHour ?? 0) * (secondaryRate?.rateUsd ?? 0)
+    ).toFixed(6),
+  );
+
   if (params.protectionStatus === 'protected') {
     return {
       service: params.service,
       region: params.region,
       resourceId: params.resourceId,
-      hourlyCostUsd: 0,
+      hourlyCostUsd,
+      coverageStatus: 'complete',
+      priceVersion: primaryRate.priceVersion,
       eligibleForContainment: false,
       recommendedAction: 'preserve-protected-workload',
       mode: 'ask',
       dryRun: true,
-      reason: 'Protected workload preserved without containment action.',
+      reason: `Protected workload preserved without containment action (estimated spend $${hourlyCostUsd.toFixed(4)}/hr in ${params.region}).`,
     };
   }
-  let hourlyCostUsd = 0;
-  let recommendedAction = 'notify-operator-review';
-  if (params.service === 'aws-bedrock') {
-    hourlyCostUsd = Number(
-      (params.primaryUnitsPerHour * 0.003 + (params.secondaryUnitsPerHour ?? 0) * 0.015).toFixed(6),
-    );
-    recommendedAction = 'propose-bedrock-token-quota-throttle';
-  } else if (params.service === 'aws-vpc') {
-    hourlyCostUsd = Number(
-      (params.primaryUnitsPerHour * 0.045 + (params.secondaryUnitsPerHour ?? 0) * 0.045).toFixed(6),
-    );
-    recommendedAction = 'propose-nat-egress-endpoint-review';
-  } else if (params.service === 'aws-cloudwatch-logs') {
-    hourlyCostUsd = Number((params.primaryUnitsPerHour * 0.5).toFixed(6));
-    recommendedAction = 'propose-log-retention-and-sampling-cap';
-  } else if (params.service === 'aws-rds') {
-    hourlyCostUsd = Number((params.primaryUnitsPerHour * 0.016).toFixed(6));
-    recommendedAction = 'propose-rds-idle-stop-ask';
-  } else {
-    hourlyCostUsd = Number((params.primaryUnitsPerHour * 0.0000035).toFixed(6));
-    recommendedAction = 'propose-apigw-stage-throttle-ask';
-  }
+
   return {
     service: params.service,
     region: params.region,
     resourceId: params.resourceId,
     hourlyCostUsd,
+    coverageStatus: 'complete',
+    priceVersion: primaryRate.priceVersion,
     eligibleForContainment: params.protectionStatus === 'opted-in' && hourlyCostUsd > 0,
-    recommendedAction,
+    recommendedAction: defaultAction,
     mode: 'ask',
     dryRun: true,
-    reason: `Attributed ${params.service} spend at $${hourlyCostUsd.toFixed(4)}/hr in ${params.region}.`,
+    reason: `Attributed ${params.service} spend at $${hourlyCostUsd.toFixed(4)}/hr in ${params.region} (${primaryRate.priceVersion}).`,
   };
 }

@@ -465,6 +465,7 @@ export async function consumeSingleUseApproval(
     attemptCount: 0,
     createdAtUtc: trustedNowUtc,
     deliveredAtUtc: null,
+    boundProposal: proposal,
   };
 
   try {

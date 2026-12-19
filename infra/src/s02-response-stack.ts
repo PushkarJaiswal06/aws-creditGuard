@@ -187,6 +187,9 @@ export class CreditGuardS02ResponseStack extends Stack {
         },
       }),
     );
+    const scopedStateMachineArn = `arn:aws:states:${region}:${props.expectedAwsAccountId}:stateMachine:credit-guard-s02-response-${accountAlias}`;
+    const scopedExecutionArnPrefix = `arn:aws:states:${region}:${props.expectedAwsAccountId}:execution:credit-guard-s02-response-${accountAlias}:*`;
+
     this.investigatorRole.addToPolicy(
       new iam.PolicyStatement({
         sid: 'InvestigatorWriteRevisionsWakeLeasesAndAudit',
@@ -195,9 +198,17 @@ export class CreditGuardS02ResponseStack extends Stack {
         resources: [this.responseTable.tableArn],
         conditions: {
           'ForAllValues:StringLike': {
-            'dynamodb:LeadingKeys': ['INCIDENT#*', 'INVESTIGATION#*', 'WAKE#*', 'AUDIT'],
+            'dynamodb:LeadingKeys': ['INCIDENT#*', 'INVESTIGATION#*', 'WAKE#*', 'TELEMETRY#*', 'AUDIT'],
           },
         },
+      }),
+    );
+    this.investigatorRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'InvestigatorStartApprovalWorkflowOnly',
+        effect: iam.Effect.ALLOW,
+        actions: ['states:StartExecution'],
+        resources: [scopedStateMachineArn],
       }),
     );
     if (props.bedrockModelId) {
@@ -254,7 +265,7 @@ export class CreditGuardS02ResponseStack extends Stack {
         resources: [this.responseTable.tableArn],
         conditions: {
           'ForAllValues:StringLike': {
-            'dynamodb:LeadingKeys': ['CONTROL#*', 'INTENT#*', 'ACTOR#*', 'POLICY#*', 'INCIDENT#*'],
+            'dynamodb:LeadingKeys': ['CONTROL#*', 'INTENT#*', 'ACTOR#*', 'POLICY#*', 'PRICE#*', 'FUNDING#*', 'INCIDENT#*'],
           },
         },
       }),
@@ -326,15 +337,23 @@ export class CreditGuardS02ResponseStack extends Stack {
         },
       }),
     );
+    // AWS Step Functions documents SendTaskSuccess and SendTaskFailure as having no
+    // resource type, so IAM requires Resource: '*' in a dedicated callback-only statement.
+    // Execution history reads remain strictly scoped to this workflow's ARNs.
     this.approvalCallbackRole.addToPolicy(
       new iam.PolicyStatement({
         sid: 'SendStepFunctionsTaskCallbacks',
         effect: iam.Effect.ALLOW,
-        actions: ['states:SendTaskSuccess', 'states:SendTaskFailure', 'states:GetExecutionHistory', 'states:DescribeExecution'],
-        resources: [
-          `arn:aws:states:${region}:${props.expectedAwsAccountId}:stateMachine:credit-guard-s02-response-${accountAlias}`,
-          `arn:aws:states:${region}:${props.expectedAwsAccountId}:execution:credit-guard-s02-response-${accountAlias}:*`,
-        ],
+        actions: ['states:SendTaskSuccess', 'states:SendTaskFailure'],
+        resources: ['*'],
+      }),
+    );
+    this.approvalCallbackRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'ReadScopedStepFunctionsExecutionHistory',
+        effect: iam.Effect.ALLOW,
+        actions: ['states:GetExecutionHistory', 'states:DescribeExecution'],
+        resources: [scopedStateMachineArn, scopedExecutionArnPrefix],
       }),
     );
     this.approvalCallbackRole.addToPolicy(
@@ -542,6 +561,7 @@ export class CreditGuardS02ResponseStack extends Stack {
       CREDIT_GUARD_RESPONSE_TABLE: this.responseTable.tableName,
       CREDIT_GUARD_MUTATIONS_ENABLED: 'false',
       CREDIT_GUARD_ALLOWED_MUTATION_ARN: scopedLambdaResourceArn,
+      CREDIT_GUARD_MUTATIONS_ARMED_AT_UTC: '1970-01-01T00:00:00Z',
       CREDIT_GUARD_MUTATIONS_ARMED_UNTIL_UTC: '1970-01-01T00:00:00Z',
     };
 
@@ -657,6 +677,7 @@ export class CreditGuardS02ResponseStack extends Stack {
         CREDIT_GUARD_BEDROCK_ENABLED: props.bedrockModelId ? 'true' : 'false',
         CREDIT_GUARD_TARGET_RESOURCE_ID: `lambda:${targetFunctionName}`,
         CREDIT_GUARD_TARGET_FUNCTION_NAME: targetFunctionName,
+        CREDIT_GUARD_STATE_MACHINE_ARN: scopedStateMachineArn,
         ...(props.bedrockModelId ? { CREDIT_GUARD_BEDROCK_MODEL_ID: props.bedrockModelId } : {}),
       },
     );
@@ -692,6 +713,10 @@ export class CreditGuardS02ResponseStack extends Stack {
       'verifyFollowUpHandler',
       this.readOnlyWorkerRole,
       'Verifies post-cap burn reduction, queue health, and post-undo workload recovery.',
+      15,
+      {
+        CREDIT_GUARD_SQS_BASE_URL: `https://sqs.${region}.amazonaws.com/${props.expectedAwsAccountId}`,
+      },
     );
     this.executeUndoFunction = makeWorkerFn(
       'ExecuteUndoWorker',
@@ -751,6 +776,14 @@ export class CreditGuardS02ResponseStack extends Stack {
         new snsSubscriptions.EmailSubscription(props.operatorEmail),
       );
       this.notificationTopic.grantPublish(this.investigatorRole);
+      this.scheduledInvestigatorFunction.addEnvironment(
+        'CREDIT_GUARD_OPERATOR_TOPIC_ARN',
+        this.notificationTopic.topicArn,
+      );
+      this.scheduledInvestigatorFunction.addEnvironment(
+        'CREDIT_GUARD_APPROVAL_API_URL',
+        this.approvalApi.apiEndpoint,
+      );
       new CfnOutput(this, 'OperatorNotificationTopicArn', {
         value: this.notificationTopic.topicArn,
       });

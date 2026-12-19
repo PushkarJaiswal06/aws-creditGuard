@@ -198,6 +198,43 @@ export class AwsDynamoDbResponseStore implements DynamoDbResponseStore {
     const rows = await this.query('TELEMETRY#' + target({ accountAlias, region, resourceId }), FollowUpTelemetrySampleSchema, 'SAMPLE#');
     return rows.length > 0 ? rows[rows.length - 1]! : null;
   }
+  async getLatestLiveTelemetrySampleBefore(p: {
+    readonly accountAlias: string;
+    readonly region: string;
+    readonly resourceId: string;
+    readonly beforeUtc: string;
+  }) {
+    const rows = await this.query(
+      'TELEMETRY#' + target({ accountAlias: p.accountAlias, region: p.region, resourceId: p.resourceId }),
+      FollowUpTelemetrySampleSchema,
+      'SAMPLE#',
+    );
+    const beforeMs = Date.parse(p.beforeUtc);
+    const eligible = rows
+      .filter((s) => Date.parse(s.windowEndUtc) <= beforeMs)
+      .sort((a, b) => Date.parse(a.windowEndUtc) - Date.parse(b.windowEndUtc));
+    return eligible.length > 0 ? eligible[eligible.length - 1]! : null;
+  }
+  async putPreActionTelemetryBaseline(opKey: string, sample: FollowUpTelemetrySample) {
+    const parsed = FollowUpTelemetrySampleSchema.parse(sample);
+    const scope = target(parsed);
+    try {
+      await this.tx([this.put(key('TELEMETRY#' + scope, 'PRE#' + opKey), parsed, null)]);
+    } catch (err) {
+      if (!(err instanceof ConditionalCheckFailedError)) throw err;
+    }
+  }
+  getPreActionTelemetryBaseline(p: {
+    readonly accountAlias: string;
+    readonly region: string;
+    readonly resourceId: string;
+    readonly operationKey: string;
+  }) {
+    return this.read(
+      key('TELEMETRY#' + target({ accountAlias: p.accountAlias, region: p.region, resourceId: p.resourceId }), 'PRE#' + p.operationKey),
+      FollowUpTelemetrySampleSchema,
+    );
+  }
   async putLiveQueueSample(sample: FollowUpQueueSample) {
     const parsed = FollowUpQueueSampleSchema.parse(sample);
     const scope = target(parsed);
@@ -479,6 +516,33 @@ export class AwsDynamoDbResponseStore implements DynamoDbResponseStore {
   }
   getInvestigationResult(incidentId: string, revision: number) {
     return this.read(key('INVESTIGATION#' + incidentId, 'REV#' + String(revision).padStart(8, '0')), InvestigationResultRecordSchema);
+  }
+  async putExecutionHandoffIfAbsent(record: {
+    readonly incidentId: string;
+    readonly revision: number;
+    readonly executionId: string;
+    readonly proposalDigest: string;
+    readonly executionArn: string;
+    readonly startedAtUtc: string;
+    readonly notificationMessageId?: string | null;
+  }) {
+    await this.tx([
+      this.put(key('WAKE#' + record.incidentId, 'HANDOFF#REV#' + String(record.revision).padStart(8, '0')), record, null),
+    ]);
+  }
+  getExecutionHandoff(incidentId: string, revision: number) {
+    return this.read(
+      key('WAKE#' + incidentId, 'HANDOFF#REV#' + String(revision).padStart(8, '0')),
+      { parse: (v) => v as {
+        readonly incidentId: string;
+        readonly revision: number;
+        readonly executionId: string;
+        readonly proposalDigest: string;
+        readonly executionArn: string;
+        readonly startedAtUtc: string;
+        readonly notificationMessageId?: string | null;
+      } },
+    );
   }
 }
 

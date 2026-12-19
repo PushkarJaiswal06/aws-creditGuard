@@ -3,6 +3,7 @@ import {
   parseWithBoundary,
   StandingPolicySchema,
   UtcTimestampSchema,
+  type DurableAuditEntry,
   type Incident,
   type Proposal,
   type StandingPolicy,
@@ -20,11 +21,50 @@ export interface StandingPolicyOffer {
 }
 
 /**
- * FR-20: Offers a narrow, revocable, expiring standing policy only after >=3 clean
- * approvals on the same scoped workload.
+ * Derives consecutive verified, eligible execute approvals strictly from scoped
+ * durable audit entries. Any failed, held, denied, or conflicting execute/undo
+ * resets the consecutive streak.
+ */
+export function deriveConsecutiveVerifiedApprovals(params: {
+  readonly auditEntries: readonly DurableAuditEntry[];
+  readonly accountAlias: string;
+  readonly region: string;
+  readonly resourceId: string;
+}): number {
+  const scoped = [...params.auditEntries]
+    .filter(
+      (entry) =>
+        entry.accountAlias === params.accountAlias &&
+        entry.region === params.region &&
+        entry.resourceId === params.resourceId,
+    )
+    .sort((a, b) => a.sequence - b.sequence);
+
+  let consecutive = 0;
+  for (const entry of scoped) {
+    if (entry.phase === 'execute') {
+      if (entry.outcome === 'executed-verified' && entry.verificationState === 'verified-applied') {
+        consecutive += 1;
+      } else {
+        consecutive = 0;
+      }
+    } else if (
+      entry.outcome === 'held-ambiguous-write' ||
+      entry.outcome === 'denied-owner-conflict'
+    ) {
+      consecutive = 0;
+    }
+  }
+  return consecutive;
+}
+
+/**
+ * FR-20: Offers a narrow, revocable, expiring standing policy only after >=3
+ * consecutive verified execute outcomes derived from scoped durable audit records.
+ * Never trusts a caller-supplied approval count.
  */
 export function offerStandingPolicyAfterThreeApprovals(params: {
-  readonly cleanApprovalCount: number;
+  readonly auditEntries: readonly DurableAuditEntry[];
   readonly standingPolicyId: string;
   readonly policyVersion: string;
   readonly accountAlias: string;
@@ -34,18 +74,24 @@ export function offerStandingPolicyAfterThreeApprovals(params: {
   readonly maxConcurrencyCap: number;
   readonly expiresAtUtc: string;
 }): StandingPolicyOffer {
-  if (params.cleanApprovalCount < 3) {
+  const cleanApprovalCount = deriveConsecutiveVerifiedApprovals({
+    auditEntries: params.auditEntries,
+    accountAlias: params.accountAlias,
+    region: params.region,
+    resourceId: params.resourceId,
+  });
+  if (cleanApprovalCount < 3) {
     return {
       eligible: false,
-      cleanApprovalCount: params.cleanApprovalCount,
-      reason: `Standing policy requires >=3 clean approvals (observed ${params.cleanApprovalCount}).`,
+      cleanApprovalCount,
+      reason: `Standing policy requires >=3 consecutive verified executions from scoped audit history (observed ${cleanApprovalCount}).`,
       suggestedPolicy: null,
     };
   }
   return {
     eligible: true,
-    cleanApprovalCount: params.cleanApprovalCount,
-    reason: 'Eligible for bounded, revocable standing policy after 3 clean approvals.',
+    cleanApprovalCount,
+    reason: 'Eligible for bounded, revocable standing policy after 3 consecutive verified executions.',
     suggestedPolicy: {
       standingPolicyId: params.standingPolicyId,
       policyVersion: params.policyVersion,
@@ -58,6 +104,39 @@ export function offerStandingPolicyAfterThreeApprovals(params: {
       expiresAtUtc: params.expiresAtUtc,
     },
   };
+}
+
+/**
+ * Loads scoped durable audit entries from the response store and evaluates
+ * standing-policy eligibility without trusting client-supplied counters.
+ */
+export async function evaluateStandingPolicyEligibilityFromStore(params: {
+  readonly store: DynamoDbResponseStore;
+  readonly standingPolicyId: string;
+  readonly policyVersion: string;
+  readonly accountAlias: string;
+  readonly region: string;
+  readonly resourceId: string;
+  readonly minConcurrencyCap: number;
+  readonly maxConcurrencyCap: number;
+  readonly expiresAtUtc: string;
+}): Promise<StandingPolicyOffer> {
+  const auditEntries = await params.store.listAuditEntries({
+    accountAlias: params.accountAlias,
+    region: params.region,
+    resourceId: params.resourceId,
+  });
+  return offerStandingPolicyAfterThreeApprovals({
+    auditEntries,
+    standingPolicyId: params.standingPolicyId,
+    policyVersion: params.policyVersion,
+    accountAlias: params.accountAlias,
+    region: params.region,
+    resourceId: params.resourceId,
+    minConcurrencyCap: params.minConcurrencyCap,
+    maxConcurrencyCap: params.maxConcurrencyCap,
+    expiresAtUtc: params.expiresAtUtc,
+  });
 }
 
 /**
@@ -185,39 +264,50 @@ export async function evaluateTimedOptInBrake(params: {
 export interface IncidentNotificationPayload {
   readonly channel: 'dashboard' | 'email' | 'chat';
   readonly incidentId: string;
+  readonly deduplicationKey: string;
   readonly region: string;
   readonly accountAlias: string;
   readonly status: Incident['status'];
   readonly proposalId: string | null;
   readonly authenticatedActionUrl: string;
-  readonly measuredDeliveryDelayMs: number;
+  readonly publishLatencyMs: number;
+  readonly measuredReceiptDelayMs: number | null;
   readonly summary: string;
 }
 
 /**
  * FR-13 / EXT-06: Produces matching dashboard, email, and chat notifications
  * with authenticated action links (never exposing private Step Functions tokens).
+ * Keeps API publish latency distinct from end-to-end operator receipt delay.
  */
 export function buildAuthenticatedIncidentNotification(params: {
   readonly channel: 'dashboard' | 'email' | 'chat';
   readonly incident: Incident;
   readonly proposal: Proposal | null;
   readonly approvalApiUrl: string;
-  readonly measuredDeliveryDelayMs: number;
+  readonly publishLatencyMs?: number;
+  readonly measuredReceiptDelayMs?: number | null;
+  readonly measuredDeliveryDelayMs?: number;
 }): IncidentNotificationPayload {
   const base = params.approvalApiUrl.replace(/\/$/, '');
   const actionUrl = params.proposal
     ? `${base}/v1/approvals?incidentId=${encodeURIComponent(params.incident.incidentId)}&proposalId=${encodeURIComponent(params.proposal.proposalId)}`
     : `${base}/v1/incidents/${encodeURIComponent(params.incident.incidentId)}`;
+  const deduplicationKey = `${params.incident.incidentId}:${params.incident.status}:${params.proposal?.proposalId ?? 'none'}:${params.channel}`;
   return {
     channel: params.channel,
     incidentId: params.incident.incidentId,
+    deduplicationKey,
     region: params.incident.region,
     accountAlias: params.incident.accountAlias,
     status: params.incident.status,
     proposalId: params.proposal?.proposalId ?? null,
     authenticatedActionUrl: actionUrl,
-    measuredDeliveryDelayMs: Math.max(0, params.measuredDeliveryDelayMs),
+    publishLatencyMs: Math.max(0, params.publishLatencyMs ?? params.measuredDeliveryDelayMs ?? 0),
+    measuredReceiptDelayMs:
+      params.measuredReceiptDelayMs === undefined || params.measuredReceiptDelayMs === null
+        ? null
+        : Math.max(0, params.measuredReceiptDelayMs),
     summary: `[${params.incident.region}] ${params.incident.explanation}`,
   };
 }
@@ -227,12 +317,15 @@ export interface SnsPublishClient {
     readonly topicArn: string;
     readonly subject: string;
     readonly message: string;
+    readonly messageDeduplicationId?: string;
   }): Promise<{ readonly messageId: string }>;
 }
 
 /**
  * Publishes an authenticated incident notification to an SNS email topic and
- * measures actual delivery latency without exposing private callback tokens.
+ * records publish latency separately from operator receipt latency (which stays
+ * null until an email/client receipt timestamp is observed).
+ * Never embeds private Step Functions callback tokens.
  */
 export async function publishIncidentNotificationViaSns(params: {
   readonly snsClient: SnsPublishClient;
@@ -241,7 +334,9 @@ export async function publishIncidentNotificationViaSns(params: {
   readonly proposal: Proposal | null;
   readonly approvalApiUrl: string;
   readonly clockMs?: () => number;
-}): Promise<IncidentNotificationPayload & { readonly messageId: string }> {
+  readonly observedReceiptAtMs?: number | null;
+  readonly sentDeduplicationKeys?: Set<string>;
+}): Promise<IncidentNotificationPayload & { readonly messageId: string; readonly deduplicated: boolean }> {
   const nowMs = params.clockMs ?? (() => Date.now());
   const startMs = nowMs();
   const basePayload = buildAuthenticatedIncidentNotification({
@@ -249,13 +344,25 @@ export async function publishIncidentNotificationViaSns(params: {
     incident: params.incident,
     proposal: params.proposal,
     approvalApiUrl: params.approvalApiUrl,
-    measuredDeliveryDelayMs: 0,
+    publishLatencyMs: 0,
+    measuredReceiptDelayMs: null,
   });
+  if (params.sentDeduplicationKeys?.has(basePayload.deduplicationKey)) {
+    return {
+      ...basePayload,
+      publishLatencyMs: 0,
+      measuredReceiptDelayMs: null,
+      messageId: 'deduped',
+      deduplicated: true,
+    };
+  }
   const res = await params.snsClient.publish({
     topicArn: params.topicArn,
     subject: `Credit Guard [${params.incident.region}] ${params.incident.status}: ${params.incident.resourceId}`,
+    messageDeduplicationId: basePayload.deduplicationKey,
     message: JSON.stringify({
       incidentId: basePayload.incidentId,
+      deduplicationKey: basePayload.deduplicationKey,
       region: basePayload.region,
       status: basePayload.status,
       proposalId: basePayload.proposalId,
@@ -263,10 +370,17 @@ export async function publishIncidentNotificationViaSns(params: {
       summary: basePayload.summary,
     }),
   });
-  const delayMs = Math.max(0, nowMs() - startMs);
+  params.sentDeduplicationKeys?.add(basePayload.deduplicationKey);
+  const publishLatencyMs = Math.max(0, nowMs() - startMs);
+  const measuredReceiptDelayMs =
+    typeof params.observedReceiptAtMs === 'number'
+      ? Math.max(0, params.observedReceiptAtMs - startMs)
+      : null;
   return {
     ...basePayload,
-    measuredDeliveryDelayMs: delayMs,
+    publishLatencyMs,
+    measuredReceiptDelayMs,
     messageId: res.messageId,
+    deduplicated: false,
   };
 }

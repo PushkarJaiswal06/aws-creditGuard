@@ -22,8 +22,9 @@ export interface OnboardingProfile {
   readonly region: string;
   readonly monitoredRegions?: readonly string[];
   readonly accountMode: 'free' | 'paid';
-  readonly monthlyBudgetUsd: number;
-  readonly creditRemainingUsd: number;
+  readonly monthlyBudgetUsd: number | null;
+  readonly creditRemainingUsd: number | null;
+  readonly creditGrantTotalUsd?: number | null;
   readonly creditExpiresAtUtc: string | null;
   readonly protectionStatus: 'opted-in' | 'protected' | 'unmanaged';
   readonly protectedWindowSummary: string;
@@ -75,6 +76,19 @@ export interface EarnedAutonomySummary {
   readonly standingPolicyEligible: boolean;
 }
 
+export type ProposalLifecycleStatus =
+  | 'pending'
+  | 'approval-delivery-pending'
+  | 'approval-dispatched'
+  | 'verified-applied'
+  | 'action-failed'
+  | 'action-held'
+  | 'declined'
+  | 'undo-delivery-pending'
+  | 'undo-dispatched'
+  | 'undo-verified'
+  | 'undo-conflict';
+
 export interface DashboardState {
   readonly provenance: 'aws-live' | 'synthetic-fixture';
   readonly executionId?: string;
@@ -95,7 +109,7 @@ export interface DashboardState {
   readonly earnedAutonomy?: EarnedAutonomySummary;
   readonly evidence: readonly Evidence[];
   readonly proposal: Proposal | null;
-  readonly proposalStatus?: 'pending' | 'approved' | 'declined' | 'undone';
+  readonly proposalStatus?: ProposalLifecycleStatus;
   readonly undoRequest?: UndoRequest | null;
   readonly forecast: Forecast | null;
   readonly freeForecast?: Forecast | null;
@@ -126,12 +140,13 @@ export function createInitialDashboardState(params: {
       region: params.region,
       monitoredRegions: [params.region],
       accountMode: 'free',
-      monthlyBudgetUsd: 100,
-      creditRemainingUsd: 140,
-      creditExpiresAtUtc: '2027-03-14T18:55:57Z',
+      monthlyBudgetUsd: null,
+      creditRemainingUsd: null,
+      creditGrantTotalUsd: null,
+      creditExpiresAtUtc: null,
       protectionStatus: 'opted-in',
-      protectedWindowSummary: 'Livestream protected 18:00Z–21:00Z daily',
-      notificationContact: 'ops-oncall@example.invalid',
+      protectedWindowSummary: 'No protected windows configured',
+      notificationContact: '',
       mutationsEnabled: false,
     },
     incident: null,
@@ -237,7 +252,7 @@ export function renderDashboardHtml(state: DashboardState): string {
     ? state.forecast.accountMode === 'free'
       ? `Free runway bounded by ${state.forecast.freeRunway?.effectiveRunwayEndUtc ?? state.onboarding.creditExpiresAtUtc ?? 'unknown'}`
       : `Paid exposure net cash $${state.forecast.paidExposure?.projectedNetCashExposureUsd.displayUsd ?? '0.00'}`
-    : `${modeLabel} · Credit $${state.onboarding.creditRemainingUsd.toFixed(2)} (expires ${state.onboarding.creditExpiresAtUtc ?? 'N/A'})`;
+    : `${modeLabel} · Credit ${state.onboarding.creditRemainingUsd !== null ? `$${state.onboarding.creditRemainingUsd.toFixed(2)}` : 'unknown'} (expires ${state.onboarding.creditExpiresAtUtc ?? 'unknown'})`;
 
   const evidenceRows = state.evidence
     .map(
@@ -336,7 +351,7 @@ export function renderDashboardHtml(state: DashboardState): string {
           <option value="paid" ${state.onboarding.accountMode === 'paid' ? 'selected' : ''}>Paid Plan (Monthly Budget)</option>
         </select>
         <label for="monthly-budget">Monthly Budget (USD)</label>
-        <input id="monthly-budget" name="monthlyBudgetUsd" type="number" min="0" step="1" value="${escapeHtml(String(state.onboarding.monthlyBudgetUsd))}" />
+        <input id="monthly-budget" name="monthlyBudgetUsd" type="number" min="0" step="1" value="${escapeHtml(state.onboarding.monthlyBudgetUsd !== null ? String(state.onboarding.monthlyBudgetUsd) : '')}" />
         <label for="protection-status">Workload Protection Status</label>
         <select id="protection-status" name="protectionStatus">
           <option value="opted-in" ${state.onboarding.protectionStatus === 'opted-in' ? 'selected' : ''}>Opted-In (Ask Before Cap)</option>

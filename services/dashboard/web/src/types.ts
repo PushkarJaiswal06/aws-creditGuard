@@ -13,8 +13,9 @@ export interface OnboardingProfile {
   readonly region: string;
   readonly monitoredRegions?: readonly string[];
   readonly accountMode: 'free' | 'paid';
-  readonly monthlyBudgetUsd: number;
-  readonly creditRemainingUsd: number;
+  readonly monthlyBudgetUsd: number | null;
+  readonly creditRemainingUsd: number | null;
+  readonly creditGrantTotalUsd?: number | null;
   readonly creditExpiresAtUtc: string | null;
   readonly protectionStatus: 'opted-in' | 'protected' | 'unmanaged';
   readonly protectedWindowSummary: string;
@@ -233,7 +234,18 @@ export interface DashboardState {
   };
   readonly evidence: readonly EvidenceItem[];
   readonly proposal: ProposalView | null;
-  readonly proposalStatus?: 'pending' | 'approved' | 'declined' | 'undone';
+  readonly proposalStatus?:
+    | 'pending'
+    | 'approval-delivery-pending'
+    | 'approval-dispatched'
+    | 'verified-applied'
+    | 'action-failed'
+    | 'action-held'
+    | 'declined'
+    | 'undo-delivery-pending'
+    | 'undo-dispatched'
+    | 'undo-verified'
+    | 'undo-conflict';
   readonly undoRequest?: Record<string, unknown> | null;
   readonly forecast: ForecastView | null;
   readonly notifications: readonly DashboardNotification[];

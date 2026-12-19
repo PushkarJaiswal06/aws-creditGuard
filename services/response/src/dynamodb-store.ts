@@ -119,6 +119,22 @@ export interface DynamoDbResponseStore {
     region: string,
     resourceId: string,
   ): Promise<FollowUpTelemetrySample | null>;
+  getLatestLiveTelemetrySampleBefore?(params: {
+    readonly accountAlias: string;
+    readonly region: string;
+    readonly resourceId: string;
+    readonly beforeUtc: string;
+  }): Promise<FollowUpTelemetrySample | null>;
+  putPreActionTelemetryBaseline?(
+    operationKey: string,
+    sample: FollowUpTelemetrySample,
+  ): Promise<void>;
+  getPreActionTelemetryBaseline?(params: {
+    readonly accountAlias: string;
+    readonly region: string;
+    readonly resourceId: string;
+    readonly operationKey: string;
+  }): Promise<FollowUpTelemetrySample | null>;
   putLiveQueueSample(sample: FollowUpQueueSample): Promise<void>;
   getRecentLiveQueueSamples(
     accountAlias: string,
@@ -275,6 +291,28 @@ export interface DynamoDbResponseStore {
     incidentId: string,
     revision: number,
   ): Promise<InvestigationResultRecord | null>;
+
+  putExecutionHandoffIfAbsent?(record: {
+    readonly incidentId: string;
+    readonly revision: number;
+    readonly executionId: string;
+    readonly proposalDigest: string;
+    readonly executionArn: string;
+    readonly startedAtUtc: string;
+    readonly notificationMessageId?: string | null;
+  }): Promise<void>;
+  getExecutionHandoff?(
+    incidentId: string,
+    revision: number,
+  ): Promise<{
+    readonly incidentId: string;
+    readonly revision: number;
+    readonly executionId: string;
+    readonly proposalDigest: string;
+    readonly executionArn: string;
+    readonly startedAtUtc: string;
+    readonly notificationMessageId?: string | null;
+  } | null>;
 }
 
 /**
@@ -295,6 +333,16 @@ export class InMemoryDynamoDbResponseStore implements DynamoDbResponseStore {
   private readonly fundingSnapshots = new Map<string, Funding>();
   private readonly investigationResults = new Map<string, InvestigationResultRecord>();
   private readonly liveTelemetryHistory = new Map<string, FollowUpTelemetrySample[]>();
+  private readonly preActionTelemetryBaselines = new Map<string, FollowUpTelemetrySample>();
+  private readonly executionHandoffs = new Map<string, {
+    readonly incidentId: string;
+    readonly revision: number;
+    readonly executionId: string;
+    readonly proposalDigest: string;
+    readonly executionArn: string;
+    readonly startedAtUtc: string;
+    readonly notificationMessageId?: string | null;
+  }>();
   private readonly liveQueueHistory = new Map<string, FollowUpQueueSample[]>();
 
   private readonly approvals = new Map<string, DurableApprovalRecord>();
@@ -475,6 +523,58 @@ export class InMemoryDynamoDbResponseStore implements DynamoDbResponseStore {
     const key = buildTargetKey({ accountAlias, region, service: 'aws-lambda', resourceId });
     const list = this.liveTelemetryHistory.get(key);
     return list && list.length > 0 ? list[list.length - 1]! : null;
+  }
+
+  public async getLatestLiveTelemetrySampleBefore(params: {
+    readonly accountAlias: string;
+    readonly region: string;
+    readonly resourceId: string;
+    readonly beforeUtc: string;
+  }): Promise<FollowUpTelemetrySample | null> {
+    const key = buildTargetKey({
+      accountAlias: params.accountAlias,
+      region: params.region,
+      service: 'aws-lambda',
+      resourceId: params.resourceId,
+    });
+    const beforeMs = Date.parse(params.beforeUtc);
+    const list = (this.liveTelemetryHistory.get(key) ?? []).filter(
+      (s) => Date.parse(s.windowEndUtc) <= beforeMs,
+    );
+    list.sort((a, b) => Date.parse(a.windowEndUtc) - Date.parse(b.windowEndUtc));
+    return list.length > 0 ? list[list.length - 1]! : null;
+  }
+
+  public async putPreActionTelemetryBaseline(
+    operationKey: string,
+    sample: FollowUpTelemetrySample,
+  ): Promise<void> {
+    const parsed = FollowUpTelemetrySampleSchema.parse(sample);
+    const targetKey = buildTargetKey({
+      accountAlias: parsed.accountAlias,
+      region: parsed.region,
+      service: 'aws-lambda',
+      resourceId: parsed.resourceId,
+    });
+    const mapKey = `${targetKey}::${operationKey}`;
+    if (!this.preActionTelemetryBaselines.has(mapKey)) {
+      this.preActionTelemetryBaselines.set(mapKey, parsed);
+    }
+  }
+
+  public async getPreActionTelemetryBaseline(params: {
+    readonly accountAlias: string;
+    readonly region: string;
+    readonly resourceId: string;
+    readonly operationKey: string;
+  }): Promise<FollowUpTelemetrySample | null> {
+    const targetKey = buildTargetKey({
+      accountAlias: params.accountAlias,
+      region: params.region,
+      service: 'aws-lambda',
+      resourceId: params.resourceId,
+    });
+    return this.preActionTelemetryBaselines.get(`${targetKey}::${params.operationKey}`) ?? null;
   }
 
   public async putLiveQueueSample(sample: FollowUpQueueSample): Promise<void> {
@@ -1203,6 +1303,29 @@ export class InMemoryDynamoDbResponseStore implements DynamoDbResponseStore {
     revision: number,
   ): Promise<InvestigationResultRecord | null> {
     return this.investigationResults.get(`${incidentId}::${revision}`) ?? null;
+  }
+
+  public async putExecutionHandoffIfAbsent(record: {
+    readonly incidentId: string;
+    readonly revision: number;
+    readonly executionId: string;
+    readonly proposalDigest: string;
+    readonly executionArn: string;
+    readonly startedAtUtc: string;
+    readonly notificationMessageId?: string | null;
+  }): Promise<void> {
+    const mapKey = `${record.incidentId}::${record.revision}`;
+    if (this.executionHandoffs.has(mapKey)) {
+      throw new ConditionalCheckFailedError(
+        'putExecutionHandoffIfAbsent',
+        `Execution handoff for ${record.incidentId} r${record.revision} already exists`,
+      );
+    }
+    this.executionHandoffs.set(mapKey, record);
+  }
+
+  public async getExecutionHandoff(incidentId: string, revision: number) {
+    return this.executionHandoffs.get(`${incidentId}::${revision}`) ?? null;
   }
 
   /**

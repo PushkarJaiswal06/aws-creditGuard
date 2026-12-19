@@ -5,14 +5,21 @@ import type { OnboardingProfile } from '../types';
 interface GuardrailsDrawerProps {
   readonly open: boolean;
   readonly onboarding: OnboardingProfile;
+  readonly bearerToken: string;
   readonly onClose: () => void;
   readonly onSaved: () => void;
 }
 
-export function GuardrailsDrawer({ open, onboarding, onClose, onSaved }: GuardrailsDrawerProps) {
+export function GuardrailsDrawer({
+  open,
+  onboarding,
+  bearerToken,
+  onClose,
+  onSaved,
+}: GuardrailsDrawerProps) {
   const [accountMode, setAccountMode] = useState<'free' | 'paid'>(onboarding.accountMode);
   const [monthlyBudgetUsd, setMonthlyBudgetUsd] = useState<string>(
-    String(onboarding.monthlyBudgetUsd),
+    onboarding.monthlyBudgetUsd !== null ? String(onboarding.monthlyBudgetUsd) : '',
   );
   const [protectionStatus, setProtectionStatus] = useState<'opted-in' | 'protected' | 'unmanaged'>(
     onboarding.protectionStatus,
@@ -28,7 +35,9 @@ export function GuardrailsDrawer({ open, onboarding, onClose, onSaved }: Guardra
 
   useEffect(() => {
     setAccountMode(onboarding.accountMode);
-    setMonthlyBudgetUsd(String(onboarding.monthlyBudgetUsd));
+    setMonthlyBudgetUsd(
+      onboarding.monthlyBudgetUsd !== null ? String(onboarding.monthlyBudgetUsd) : '',
+    );
     setProtectionStatus(onboarding.protectionStatus);
     setMonitoredRegions((onboarding.monitoredRegions ?? [onboarding.region]).join(', '));
     setNotificationContact(onboarding.notificationContact ?? '');
@@ -43,10 +52,13 @@ export function GuardrailsDrawer({ open, onboarding, onClose, onSaved }: Guardra
     try {
       const res = await fetch('/api/onboarding', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${bearerToken}`,
+        },
         body: JSON.stringify({
           accountMode,
-          monthlyBudgetUsd: Number(monthlyBudgetUsd || 0),
+          monthlyBudgetUsd: monthlyBudgetUsd.trim() === '' ? null : Number(monthlyBudgetUsd),
           protectionStatus,
           monitoredRegions: monitoredRegions
             .split(',')

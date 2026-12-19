@@ -151,6 +151,8 @@ export const ApprovalOutboxRecordSchema = z
     deliveredAtUtc: UtcTimestampSchema.nullable(),
     dispatchClaimedAtUtc: UtcTimestampSchema.nullable().optional(),
     lastError: z.string().min(1).nullable().optional(),
+    boundProposal: ProposalSchema.optional(),
+    boundUndoRequest: z.lazy(() => UndoRequestSchema).optional(),
   })
   .strict();
 

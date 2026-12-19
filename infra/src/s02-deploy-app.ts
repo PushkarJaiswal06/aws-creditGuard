@@ -21,6 +21,7 @@ export function buildS02DeployApp(overrides?: {
   readonly region?: string;
   readonly targetFunctionName?: string;
   readonly bedrockModelId?: string;
+  readonly operatorEmail?: string;
 }): App {
   const app = new App({ analyticsReporting: false });
   const accountAlias =
@@ -46,6 +47,10 @@ export function buildS02DeployApp(overrides?: {
     overrides?.bedrockModelId ??
     (app.node.tryGetContext('bedrockModelId') as string | undefined) ??
     process.env['CREDIT_GUARD_BEDROCK_MODEL_ID'];
+  const operatorEmail =
+    overrides?.operatorEmail ??
+    (app.node.tryGetContext('operatorEmail') as string | undefined) ??
+    process.env['CREDIT_GUARD_OPERATOR_EMAIL'];
 
   new CreditGuardS02ResponseStack(app, `CreditGuardS02ResponseStack-${accountAlias}`, {
     accountAlias,
@@ -53,6 +58,7 @@ export function buildS02DeployApp(overrides?: {
     region,
     targetFunctionName,
     ...(bedrockModelId ? { bedrockModelId } : {}),
+    ...(operatorEmail ? { operatorEmail } : {}),
   });
   return app;
 }

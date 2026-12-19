@@ -51,7 +51,7 @@ export function IncidentWorkspace({
     state.session.signedIn &&
     state.session.mfaAssured &&
     Boolean(bearerToken) &&
-    proposalStatus === 'approved' &&
+    proposalStatus === 'verified-applied' &&
     Boolean(state.undoRequest);
 
   async function sendDecision(action: 'approve' | 'decline' | 'undo') {
@@ -161,14 +161,49 @@ export function IncidentWorkspace({
                     Ask Mode · Dry-Run {proposal.dryRun ? 'Enabled' : 'Verified'}
                   </span>
                 )}
-                {proposalStatus === 'approved' && (
-                  <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-700">
-                    Approved · Undo Ready
+                {proposalStatus === 'approval-delivery-pending' && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-xs font-semibold text-amber-800">
+                    Approval Recorded · Callback Delivery Pending
                   </span>
                 )}
-                {proposalStatus === 'undone' && (
+                {proposalStatus === 'approval-dispatched' && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 text-xs font-semibold text-sky-800">
+                    Approval Dispatched · Execution Verification Pending
+                  </span>
+                )}
+                {proposalStatus === 'verified-applied' && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-700">
+                    Cap Verified via Read-Back · Undo Ready
+                  </span>
+                )}
+                {proposalStatus === 'action-failed' && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-red-200 bg-red-50 px-2.5 py-0.5 text-xs font-semibold text-red-700">
+                    Action Failed · Target Unchanged
+                  </span>
+                )}
+                {proposalStatus === 'action-held' && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-red-200 bg-red-50 px-2.5 py-0.5 text-xs font-semibold text-red-700">
+                    Action Held · Review Required
+                  </span>
+                )}
+                {proposalStatus === 'undo-delivery-pending' && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-xs font-semibold text-amber-800">
+                    Undo Recorded · Callback Delivery Pending
+                  </span>
+                )}
+                {proposalStatus === 'undo-dispatched' && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 text-xs font-semibold text-sky-800">
+                    Undo Dispatched · Read-Back Pending
+                  </span>
+                )}
+                {proposalStatus === 'undo-verified' && (
                   <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-700">
                     Undo Verified · Prior Concurrency Restored
+                  </span>
+                )}
+                {proposalStatus === 'undo-conflict' && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-xs font-semibold text-amber-800">
+                    Undo Conflict · Owner Change Preserved
                   </span>
                 )}
                 {proposalStatus === 'declined' && (
@@ -244,7 +279,7 @@ export function IncidentWorkspace({
                     Restores {currentConcurrencyLabel}
                   </div>
                   <div className="mt-1 text-xs text-slate-600">
-                    Exact prior concurrency verified via read-back
+                    Restores exact prior concurrency only after AWS read-back verification
                   </div>
                 </div>
               </div>
@@ -344,9 +379,13 @@ export function IncidentWorkspace({
                 <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
                 {submitting === 'approve'
                   ? 'Submitting…'
-                  : proposalStatus === 'approved'
-                    ? 'Approved'
-                    : 'Approve · Alt+A'}
+                  : proposalStatus === 'verified-applied'
+                    ? 'Cap Verified'
+                    : proposalStatus === 'approval-dispatched'
+                      ? 'Dispatched'
+                      : proposalStatus === 'approval-delivery-pending'
+                        ? 'Delivery Pending'
+                        : 'Approve · Alt+A'}
               </button>
 
               <button
@@ -374,9 +413,13 @@ export function IncidentWorkspace({
                 <RotateCcw className="h-3.5 w-3.5" />
                 {submitting === 'undo'
                   ? 'Requesting…'
-                  : proposalStatus === 'undone'
+                  : proposalStatus === 'undo-verified'
                     ? 'Undo Verified'
-                    : 'Verified Undo · Alt+U'}
+                    : proposalStatus === 'undo-dispatched'
+                      ? 'Undo Pending Verify'
+                      : proposalStatus === 'undo-delivery-pending'
+                        ? 'Undo Delivery Pending'
+                        : 'Request Undo · Alt+U'}
               </button>
             </div>
 

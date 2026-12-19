@@ -1,8 +1,7 @@
-import { createHash, createHmac } from 'node:crypto';
+import { createHmac } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import {
   SCHEMA_VERSION_V1,
-  canonicalizeUndoForDigest,
   type ResponseControlState,
   type UndoRequest,
 } from '@credit-guard/contracts';
@@ -28,6 +27,7 @@ import { createDashboardHttpServer } from './server.js';
 export interface DemoDashboardContext {
   readonly server: ReturnType<typeof createDashboardHttpServer>['server'];
   readonly getState: ReturnType<typeof createDashboardHttpServer>['getState'];
+  readonly getStateForActor: ReturnType<typeof createDashboardHttpServer>['getStateForActor'];
   readonly executionId: string;
   readonly store: InMemoryDynamoDbResponseStore;
   readonly issuer: string;
@@ -141,14 +141,31 @@ export async function buildDemoDashboardServer(params?: {
     maxConcurrencyCap: 100,
   });
 
+  const initialOnboardingBase = createInitialDashboardState({
+    accountAlias: WINTER_FEST_ACCOUNT,
+    region: WINTER_FEST_REGION,
+    issuer,
+    audience,
+    provenance: 'synthetic-fixture',
+  });
+  const demoFreeRunway = fullReplay.freeRunwayDepletionEarlier.freeRunway;
+  const demoReserveUsd =
+    fullReplay.freeRunwayDepletionEarlier.freeRunway?.eventReserveStatus?.reservedUsd.displayUsd;
+
   const initialState: DashboardState = {
-    ...createInitialDashboardState({
-      accountAlias: WINTER_FEST_ACCOUNT,
-      region: WINTER_FEST_REGION,
-      issuer,
-      audience,
-      provenance: 'synthetic-fixture',
-    }),
+    ...initialOnboardingBase,
+    onboarding: {
+      ...initialOnboardingBase.onboarding,
+      monthlyBudgetUsd: null,
+      creditRemainingUsd: demoFreeRunway
+        ? Number(demoFreeRunway.availableCreditsUsd.displayUsd)
+        : null,
+      creditGrantTotalUsd: demoFreeRunway
+        ? Number(demoFreeRunway.availableCreditsUsd.displayUsd)
+        : null,
+      creditExpiresAtUtc: demoFreeRunway?.planExpiresAtUtc ?? null,
+      protectedWindowSummary: 'Livestream protected 18:00Z–21:00Z daily (synthetic fixture)',
+    },
     executionId,
     incident: replay.incident,
     investigation: {
@@ -165,9 +182,7 @@ export async function buildDemoDashboardServer(params?: {
         protectionStatus: 'protected',
         policyDecision: 'Mutation Refused by Cedar',
         lastOutcome: protectedActionResult.outcome,
-        reservedBudgetUsd:
-          fullReplay.freeRunwayDepletionEarlier.freeRunway?.eventReserveStatus?.reservedUsd
-            .displayUsd ?? '45.00',
+        ...(demoReserveUsd ? { reservedBudgetUsd: demoReserveUsd } : {}),
         unchangedStateConfirmed: protectedActionResult.unchangedStateConfirmed,
       },
     ],
@@ -272,11 +287,13 @@ export async function buildDemoDashboardServer(params?: {
     ],
   };
 
-  const { server, getState } = createDashboardHttpServer({
+  const { server, getState, getStateForActor } = createDashboardHttpServer({
     initialState,
     authConfig,
     expectedAccountAlias: WINTER_FEST_ACCOUNT,
     expectedAwsAccountId,
+    serviceClock: () => '2026-12-18T22:25:00Z',
+    simulatorLoopbackOnly: true,
     approvalHandler: (ev) => workers.approvalEndpointHandler(ev),
     onApprovalResult: async ({ state: prevState, rawBody, result }) => {
       let action = 'decision';
@@ -290,6 +307,8 @@ export async function buildDemoDashboardServer(params?: {
         accepted?: boolean;
         outcome?: string;
         operationKey?: string | null;
+        callbackDelivered?: boolean;
+        verificationState?: string;
       };
       const nowUtc = new Date().toISOString();
       const nextSeq = (prevState.auditHistory?.length ?? 0) + 1;
@@ -300,98 +319,34 @@ export async function buildDemoDashboardServer(params?: {
 
       let nextProposalStatus = prevState.proposalStatus ?? 'pending';
       let nextUndoRequest: UndoRequest | null | undefined = prevState.undoRequest ?? null;
-      let nextEarned = prevState.earnedAutonomy;
+      const nextEarned = prevState.earnedAutonomy;
 
       if (action === 'approve' && resObj.accepted && resObj.operationKey && prevState.proposal) {
-        const prop = prevState.proposal;
-        await workers.initCallbackHandler({
-          executionId,
-          phase: 'undo',
-          taskToken: 'local-demo-private-undo-token',
-          proposal: prop,
-        });
-
-        const undoProposalId = `undo-${prop.proposalId}`;
-        const undoExpiresAt = '2026-12-19T06:00:00Z';
-        const expectedCurrentConfig = {
-          reservedConcurrentExecutions: prop.parameters.reservedConcurrentExecutions,
-          configVersion: `${prop.observedPreState.configVersion}-capped`,
-        };
-        const restoreTargetConfig = {
-          reservedConcurrentExecutions: prop.observedPreState.reservedConcurrentExecutions,
-          configVersion: prop.observedPreState.configVersion,
-        };
-        const undoDigest = createHash('sha256')
-          .update(
-            canonicalizeUndoForDigest({
-              undoProposalId,
-              executionId,
-              originalOperationKey: resObj.operationKey,
-              originalProposalId: prop.proposalId,
-              originalProposalDigest: prop.proposalDigest,
-              accountAlias: prop.accountAlias,
-              region: prop.region,
-              resourceId: prop.resourceId,
-              service: 'aws-lambda',
-              action: 'undo-lambda-concurrency-cap',
-              dryRun: prop.dryRun,
-              expectedCurrentConfig,
-              restoreTargetConfig,
-              policyVersion: prop.policyVersion,
-              expiresAtUtc: undoExpiresAt,
-            }),
-          )
-          .digest('hex');
-
-        nextUndoRequest = {
-          schemaVersion: SCHEMA_VERSION_V1,
-          undoProposalId,
-          executionId,
-          originalOperationKey: resObj.operationKey,
-          originalProposalId: prop.proposalId,
-          originalProposalDigest: prop.proposalDigest,
-          accountAlias: prop.accountAlias,
-          region: prop.region,
-          resourceId: prop.resourceId,
-          service: 'aws-lambda',
-          action: 'undo-lambda-concurrency-cap',
-          dryRun: prop.dryRun,
-          expectedCurrentConfig,
-          restoreTargetConfig,
-          policyVersion: prop.policyVersion,
-          expiresAtUtc: undoExpiresAt,
-          undoDigest,
-          actor: {
-            actorId: prevState.session.actorId ?? 'operator-winter-fest',
-            actorType: 'human-operator',
-            accountAlias: WINTER_FEST_ACCOUNT,
-            expectedAwsAccountId,
-            roles: ['credit-guard:approver', 'credit-guard:undo-operator'],
-            authenticatedAtUtc: '2026-12-18T22:00:00Z',
-            sessionExpiresAtUtc: '2026-12-19T06:00:00Z',
-            mfaVerified: true,
-          },
-          decidedAtUtc: '2026-12-18T22:25:00Z',
-          reason: 'Restore prior Lambda concurrency after backlog verification',
-        };
-        nextProposalStatus = 'approved';
-        if (nextEarned) {
-          const cleanApprovals = Math.min(
-            nextEarned.requiredApprovals,
-            nextEarned.cleanApprovals + 1,
-          );
-          nextEarned = {
-            ...nextEarned,
-            cleanApprovals,
-            standingPolicyEligible: cleanApprovals >= nextEarned.requiredApprovals,
-          };
+        if (!resObj.callbackDelivered) {
+          nextProposalStatus = 'approval-delivery-pending';
+          nextUndoRequest = null;
+        } else {
+          // Callback accepted/delivered does NOT imply AWS execution or read-back succeeded.
+          // Only a durable `verified-applied` action result may advance earnedAutonomy or unlock verified undo.
+          nextProposalStatus =
+            resObj.verificationState === 'verified-applied'
+              ? 'verified-applied'
+              : 'approval-dispatched';
+          nextUndoRequest = null;
         }
       } else if (action === 'decline' && outcomeLabel === 'denied-declined') {
         nextProposalStatus = 'declined';
         nextUndoRequest = null;
       } else if (action === 'undo' && resObj.accepted) {
-        nextProposalStatus = 'undone';
-        nextUndoRequest = null;
+        if (!resObj.callbackDelivered) {
+          nextProposalStatus = 'undo-delivery-pending';
+        } else if (resObj.verificationState === 'verified-applied') {
+          nextProposalStatus = 'undo-verified';
+          nextUndoRequest = null;
+        } else {
+          // Callback dispatched does NOT prove prior concurrency has been restored in AWS.
+          nextProposalStatus = 'undo-dispatched';
+        }
       }
 
       return {
@@ -405,17 +360,23 @@ export async function buildDemoDashboardServer(params?: {
             sequence: nextSeq,
             phase: `operator-${action}`,
             outcome: outcomeLabel,
-            reason: `Operator submitted '${action}' for execution ${executionId} (${resObj.accepted ? 'callback delivered' : 'recorded'}).`,
+            reason: `Operator submitted '${action}' for execution ${executionId} (${
+              resObj.callbackDelivered
+                ? 'callback delivered; execution verification tracked separately'
+                : 'recorded; callback delivery pending or rejected'
+            }).`,
             recordedAtUtc: nowUtc,
-            actorOrPolicyRef: prevState.session.actorId ?? 'operator-winter-fest',
+            actorOrPolicyRef: prevState.session.actorId ?? 'unauthenticated-unknown',
             previousDigest: prevDigest,
           },
         ],
         notifications: [
           {
             id: `notif-ui-${nextSeq}`,
-            severity: resObj.accepted ? 'info' : 'warning',
-            message: `Operator action '${action}' recorded: ${outcomeLabel}.`,
+            severity: resObj.accepted && resObj.callbackDelivered ? 'info' : 'warning',
+            message: `Operator action '${action}' recorded: ${outcomeLabel}${
+              resObj.callbackDelivered ? ' (awaiting workflow read-back verification)' : ' (delivery pending/rejected)'
+            }.`,
             recordedAtUtc: nowUtc,
           },
           ...prevState.notifications,
@@ -427,6 +388,7 @@ export async function buildDemoDashboardServer(params?: {
   return {
     server,
     getState,
+    getStateForActor,
     executionId,
     store,
     issuer,

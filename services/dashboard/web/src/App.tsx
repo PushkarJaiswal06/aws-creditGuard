@@ -1,14 +1,24 @@
 import { useCallback, useEffect, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { KeyRound, RefreshCw, ShieldCheck } from 'lucide-react';
 import { BottomTabs } from './components/BottomTabs';
 import { GuardrailsDrawer } from './components/GuardrailsDrawer';
 import { HeroStrip } from './components/HeroStrip';
 import { IncidentWorkspace } from './components/IncidentWorkspace';
 import { SignInModal } from './components/SignInModal';
 import { TopBar } from './components/TopBar';
-import type { DashboardState } from './types';
+import type { DashboardState, OperatorSessionSummary } from './types';
+
+interface PublicConfig {
+  readonly issuer: string;
+  readonly audience: string;
+  readonly accountAlias: string;
+  readonly region: string;
+  readonly provenance: 'aws-live' | 'synthetic-fixture';
+  readonly simulatorLoopbackOnly: boolean;
+}
 
 export function App() {
+  const [publicConfig, setPublicConfig] = useState<PublicConfig | null>(null);
   const [state, setState] = useState<DashboardState | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -16,9 +26,29 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [signInOpen, setSignInOpen] = useState(false);
 
-  const loadState = useCallback(async () => {
+  const loadState = useCallback(async (tokenOverride?: string) => {
+    const token = tokenOverride ?? bearerToken;
     try {
-      const res = await fetch('/api/state');
+      const cfgRes = await fetch('/api/public-config');
+      if (cfgRes.ok) {
+        setPublicConfig((await cfgRes.json()) as PublicConfig);
+      }
+      if (!token) {
+        setState(null);
+        setError(null);
+        return;
+      }
+      const res = await fetch('/api/state', {
+        headers: {
+          authorization: `Bearer ${token}`,
+        },
+      });
+      if (res.status === 401 || res.status === 403) {
+        setState(null);
+        setBearerToken('');
+        setError('Session expired or unauthorized. Please sign in with Cognito MFA.');
+        return;
+      }
       if (!res.ok) {
         throw new Error(`Dashboard state request failed (${res.status})`);
       }
@@ -30,20 +60,37 @@ export function App() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [bearerToken]);
 
   useEffect(() => {
     void loadState();
   }, [loadState]);
 
   async function handleSignOut() {
+    const token = bearerToken;
     setBearerToken('');
+    setState(null);
     try {
-      await fetch('/api/session/sign-out', { method: 'POST' });
+      if (token) {
+        await fetch('/api/session/sign-out', {
+          method: 'POST',
+          headers: { authorization: `Bearer ${token}` },
+        });
+      }
     } finally {
-      await loadState();
+      setError(null);
     }
   }
+
+  const unauthSession: OperatorSessionSummary = {
+    signedIn: false,
+    actorId: null,
+    issuer: publicConfig?.issuer ?? 'unconfigured',
+    audience: publicConfig?.audience ?? 'unconfigured',
+    mfaAssured: false,
+    roles: [],
+    expiresAtUtc: null,
+  };
 
   if (loading) {
     return (
@@ -56,20 +103,46 @@ export function App() {
     );
   }
 
-  if (error || !state) {
+  if (!bearerToken || !state) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-slate-50 p-6">
-        <div className="max-w-md rounded-xl border border-red-200 bg-white p-6 text-center shadow-xs">
-          <h1 className="text-base font-bold text-slate-900">Dashboard API Unavailable</h1>
-          <p className="mt-1.5 text-sm text-slate-600">{error ?? 'No state returned.'}</p>
+        <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 text-center shadow-xs">
+          <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl bg-slate-900 text-white">
+            <ShieldCheck className="h-6 w-6 text-emerald-400" />
+          </div>
+          <h1 className="mt-3 text-lg font-bold text-slate-900">Credit Guard Operator Console</h1>
+          <p className="mt-1.5 text-sm text-slate-600">
+            Authentication required. Sign in with a verified Cognito MFA session to inspect telemetry, budgets, and proposals.
+          </p>
+          {publicConfig && (
+            <p className="mt-2 font-mono text-[11px] text-slate-500">
+              {publicConfig.accountAlias} · {publicConfig.region} · {publicConfig.provenance}
+            </p>
+          )}
+          {error && (
+            <p className="mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
+              {error}
+            </p>
+          )}
           <button
             type="button"
-            onClick={() => void loadState()}
-            className="mt-4 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+            onClick={() => setSignInOpen(true)}
+            className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800"
           >
-            Retry Connection
+            <KeyRound className="h-3.5 w-3.5" />
+            Sign In with Cognito MFA
           </button>
         </div>
+
+        <SignInModal
+          open={signInOpen}
+          session={unauthSession}
+          onClose={() => setSignInOpen(false)}
+          onAuthenticated={(jwt) => {
+            setBearerToken(jwt);
+            void loadState(jwt);
+          }}
+        />
       </div>
     );
   }
@@ -108,6 +181,7 @@ export function App() {
       <GuardrailsDrawer
         open={settingsOpen}
         onboarding={state.onboarding}
+        bearerToken={bearerToken}
         onClose={() => setSettingsOpen(false)}
         onSaved={() => {
           void loadState();
@@ -120,7 +194,7 @@ export function App() {
         onClose={() => setSignInOpen(false)}
         onAuthenticated={(jwt) => {
           setBearerToken(jwt);
-          void loadState();
+          void loadState(jwt);
         }}
       />
     </div>

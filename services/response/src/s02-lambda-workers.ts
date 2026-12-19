@@ -5,6 +5,7 @@ import {
   SendTaskFailureCommand,
   SendTaskSuccessCommand,
   SFNClient,
+  StartExecutionCommand,
 } from '@aws-sdk/client-sfn';
 import {
   AwsAccountIdSchema,
@@ -42,6 +43,8 @@ import { sha256Hex } from './audit-ledger.js';
 import { createAwsSdkDynamoDbResponseStore } from './aws-dynamodb-store.js';
 import type { DynamoDbResponseStore } from './dynamodb-store.js';
 import {
+  computeExpectedProposalDigest,
+  computeExpectedUndoDigest,
   consumeSingleUseApproval,
   executeAuthorizedProposal,
   executeVerifiedUndo,
@@ -63,8 +66,121 @@ import {
 import {
   runScheduledScopedInvestigation,
   type ScheduledScopedInvestigationResult,
+  type StepFunctionsExecutionStarter,
 } from './scheduled-investigation.js';
+import type { SnsPublishClient } from './policy-and-notifications.js';
+import { createAwsSdkSnsPublishClient } from './sns-client.js';
 import { prepareInvestigatorProposalForWorkflow } from './workflow.js';
+
+export type CallbackDeliveryStatus =
+  | 'delivered'
+  | 'rejected'
+  | 'timed-out'
+  | 'aborted'
+  | 'pending'
+  | 'unknown';
+
+export const MAX_MUTATION_ARMING_WINDOW_MS = 60 * 60 * 1000;
+
+/**
+ * Enforces the strict single-ARN, max-60-minute mutation arming boundary.
+ * Fails closed whenever any required field is absent, malformed, mismatched,
+ * future-issued, longer than 60 minutes, or expired at execution/undo time.
+ */
+export function isMutationArmingWindowValid(params: {
+  readonly allowedMutationArn?: string;
+  readonly mutationsArmedAtUtc?: string;
+  readonly mutationsArmedUntilUtc?: string;
+  readonly targetArn: string;
+  readonly nowUtc: string;
+}): boolean {
+  if (!params.allowedMutationArn || !params.mutationsArmedAtUtc || !params.mutationsArmedUntilUtc) {
+    return false;
+  }
+  if (params.allowedMutationArn !== params.targetArn) {
+    return false;
+  }
+  const armedAtParsed = UtcTimestampSchema.safeParse(params.mutationsArmedAtUtc);
+  const armedUntilParsed = UtcTimestampSchema.safeParse(params.mutationsArmedUntilUtc);
+  const nowParsed = UtcTimestampSchema.safeParse(params.nowUtc);
+  if (!armedAtParsed.success || !armedUntilParsed.success || !nowParsed.success) {
+    return false;
+  }
+  const armedAtMs = Date.parse(armedAtParsed.data);
+  const armedUntilMs = Date.parse(armedUntilParsed.data);
+  const nowMs = Date.parse(nowParsed.data);
+  if (!Number.isFinite(armedAtMs) || !Number.isFinite(armedUntilMs) || !Number.isFinite(nowMs)) {
+    return false;
+  }
+  if (armedUntilMs <= armedAtMs) {
+    return false;
+  }
+  if (armedUntilMs - armedAtMs > MAX_MUTATION_ARMING_WINDOW_MS) {
+    return false;
+  }
+  return nowMs >= armedAtMs && nowMs < armedUntilMs;
+}
+
+/**
+ * Single callback serializer shared by both initial delivery and outbox retry
+ * delivery so Step Functions ASL InputPaths match identically across restarts.
+ */
+export function serializeStepFunctionsCallbackPayload(
+  input:
+    | {
+        readonly phase: 'execute';
+        readonly executionId: string;
+        readonly proposal: Proposal;
+        readonly operationKey: string;
+        readonly actorOrPolicyRef: string;
+      }
+    | {
+        readonly phase: 'undo';
+        readonly executionId: string;
+        readonly undoRequest: UndoRequest;
+      },
+): string {
+  if (input.phase === 'undo') {
+    const validatedUndo = parseUndoRequest(input.undoRequest);
+    if (computeExpectedUndoDigest(validatedUndo) !== validatedUndo.undoDigest) {
+      throw new ContractValidationError(
+        'INVALID_CONTRACT',
+        'UndoDigestMismatch',
+        'Cannot serialize undo callback: undoDigest does not match canonical undoRequest',
+        [{ path: 'undoRequest.undoDigest', message: 'Canonical digest mismatch' }],
+      );
+    }
+    if (validatedUndo.executionId !== input.executionId) {
+      throw new ContractValidationError(
+        'INVALID_CONTRACT',
+        'UndoExecutionMismatch',
+        'Cannot serialize undo callback: undoRequest executionId mismatch',
+        [{ path: 'undoRequest.executionId', message: 'Execution binding mismatch' }],
+      );
+    }
+    return JSON.stringify({
+      undoAuthorized: true,
+      executionId: input.executionId,
+      undoRequest: validatedUndo,
+    });
+  }
+
+  const validatedProposal = parseProposal(input.proposal);
+  if (computeExpectedProposalDigest(validatedProposal) !== validatedProposal.proposalDigest) {
+    throw new ContractValidationError(
+      'INVALID_CONTRACT',
+      'ProposalDigestMismatch',
+      'Cannot serialize execute callback: proposalDigest does not match canonical proposal',
+      [{ path: 'proposal.proposalDigest', message: 'Canonical digest mismatch' }],
+    );
+  }
+  return JSON.stringify({
+    executionId: input.executionId,
+    proposal: validatedProposal,
+    operationKey: input.operationKey,
+    actorOrPolicyRef: input.actorOrPolicyRef,
+  });
+}
 
 export interface StepFunctionsCallbackClient {
   sendTaskSuccess(input: { readonly taskToken: string; readonly output: string }): Promise<void>;
@@ -74,8 +190,17 @@ export interface StepFunctionsCallbackClient {
     readonly cause: string;
   }): Promise<void>;
   /**
-   * Optional authoritative execution-history check for crash recovery when AWS
-   * accepted SendTaskSuccess/Failure before local callback consumption persisted.
+   * Authoritative execution-history check for crash recovery when AWS may have
+   * accepted a callback before local persistence completed. Distinguishes
+   * delivered, rejected, timed-out, aborted, pending, and unknown.
+   */
+  inspectCallbackDeliveryStatus?(input: {
+    readonly executionId: string;
+    readonly phase: 'execute' | 'undo';
+    readonly expectedDecisionDigest?: string;
+  }): Promise<CallbackDeliveryStatus>;
+  /**
+   * Legacy boolean wrapper kept for compatibility; prefers inspectCallbackDeliveryStatus.
    */
   wasCallbackAlreadyAccepted?(input: {
     readonly executionId: string;
@@ -106,6 +231,126 @@ export function createAwsSdkStepFunctionsCallbackClient(params: {
     stsClientFactory: params.stsClientFactory,
   });
 
+  const inspectCallbackDeliveryStatus: NonNullable<
+    StepFunctionsCallbackClient['inspectCallbackDeliveryStatus']
+  > = async (input) => {
+    const executionArn = input.executionId.startsWith('arn:aws:states:')
+      ? input.executionId
+      : params.stateMachineArn
+        ? `${params.stateMachineArn.replace(':stateMachine:', ':execution:')}:${input.executionId}`
+        : null;
+    if (!executionArn) return 'unknown';
+    try {
+      return await executeScoped(async () => {
+        const desc = await sdkClient.send(new DescribeExecutionCommand({ executionArn }));
+        const allEvents: Array<Record<string, unknown>> = [];
+        let nextToken: string | undefined;
+        let pages = 0;
+        do {
+          const history = await sdkClient.send(
+            new GetExecutionHistoryCommand({
+              executionArn,
+              maxResults: 100,
+              reverseOrder: true,
+              ...(nextToken ? { nextToken } : {}),
+            }),
+          );
+          for (const ev of history.events ?? []) {
+            allEvents.push(ev as unknown as Record<string, unknown>);
+          }
+          nextToken = history.nextToken;
+          pages += 1;
+        } while (nextToken && pages < 20);
+
+        const stateName =
+          input.phase === 'undo' ? 'AwaitingExplicitUndo' : 'WaitForApprovalCallback';
+
+        // Sort ascending by numeric event id when present; otherwise reverse from reverseOrder
+        const hasIds = allEvents.every((ev) => typeof ev['id'] === 'number');
+        const chronological = hasIds
+          ? [...allEvents].sort((a, b) => (a['id'] as number) - (b['id'] as number))
+          : [...allEvents].reverse();
+
+        let latestEnteredIdx = -1;
+        for (let i = chronological.length - 1; i >= 0; i -= 1) {
+          const ev = chronological[i]!;
+          const enteredDetails = ev['stateEnteredEventDetails'] as { name?: string } | undefined;
+          if (ev['type'] === 'TaskStateEntered' && enteredDetails?.name === stateName) {
+            latestEnteredIdx = i;
+            break;
+          }
+        }
+
+        if (latestEnteredIdx >= 0) {
+          const enteredEvent = chronological[latestEnteredIdx]!;
+          const enteredId = typeof enteredEvent['id'] === 'number' ? (enteredEvent['id'] as number) : null;
+          let matchedTerminal: CallbackDeliveryStatus | null = null;
+          for (let i = latestEnteredIdx + 1; i < chronological.length; i += 1) {
+            const ev = chronological[i]!;
+            const evType = ev['type'];
+            if (evType === 'TaskStateEntered') {
+              // Moved on to a subsequent state; stop inspecting prior state window
+              break;
+            }
+            if (enteredId !== null && typeof ev['id'] === 'number' && (ev['id'] as number) <= enteredId) {
+              continue;
+            }
+            if (evType === 'TaskSucceeded') {
+              if (input.expectedDecisionDigest) {
+                const succeededDetails = ev['taskSucceededEventDetails'] as { output?: string } | undefined;
+                if (
+                  typeof succeededDetails?.output === 'string' &&
+                  succeededDetails.output.includes(input.expectedDecisionDigest)
+                ) {
+                  matchedTerminal = 'delivered';
+                  break;
+                }
+                if (typeof succeededDetails?.output === 'string' && succeededDetails.output.length > 0) {
+                  // Output present for this wait attempt but digest disagrees -> unknown/mismatched
+                  matchedTerminal = 'unknown';
+                  break;
+                }
+              }
+              matchedTerminal = 'delivered';
+              break;
+            }
+            if (evType === 'TaskFailed') {
+              matchedTerminal = 'rejected';
+              break;
+            }
+            if (evType === 'TaskTimedOut') {
+              matchedTerminal = 'timed-out';
+              break;
+            }
+            if (evType === 'TaskStateAborted') {
+              matchedTerminal = 'aborted';
+              break;
+            }
+            if (evType === 'TaskStateExited') {
+              const exitedDetails = ev['stateExitedEventDetails'] as { name?: string } | undefined;
+              if (exitedDetails?.name === stateName) {
+                matchedTerminal = 'delivered';
+                break;
+              }
+            }
+          }
+          if (matchedTerminal) return matchedTerminal;
+        }
+
+        if (desc.status === 'TIMED_OUT') return 'timed-out';
+        if (desc.status === 'ABORTED') return 'aborted';
+        if (desc.status === 'FAILED') return 'rejected';
+        if (desc.status === 'RUNNING') return 'pending';
+        if (desc.status === 'SUCCEEDED') {
+          return latestEnteredIdx >= 0 ? 'delivered' : 'unknown';
+        }
+        return 'unknown';
+      });
+    } catch {
+      return 'unknown';
+    }
+  };
+
   return {
     async sendTaskSuccess(input) {
       await executeScoped(() =>
@@ -128,31 +373,49 @@ export function createAwsSdkStepFunctionsCallbackClient(params: {
         ),
       );
     },
+    inspectCallbackDeliveryStatus,
     async wasCallbackAlreadyAccepted(input) {
-      const executionArn = input.executionId.startsWith('arn:aws:states:')
-        ? input.executionId
-        : params.stateMachineArn
-          ? `${params.stateMachineArn.replace(':stateMachine:', ':execution:')}:${input.executionId}`
-          : null;
-      if (!executionArn) return false;
+      return (await inspectCallbackDeliveryStatus(input)) === 'delivered';
+    },
+  };
+}
+
+export function createAwsSdkStepFunctionsExecutionStarter(params: {
+  readonly region: string;
+  readonly expectedAwsAccountId: string;
+  readonly sdkClient?: SFNClient;
+  readonly stsClientFactory?: StsCallerIdentityClientFactory;
+}): StepFunctionsExecutionStarter {
+  const region = parseWithBoundary('region', AwsRegionSchema, params.region);
+  const expectedAwsAccountId = parseWithBoundary(
+    'expectedAwsAccountId',
+    AwsAccountIdSchema,
+    params.expectedAwsAccountId,
+  );
+  const sdkClient = params.sdkClient ?? new SFNClient({ region, maxAttempts: 2 });
+  const executeScoped = createSdkScopeExecutor({
+    sdkClient: sdkClient as unknown as { readonly config: Record<string, unknown> },
+    clientName: 'StepFunctionsExecutionStarter',
+    expectedRegion: region,
+    expectedAwsAccountId,
+    maxAttempts: 2,
+    stsClientFactory: params.stsClientFactory,
+  });
+
+  return {
+    async startExecution(input) {
       return executeScoped(async () => {
-        const desc = await sdkClient.send(new DescribeExecutionCommand({ executionArn }));
-        if (desc.status && desc.status !== 'RUNNING') {
-          return true;
+        const res = await sdkClient.send(
+          new StartExecutionCommand({
+            stateMachineArn: input.stateMachineArn,
+            name: input.name,
+            input: input.input,
+          }),
+        );
+        if (!res.executionArn) {
+          throw new Error('Step Functions StartExecution returned no executionArn');
         }
-        const history = await sdkClient.send(
-          new GetExecutionHistoryCommand({ executionArn, maxResults: 50, reverseOrder: true }),
-        );
-        const statePrefix =
-          input.phase === 'undo' ? 'AwaitingExplicitUndo' : 'WaitForApprovalCallback';
-        return (history.events ?? []).some(
-          (ev) =>
-            (ev.type === 'TaskSucceeded' ||
-              ev.type === 'TaskFailed' ||
-              ev.type === 'TaskTimedOut' ||
-              ev.type === 'TaskStateExited') &&
-            (ev.stateExitedEventDetails?.name === statePrefix || ev.type === 'TaskSucceeded'),
-        );
+        return { executionArn: res.executionArn };
       });
     },
   };
@@ -532,6 +795,7 @@ export interface S02WorkerDependencies {
   readonly region: string;
   readonly mutationsEnabled: boolean;
   readonly allowedMutationArn?: string;
+  readonly mutationsArmedAtUtc?: string;
   readonly mutationsArmedUntilUtc?: string;
   readonly telemetryClients?: {
     readonly metricsClient: CloudWatchMetricsClient;
@@ -548,6 +812,13 @@ export interface S02WorkerDependencies {
     readonly defaultResourceId?: string;
     readonly defaultFunctionName?: string;
     readonly defaultPriceVersion?: string;
+    readonly stateMachineArn?: string;
+    readonly executionStarter?: StepFunctionsExecutionStarter;
+    readonly notification?: {
+      readonly snsClient: SnsPublishClient;
+      readonly topicArn: string;
+      readonly approvalApiUrl: string;
+    };
   };
 }
 
@@ -769,6 +1040,15 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
           );
         }
         const boundUndo: UndoRequest = { ...undoReq, actor, decidedAtUtc: nowUtc };
+        if (computeExpectedUndoDigest(boundUndo) !== boundUndo.undoDigest) {
+          return {
+            accepted: false,
+            outcome: 'denied-digest-mismatch',
+            operationKey: null,
+            outboxId: null,
+            callbackDelivered: false,
+          };
+        }
         await initializePendingUndoApproval({ store: deps.store, undoRequest: boundUndo });
 
         const undoOutboxId = `outbox-undo-${event.executionId}-${undoReq.undoProposalId}`;
@@ -789,36 +1069,42 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
           attemptCount: 0,
           createdAtUtc: nowUtc,
           deliveredAtUtc: null,
+          boundUndoRequest: boundUndo,
         };
         await deps.store.putOutboxItemIfAbsent(undoOutbox);
         let callbackDelivered = false;
+        let persistedAck = false;
         try {
           await deps.callbackClient.sendTaskSuccess({
             taskToken: privateCallback.taskToken,
-            output: JSON.stringify({
-              undoAuthorized: true,
+            output: serializeStepFunctionsCallbackPayload({
+              phase: 'undo',
               executionId: event.executionId,
               undoRequest: boundUndo,
             }),
           });
+          callbackDelivered = true;
           await deps.store.consumePrivateCallbackRecordConditionally({
             executionId: event.executionId,
             phase: 'undo',
             expectedVersion: privateCallback.version,
           });
-          await deps.store
-            .markOutboxDeliveredConditionally(undoOutboxId, 1, nowUtc)
-            .catch(() => undefined);
-          callbackDelivered = true;
+          await deps.store.markOutboxDeliveredConditionally(undoOutboxId, 1, nowUtc);
+          persistedAck = true;
         } catch {
-          callbackDelivered = false;
+          persistedAck = false;
         }
         return {
           accepted: true,
-          outcome: 'undo-registered',
+          outcome:
+            callbackDelivered && persistedAck
+              ? 'undo-callback-delivered'
+              : callbackDelivered
+                ? 'undo-reconciliation-pending'
+                : 'undo-delivery-pending',
           operationKey: null,
           outboxId: undoOutboxId,
-          callbackDelivered,
+          callbackDelivered: callbackDelivered && persistedAck,
         };
       }
 
@@ -864,7 +1150,8 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
           if (consumeRes.accepted && consumeRes.operationKey) {
             await deps.callbackClient.sendTaskSuccess({
               taskToken: privateCallback.taskToken,
-              output: JSON.stringify({
+              output: serializeStepFunctionsCallbackPayload({
+                phase: 'execute',
                 executionId: event.executionId,
                 proposal,
                 operationKey: consumeRes.operationKey,
@@ -932,16 +1219,51 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
           continue;
         }
 
-        // Authoritative recovery check: local consumed OR Step Functions history already accepted callback
-        const alreadyAcceptedInAws =
-          !privateCallback.consumed && deps.callbackClient.wasCallbackAlreadyAccepted
-            ? await deps.callbackClient
-                .wasCallbackAlreadyAccepted({ executionId: item.executionId, phase })
-                .catch(() => false)
-            : false;
+        // Authoritative recovery check: distinguish delivered, rejected, timed-out, aborted, pending, unknown
+        let deliveryStatus: CallbackDeliveryStatus = privateCallback.consumed ? 'delivered' : 'pending';
+        if (!privateCallback.consumed) {
+          if (deps.callbackClient.inspectCallbackDeliveryStatus) {
+            try {
+              deliveryStatus = await deps.callbackClient.inspectCallbackDeliveryStatus({
+                executionId: item.executionId,
+                phase,
+                expectedDecisionDigest: item.proposalDigest,
+              });
+            } catch {
+              deliveryStatus = 'unknown';
+            }
+          } else if (deps.callbackClient.wasCallbackAlreadyAccepted) {
+            try {
+              const accepted = await deps.callbackClient.wasCallbackAlreadyAccepted({
+                executionId: item.executionId,
+                phase,
+              });
+              deliveryStatus = accepted ? 'delivered' : 'pending';
+            } catch {
+              deliveryStatus = 'unknown';
+            }
+          }
+        }
 
-        if (privateCallback.consumed || alreadyAcceptedInAws) {
-          if (!privateCallback.consumed && alreadyAcceptedInAws) {
+        // Never blindly resend or falsely reconcile when Step Functions status is unknown
+        if (deliveryStatus === 'unknown') {
+          continue;
+        }
+
+        if (deliveryStatus === 'rejected' || deliveryStatus === 'timed-out' || deliveryStatus === 'aborted') {
+          let deadLettered = false;
+          try {
+            await deps.store.recordOutboxAttemptFailureConditionally({
+              outboxId: item.outboxId,
+              expectedVersion: item.version,
+              errorMessage: `Step Functions callback wait ended as '${deliveryStatus}'`,
+              deadLetter: true,
+            });
+            deadLettered = true;
+          } catch {
+            deadLettered = false;
+          }
+          if (deadLettered && !privateCallback.consumed) {
             await deps.store
               .consumePrivateCallbackRecordConditionally({
                 executionId: item.executionId,
@@ -950,10 +1272,33 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
               })
               .catch(() => undefined);
           }
-          await deps.store
-            .markOutboxDeliveredConditionally(item.outboxId, item.version, nowUtc)
-            .catch(() => undefined);
-          reconciledCount += 1;
+          if (deadLettered) deadLetteredCount += 1;
+          continue;
+        }
+
+        if (privateCallback.consumed || deliveryStatus === 'delivered') {
+          let callbackConsumed = privateCallback.consumed;
+          if (!callbackConsumed) {
+            try {
+              await deps.store.consumePrivateCallbackRecordConditionally({
+                executionId: item.executionId,
+                phase,
+                expectedVersion: privateCallback.version,
+              });
+              callbackConsumed = true;
+            } catch {
+              // Do NOT report reconciliation unless conditional persistence succeeded
+              continue;
+            }
+          }
+          try {
+            await deps.store.markOutboxDeliveredConditionally(item.outboxId, item.version, nowUtc);
+            if (callbackConsumed) {
+              reconciledCount += 1;
+            }
+          } catch {
+            // Conditional outbox update failed; leave for next sweep without inflating reconciledCount
+          }
           continue;
         }
 
@@ -977,26 +1322,39 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
               cause: 'Approval callback expired before retry delivery',
             });
           } else if (item.decision === 'approve') {
+            if (!item.boundProposal) {
+              throw new Error('InvalidPayload: missing durable boundProposal for approve retry');
+            }
             const approval = await deps.store.getApproval(item.proposalId);
+            if (!approval?.actorId) {
+              throw new Error('InvalidPayload: missing durable actorId for approve retry');
+            }
             await deps.callbackClient.sendTaskSuccess({
               taskToken: privateCallback.taskToken,
-              output: JSON.stringify({
+              output: serializeStepFunctionsCallbackPayload({
+                phase: 'execute',
                 executionId: item.executionId,
-                proposalId: item.proposalId,
+                proposal: item.boundProposal,
                 operationKey: item.operationKey,
-                actorOrPolicyRef: approval?.actorId ?? 'operator',
+                actorOrPolicyRef: approval.actorId,
               }),
             });
           } else if (item.decision === 'undo') {
-            const undoApproval = await deps.store.getUndoApproval(item.proposalId);
+            if (!item.boundUndoRequest) {
+              throw new Error('InvalidPayload: missing durable boundUndoRequest for undo retry');
+            }
+            if (item.boundUndoRequest.undoDigest !== item.proposalDigest) {
+              throw new Error('InvalidPayload: boundUndoRequest digest disagrees with outbox digest');
+            }
+            if (!item.boundUndoRequest.actor?.actorId) {
+              throw new Error('InvalidPayload: boundUndoRequest missing authenticated actor');
+            }
             await deps.callbackClient.sendTaskSuccess({
               taskToken: privateCallback.taskToken,
-              output: JSON.stringify({
-                undoAuthorized: true,
+              output: serializeStepFunctionsCallbackPayload({
+                phase: 'undo',
                 executionId: item.executionId,
-                undoProposalId: item.proposalId,
-                undoDigest: item.proposalDigest,
-                actorId: undoApproval?.actorId ?? 'operator',
+                undoRequest: item.boundUndoRequest,
               }),
             });
           } else {
@@ -1009,8 +1367,12 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           const errName = err instanceof Error ? err.name : '';
-          const isPermanentTokenErr = errName === 'InvalidToken' || errName === 'TaskTimedOut';
-          const deadLetter = isPermanentTokenErr || claimedItem.attemptCount + 1 >= maxAttempts;
+          const isPermanentErr =
+            errName === 'InvalidToken' ||
+            errName === 'TaskTimedOut' ||
+            msg.startsWith('InvalidPayload:') ||
+            errName === 'ContractValidationError';
+          const deadLetter = isPermanentErr || claimedItem.attemptCount + 1 >= maxAttempts;
           await deps.store
             .recordOutboxAttemptFailureConditionally({
               outboxId: claimedItem.outboxId,
@@ -1029,13 +1391,15 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
             phase,
             expectedVersion: privateCallback.version,
           });
+          await deps.store.markOutboxDeliveredConditionally(
+            claimedItem.outboxId,
+            claimedItem.version,
+            nowUtc,
+          );
+          deliveredCount += 1;
         } catch {
           continue;
         }
-        await deps.store
-          .markOutboxDeliveredConditionally(claimedItem.outboxId, claimedItem.version, nowUtc)
-          .catch(() => undefined);
-        deliveredCount += 1;
       }
       return { deliveredCount, reconciledCount, deadLetteredCount };
     },
@@ -1087,14 +1451,13 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
         ? proposal.resourceId.slice('lambda:'.length)
         : proposal.resourceId;
       const targetArn = `arn:aws:lambda:${deps.region}:${deps.expectedAwsAccountId}:function:${fnName}`;
-      const armingWindowValid =
-        !deps.allowedMutationArn && !deps.mutationsArmedUntilUtc
-          ? true
-          : Boolean(
-              deps.allowedMutationArn === targetArn &&
-                deps.mutationsArmedUntilUtc &&
-                Date.parse(nowUtc) < Date.parse(deps.mutationsArmedUntilUtc),
-            );
+      const armingWindowValid = isMutationArmingWindowValid({
+        allowedMutationArn: deps.allowedMutationArn,
+        mutationsArmedAtUtc: deps.mutationsArmedAtUtc,
+        mutationsArmedUntilUtc: deps.mutationsArmedUntilUtc,
+        targetArn,
+        nowUtc,
+      });
       return executeAuthorizedProposal({
         store: deps.store,
         lambdaClient: deps.lambdaClient,
@@ -1164,40 +1527,64 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
           ? deps.telemetryClients.queueUrlResolver(queueName)
           : null;
 
-      // Pre-action baseline from persisted live telemetry (never from caller event!)
-      const preTelemetry = await deps.store.getLatestLiveTelemetrySample(
-        op.accountAlias,
-        op.region,
-        op.resourceId,
-      );
+      // Finding 6: Scoped pre-action baseline keyed by operationKey (strictly non-overlapping).
+      // First checks operation-bound baseline slot; falls back only to samples ending at or before op.createdAtUtc
+      // so retries never mistake a prior post-action sample for baseline.
+      let preTelemetry = deps.store.getPreActionTelemetryBaseline
+        ? await deps.store.getPreActionTelemetryBaseline({
+            accountAlias: op.accountAlias,
+            region: op.region,
+            resourceId: op.resourceId,
+            operationKey: event.operationKey,
+          })
+        : null;
+      if (!preTelemetry) {
+        preTelemetry = deps.store.getLatestLiveTelemetrySampleBefore
+          ? await deps.store.getLatestLiveTelemetrySampleBefore({
+              accountAlias: op.accountAlias,
+              region: op.region,
+              resourceId: op.resourceId,
+              beforeUtc: op.createdAtUtc,
+            })
+          : await deps.store.getLatestLiveTelemetrySample(
+              op.accountAlias,
+              op.region,
+              op.resourceId,
+            );
+        if (preTelemetry && Date.parse(preTelemetry.windowEndUtc) > Date.parse(op.createdAtUtc)) {
+          preTelemetry = null;
+        }
+        if (preTelemetry && deps.store.putPreActionTelemetryBaseline) {
+          await deps.store.putPreActionTelemetryBaseline(event.operationKey, preTelemetry);
+        }
+      }
 
       const postWindowStartUtc = op.updatedAtUtc;
-      const postWindowEndUtc =
-        Date.parse(nowUtc) > Date.parse(postWindowStartUtc)
-          ? nowUtc
-          : new Date(Date.parse(postWindowStartUtc) + 60_000).toISOString();
-
-      const live = await collectLiveFollowUpTelemetry({
-        config: {
-          productionMode: true,
-          accountAlias: op.accountAlias,
-          expectedAwsAccountId: deps.expectedAwsAccountId,
-          region: op.region,
-          resourceId: op.resourceId,
-          functionName,
-          maxMetricAgeSeconds: intent.currentConfig.maxAgeSeconds,
-          maxQueueAgeSeconds: intent.queueSnapshot?.maxAgeSeconds ?? 300,
-          queueUrl,
-        },
-        store: deps.store,
-        priceCatalog: catalog,
-        metricsClient: deps.telemetryClients.metricsClient,
-        lambdaConfigClient: deps.telemetryClients.lambdaConfigClient,
-        sqsClient: deps.telemetryClients.sqsClient ?? null,
-        windowStartUtc: postWindowStartUtc,
-        windowEndUtc: postWindowEndUtc,
-        serviceClock: deps.serviceClock,
-      });
+      const postWindowSettled = Date.parse(nowUtc) > Date.parse(postWindowStartUtc);
+      const live = postWindowSettled
+        ? await collectLiveFollowUpTelemetry({
+            config: {
+              productionMode: true,
+              accountAlias: op.accountAlias,
+              expectedAwsAccountId: deps.expectedAwsAccountId,
+              region: op.region,
+              resourceId: op.resourceId,
+              functionName,
+              maxMetricAgeSeconds: intent.currentConfig.maxAgeSeconds,
+              maxQueueAgeSeconds: intent.queueSnapshot?.maxAgeSeconds ?? 300,
+              queueUrl,
+            },
+            store: deps.store,
+            priceCatalog: catalog,
+            metricsClient: deps.telemetryClients.metricsClient,
+            lambdaConfigClient: deps.telemetryClients.lambdaConfigClient,
+            sqsClient: deps.telemetryClients.sqsClient ?? null,
+            windowStartUtc: postWindowStartUtc,
+            windowEndUtc: nowUtc,
+            serviceClock: deps.serviceClock,
+            persistTelemetrySample: false,
+          })
+        : { provenance: 'aws-live' as const, telemetrySample: null, queueSample: null, warnings: ['Post-action window has not elapsed yet'] };
 
       if (event.phase === 'post-undo') {
         return verifyPostUndoRecovery({
@@ -1234,14 +1621,13 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
         ? parsedUndo.resourceId.slice('lambda:'.length)
         : parsedUndo.resourceId;
       const targetArn = `arn:aws:lambda:${deps.region}:${deps.expectedAwsAccountId}:function:${fnName}`;
-      const armingWindowValid =
-        !deps.allowedMutationArn && !deps.mutationsArmedUntilUtc
-          ? true
-          : Boolean(
-              deps.allowedMutationArn === targetArn &&
-                deps.mutationsArmedUntilUtc &&
-                Date.parse(nowUtc) < Date.parse(deps.mutationsArmedUntilUtc),
-            );
+      const armingWindowValid = isMutationArmingWindowValid({
+        allowedMutationArn: deps.allowedMutationArn,
+        mutationsArmedAtUtc: deps.mutationsArmedAtUtc,
+        mutationsArmedUntilUtc: deps.mutationsArmedUntilUtc,
+        targetArn,
+        nowUtc,
+      });
       return executeVerifiedUndo({
         store: deps.store,
         lambdaClient: deps.lambdaClient,
@@ -1305,6 +1691,9 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
         bedrockModelId: deps.investigatorConfig?.bedrockModelId,
         model: deps.investigatorConfig?.model,
         timeoutMs: deps.investigatorConfig?.timeoutMs,
+        executionStarter: deps.investigatorConfig?.executionStarter,
+        stateMachineArn: deps.investigatorConfig?.stateMachineArn,
+        notification: deps.investigatorConfig?.notification,
       });
     },
   };
@@ -1317,11 +1706,15 @@ function buildRuntimeHandlersFromEnv(): S02WorkerHandlers {
   const tableName = process.env['CREDIT_GUARD_RESPONSE_TABLE'] ?? '';
   const mutationsEnabled = process.env['CREDIT_GUARD_MUTATIONS_ENABLED'] === 'true';
   const allowedMutationArn = process.env['CREDIT_GUARD_ALLOWED_MUTATION_ARN'] ?? '';
+  const mutationsArmedAtUtc = process.env['CREDIT_GUARD_MUTATIONS_ARMED_AT_UTC'] ?? '';
   const mutationsArmedUntilUtc = process.env['CREDIT_GUARD_MUTATIONS_ARMED_UNTIL_UTC'] ?? '';
   const expectedIssuer = process.env['CREDIT_GUARD_AUTH_ISSUER'] ?? '';
   const expectedAudience = process.env['CREDIT_GUARD_AUTH_AUDIENCE'] ?? '';
   const trustApiGatewayAuthorizer = process.env['CREDIT_GUARD_TRUST_APIGW_AUTH'] === 'true';
   const queueBaseUrl = process.env['CREDIT_GUARD_SQS_BASE_URL'] ?? '';
+  const stateMachineArn = process.env['CREDIT_GUARD_STATE_MACHINE_ARN'] ?? '';
+  const topicArn = process.env['CREDIT_GUARD_OPERATOR_TOPIC_ARN'] ?? '';
+  const approvalApiUrl = process.env['CREDIT_GUARD_APPROVAL_API_URL'] ?? '';
 
   if (!accountAlias || !/^\d{12}$/.test(expectedAwsAccountId) || !region || !tableName) {
     throw new Error(
@@ -1342,7 +1735,14 @@ function buildRuntimeHandlersFromEnv(): S02WorkerHandlers {
   const callbackClient = createAwsSdkStepFunctionsCallbackClient({
     region,
     expectedAwsAccountId,
+    ...(stateMachineArn ? { stateMachineArn } : {}),
   });
+  const executionStarter = stateMachineArn
+    ? createAwsSdkStepFunctionsExecutionStarter({
+        region,
+        expectedAwsAccountId,
+      })
+    : undefined;
   const metricsClient = createAwsSdkCloudWatchClient({
     region,
     expectedAwsAccountId,
@@ -1371,6 +1771,7 @@ function buildRuntimeHandlersFromEnv(): S02WorkerHandlers {
     region,
     mutationsEnabled,
     allowedMutationArn,
+    mutationsArmedAtUtc,
     mutationsArmedUntilUtc,
     investigatorConfig: {
       bedrockEnabled: process.env['CREDIT_GUARD_BEDROCK_ENABLED'] === 'true',
@@ -1378,6 +1779,14 @@ function buildRuntimeHandlersFromEnv(): S02WorkerHandlers {
       defaultResourceId: process.env['CREDIT_GUARD_TARGET_RESOURCE_ID'],
       defaultFunctionName: process.env['CREDIT_GUARD_TARGET_FUNCTION_NAME'],
       defaultPriceVersion: process.env['CREDIT_GUARD_PRICE_VERSION'],
+      ...(stateMachineArn && executionStarter ? { stateMachineArn, executionStarter } : {}),
+      ...(topicArn && approvalApiUrl ? {
+        notification: {
+          snsClient: createAwsSdkSnsPublishClient({ region, expectedAwsAccountId, topicArn }),
+          topicArn,
+          approvalApiUrl,
+        },
+      } : {}),
     },
     telemetryClients: {
       metricsClient,

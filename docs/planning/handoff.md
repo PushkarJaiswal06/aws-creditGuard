@@ -1,5 +1,13 @@
 # Workstream handoffs
 
+## Current review after R18 · 30928a2
+
+R19 follow-up: [integration review and remaining gates](r19-integration-review.md). Codex has connected the SNS SDK publisher. Antigravity should focus on scoped bootstrap, durable workflow handoff recovery and the real operator data path.
+
+See the [midnight feedback assessment](midnight-review-30928a2.md) for follow-up tests and AWS prerequisites. Continue the active regression work first. The pasted overnight commands are unverified suggestions.
+
+Start with [the engineering review and next assignment](review-30928a2.md). The earlier 106-test queue is historical. Codex reran build, typecheck, 111 tests, six demos and three offline synth paths. Hold S02 deployment. Antigravity owns the regression tests and fixes in the review, with uncommitted diffs for review before publishing.
+
 ## Latest assignment · December 18 · after 106-test checkpoint
 
 Read [the updated status and AWS next steps](status-and-aws-next.md). Fix the actual scheduled investigator event contract, authoritative callback recovery, durable investigation result and real Cognito claims before cloud deployment. Complete the authenticated browser dashboard and deployable installation. The local dashboard view model and response code passed tests but the live acceptance gates remain open. Keep the work uncommitted for review, and preserve the separate reviewed Project Bible commit. Nova Micro inference is blocked by AWS despite narrowly scoped invocation permissions.

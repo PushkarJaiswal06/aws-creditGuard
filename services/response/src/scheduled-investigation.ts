@@ -23,6 +23,18 @@ import {
 import type { AgentConfig } from '@strands-agents/sdk';
 import { appendDurableAuditEntry, sha256Hex } from './audit-ledger.js';
 import type { DynamoDbResponseStore } from './dynamodb-store.js';
+import {
+  publishIncidentNotificationViaSns,
+  type SnsPublishClient,
+} from './policy-and-notifications.js';
+
+export interface StepFunctionsExecutionStarter {
+  startExecution(input: {
+    readonly stateMachineArn: string;
+    readonly name: string;
+    readonly input: string;
+  }): Promise<{ readonly executionArn: string }>;
+}
 
 export interface ScheduledScopedInvestigationParams {
   readonly store: DynamoDbResponseStore;
@@ -50,6 +62,13 @@ export interface ScheduledScopedInvestigationParams {
   readonly forceWake?: boolean;
   readonly leaseOwner?: string;
   readonly leaseTtlSeconds?: number;
+  readonly executionStarter?: StepFunctionsExecutionStarter;
+  readonly stateMachineArn?: string;
+  readonly notification?: {
+    readonly snsClient: SnsPublishClient;
+    readonly topicArn: string;
+    readonly approvalApiUrl: string;
+  };
 }
 
 export interface ScheduledScopedInvestigationResult {
@@ -58,6 +77,9 @@ export interface ScheduledScopedInvestigationResult {
   readonly deduped: boolean;
   readonly wokeInvestigator: boolean;
   readonly investigation: InvestigationResult | null;
+  readonly executionId?: string | null;
+  readonly executionStarted?: boolean;
+  readonly notificationMessageId?: string | null;
 }
 
 /**
@@ -168,6 +190,11 @@ export async function runScheduledScopedInvestigation(
   let targetRevision = latest;
   let isRecoveredWake = false;
 
+  const existingHandoffForLatest =
+    latest && params.store.getExecutionHandoff
+      ? await params.store.getExecutionHandoff(latest.incidentId, latest.revision)
+      : null;
+
   if (latest && !params.forceWake) {
     const latestSignature = computeIncidentRevisionSignature({
       status: latest.status,
@@ -180,16 +207,30 @@ export async function runScheduledScopedInvestigation(
         latest.incidentId,
         latest.revision,
       );
-      if (existingLease?.status === 'COMPLETED') {
+      const needsExecutionHandoff = Boolean(
+        params.executionStarter &&
+          params.stateMachineArn &&
+          latest.proposal !== null &&
+          latest.proposal.mode === 'ask' &&
+          latest.status === 'awaiting-approval' &&
+          intent.protectionStatus === 'opted-in' &&
+          latest.evidence.length > 0 &&
+          latest.evidence.every((e) => e.freshness.status === 'fresh') &&
+          !existingHandoffForLatest,
+      );
+      if (existingLease?.status === 'COMPLETED' && !needsExecutionHandoff) {
         return {
           assessment,
           revision: latest,
           deduped: true,
           wokeInvestigator: false,
           investigation: null,
+          executionId: existingHandoffForLatest?.executionId ?? null,
+          executionStarted: false,
+          notificationMessageId: existingHandoffForLatest?.notificationMessageId ?? null,
         };
       }
-      // Prior Lambda wrote revision but crashed before completing investigation: recover without duplicating revision
+      // Prior Lambda wrote revision but crashed before completing investigation or StartExecution handoff
       isRecoveredWake = true;
     }
   }
@@ -217,13 +258,20 @@ export async function runScheduledScopedInvestigation(
     targetRevision = nextRevision;
   }
 
-  const lease = await params.store.acquireInvestigationWakeLease({
-    incidentId: targetRevision!.incidentId,
-    revision: targetRevision!.revision,
-    leaseOwner: params.leaseOwner ?? `sched-worker-${nowUtc}`,
-    nowUtc,
-    leaseTtlSeconds: params.leaseTtlSeconds ?? 60,
-  });
+  const existingLeaseAtStart = await params.store.getInvestigationWakeLease(
+    targetRevision!.incidentId,
+    targetRevision!.revision,
+  );
+  const alreadyCompletedLease = existingLeaseAtStart?.status === 'COMPLETED';
+  const lease = alreadyCompletedLease
+    ? existingLeaseAtStart
+    : await params.store.acquireInvestigationWakeLease({
+        incidentId: targetRevision!.incidentId,
+        revision: targetRevision!.revision,
+        leaseOwner: params.leaseOwner ?? `sched-worker-${nowUtc}`,
+        nowUtc,
+        leaseTtlSeconds: params.leaseTtlSeconds ?? 60,
+      });
   if (!lease) {
     return {
       assessment,
@@ -231,6 +279,9 @@ export async function runScheduledScopedInvestigation(
       deduped: true,
       wokeInvestigator: false,
       investigation: null,
+      executionId: existingHandoffForLatest?.executionId ?? null,
+      executionStarted: false,
+      notificationMessageId: existingHandoffForLatest?.notificationMessageId ?? null,
     };
   }
 
@@ -238,6 +289,7 @@ export async function runScheduledScopedInvestigation(
     targetRevision!.incidentId,
     targetRevision!.revision,
   );
+  const wokeInvestigator = !existingResult;
   const investigation: InvestigationResult = existingResult
     ? {
         incidentId: existingResult.incidentId,
@@ -300,20 +352,103 @@ export async function runScheduledScopedInvestigation(
     });
   }
 
-  await params.store.completeInvestigationWakeLease({
-    incidentId: targetRevision!.incidentId,
-    revision: targetRevision!.revision,
-    expectedVersion: lease.version,
-    completedAtUtc: nowUtc,
-    investigationSource: investigation.source,
-    fallbackReason: investigation.fallbackReason,
-  });
+  if (!alreadyCompletedLease) {
+    await params.store.completeInvestigationWakeLease({
+      incidentId: targetRevision!.incidentId,
+      revision: targetRevision!.revision,
+      expectedVersion: lease.version,
+      completedAtUtc: nowUtc,
+      investigationSource: investigation.source,
+      fallbackReason: investigation.fallbackReason,
+    });
+  }
+
+  // Finding 1: Durable, deduplicated handoff from an eligible revision to Step Functions Standard.
+  // Model output remains strictly advisory; eligibility derives solely from detector + trusted intent + freshness.
+  let executionId: string | null = null;
+  let executionStarted = false;
+  let notificationMessageId: string | null = null;
+  const eligibleProposal = targetRevision!.proposal;
+  const canStartWorkflow = Boolean(
+    eligibleProposal !== null &&
+      eligibleProposal.mode === 'ask' &&
+      targetRevision!.status === 'awaiting-approval' &&
+      intent.protectionStatus === 'opted-in' &&
+      targetRevision!.evidence.length > 0 &&
+      targetRevision!.evidence.every((e) => e.freshness.status === 'fresh'),
+  );
+
+  if (canStartWorkflow && eligibleProposal && params.executionStarter && params.stateMachineArn) {
+    const existingHandoff = params.store.getExecutionHandoff
+      ? await params.store.getExecutionHandoff(targetRevision!.incidentId, targetRevision!.revision)
+      : null;
+    if (existingHandoff) {
+      executionId = existingHandoff.executionId;
+      notificationMessageId = existingHandoff.notificationMessageId ?? null;
+    } else {
+      executionId = `cg-s02-${sha256Hex(`${eligibleProposal.accountAlias}:${eligibleProposal.resourceId}:${eligibleProposal.proposalDigest}`).slice(0, 32)}`;
+      let executionArn = `${params.stateMachineArn.replace(':stateMachine:', ':execution:')}:${executionId}`;
+      try {
+        const started = await params.executionStarter.startExecution({
+          stateMachineArn: params.stateMachineArn,
+          name: executionId,
+          input: JSON.stringify({
+            proposal: eligibleProposal,
+            incidentId: targetRevision!.incidentId,
+            revision: targetRevision!.revision,
+            investigationSource: investigation.source,
+            fallbackReason: investigation.fallbackReason,
+          }),
+        });
+        executionArn = started.executionArn;
+        executionStarted = true;
+      } catch (err) {
+        const errName = err instanceof Error ? err.name : '';
+        if (errName !== 'ExecutionAlreadyExists') {
+          throw err;
+        }
+        executionStarted = false;
+      }
+
+      if (params.notification) {
+        try {
+          const notified = await publishIncidentNotificationViaSns({
+            snsClient: params.notification.snsClient,
+            topicArn: params.notification.topicArn,
+            incident: assessment.incident,
+            proposal: eligibleProposal,
+            approvalApiUrl: params.notification.approvalApiUrl,
+          });
+          notificationMessageId = notified.messageId;
+        } catch {
+          notificationMessageId = null;
+        }
+      }
+
+      if (params.store.putExecutionHandoffIfAbsent) {
+        await params.store
+          .putExecutionHandoffIfAbsent({
+            incidentId: targetRevision!.incidentId,
+            revision: targetRevision!.revision,
+            executionId,
+            proposalDigest: eligibleProposal.proposalDigest,
+            executionArn,
+            startedAtUtc: nowUtc,
+            notificationMessageId,
+          })
+          .catch(() => undefined);
+      }
+    }
+  }
 
   return {
     assessment,
     revision: targetRevision!,
     deduped: false,
-    wokeInvestigator: true,
+    wokeInvestigator,
     investigation,
+    executionId,
+    executionStarted,
+    notificationMessageId,
   };
 }

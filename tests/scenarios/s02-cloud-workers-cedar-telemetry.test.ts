@@ -219,6 +219,12 @@ describe('S02 cloud workers, authenticated approval boundary, real Cedar WASM, l
         credentials: async () => ({ accessKeyId: 'AKIAIOSFODNN7EXAMPLE', secretAccessKey: 'secret' }),
       },
       async send(command: { constructor: { name: string }; input: Record<string, string> }) {
+        if (command.constructor.name === 'DescribeExecutionCommand') {
+          return { status: 'RUNNING' };
+        }
+        if (command.constructor.name === 'GetExecutionHistoryCommand') {
+          return { events: [] };
+        }
         if (failFirstSfnCall) {
           failFirstSfnCall = false;
           throw new Error('StepFunctions network timeout');
@@ -234,6 +240,7 @@ describe('S02 cloud workers, authenticated approval boundary, real Cedar WASM, l
     const callbackClient = createAwsSdkStepFunctionsCallbackClient({
       region: WINTER_FEST_REGION,
       expectedAwsAccountId: EXPECTED_ACCOUNT_ID,
+      stateMachineArn: `arn:aws:states:${WINTER_FEST_REGION}:${EXPECTED_ACCOUNT_ID}:stateMachine:credit-guard-s02-response-${WINTER_FEST_ACCOUNT}`,
       sdkClient: fakeSfnSdk as unknown as Parameters<typeof createAwsSdkStepFunctionsCallbackClient>[0]['sdkClient'],
       stsClientFactory: () => ({
         async getCallerIdentity() {
@@ -256,6 +263,9 @@ describe('S02 cloud workers, authenticated approval boundary, real Cedar WASM, l
       expectedAwsAccountId: EXPECTED_ACCOUNT_ID,
       region: WINTER_FEST_REGION,
       mutationsEnabled: true,
+      allowedMutationArn: `arn:aws:lambda:${WINTER_FEST_REGION}:${EXPECTED_ACCOUNT_ID}:function:winter-fest-rehearsal-clip-processor`,
+      mutationsArmedAtUtc: '2026-12-18T22:00:00Z',
+      mutationsArmedUntilUtc: '2026-12-18T22:55:00Z',
     });
 
     const initOut = await workers.initCallbackHandler({
@@ -358,6 +368,9 @@ describe('S02 cloud workers, authenticated approval boundary, real Cedar WASM, l
       lambdaClient: lambdaTarget,
       callbackClient: {
         ...callbackClient,
+        async inspectCallbackDeliveryStatus() {
+          return 'delivered';
+        },
         async wasCallbackAlreadyAccepted() {
           return true;
         },
@@ -1106,6 +1119,9 @@ describe('S02 cloud workers, authenticated approval boundary, real Cedar WASM, l
       expectedAwsAccountId: EXPECTED_ACCOUNT_ID,
       region: WINTER_FEST_REGION,
       mutationsEnabled: true,
+      allowedMutationArn: `arn:aws:lambda:${WINTER_FEST_REGION}:${EXPECTED_ACCOUNT_ID}:function:winter-fest-rehearsal-clip-processor`,
+      mutationsArmedAtUtc: '2026-12-18T22:00:00Z',
+      mutationsArmedUntilUtc: '2026-12-18T22:55:00Z',
     });
 
     const executionId = 'exec-asl-walk-1';
@@ -1168,15 +1184,15 @@ describe('S02 cloud workers, authenticated approval boundary, real Cedar WASM, l
     });
     expect(execRes.verificationState).toBe('verified-applied');
 
-    // Seed pre-action baseline telemetry in DynamoDB (never passed from caller event)
+    // Seed pre-action baseline telemetry recorded strictly BEFORE op.createdAtUtc (22:25:00Z)
     await store.putLiveTelemetrySample({
       accountAlias: WINTER_FEST_ACCOUNT,
       region: WINTER_FEST_REGION,
       resourceId: REHEARSAL_LAMBDA_ID,
-      observedAtUtc: '2026-12-18T22:29:00Z',
-      windowEndUtc: '2026-12-18T22:29:00Z',
+      observedAtUtc: '2026-12-18T22:24:00Z',
+      windowEndUtc: '2026-12-18T22:24:00Z',
       intervalDurationSeconds: 60,
-      maxAgeSeconds: 300,
+      maxAgeSeconds: 900,
       coverageStatus: 'complete',
       hourlyBurnUsd: 30.12,
     });

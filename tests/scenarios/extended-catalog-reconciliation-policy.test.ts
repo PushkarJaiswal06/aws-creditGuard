@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { SCHEMA_VERSION_V1, type ResponseControlState } from '@credit-guard/contracts';
+import { SCHEMA_VERSION_V1, type DurableAuditEntry, type ResponseControlState } from '@credit-guard/contracts';
 import {
   EXTENDED_PRICE_CATALOG_V2,
   REHEARSAL_LAMBDA_ID,
@@ -28,7 +28,15 @@ describe('FR-04/09/13/20/21/24/26 & S03/EXT-04/05/06 Extended catalog, calibrati
     expect(EXTENDED_PRICE_CATALOG_V2.length).toBeGreaterThanOrEqual(12);
     const calibration = runPricingCalibrationBenchmark();
     expect(calibration.length).toBe(10);
-    expect(calibration.every((c) => c.withinTarget15Pct)).toBe(true);
+    expect(calibration.every((c) => c.coverageStatus === 'complete' && c.withinTarget15Pct)).toBe(true);
+
+    // Rate perturbation MUST cause calibration failure (proves benchmark computes from real catalog!)
+    const perturbedCatalog = EXTENDED_PRICE_CATALOG_V2.map((r) =>
+      r.meterId === 'logs-ingested-gb' ? { ...r, rateUsd: r.rateUsd * 2 } : r,
+    );
+    const perturbedCalibration = runPricingCalibrationBenchmark({ catalog: perturbedCatalog });
+    const logsCase = perturbedCalibration.find((c) => c.configId === 'cfg-09-cw-logs-10gb')!;
+    expect(logsCase.withinTarget15Pct).toBe(false);
 
     const replay = runLocalReplay();
     const zeroDenom = reconcileForecastVsBilled({
@@ -95,13 +103,52 @@ describe('FR-04/09/13/20/21/24/26 & S03/EXT-04/05/06 Extended catalog, calibrati
       primaryUnitsPerHour: 2,
       secondaryUnitsPerHour: 100,
     });
+    // Protected workloads are priced independently of protection (never falsely reported as $0)
+    expect(protectedNat.hourlyCostUsd).toBeCloseTo(4.59, 4);
+    expect(protectedNat.coverageStatus).toBe('complete');
     expect(protectedNat.eligibleForContainment).toBe(false);
     expect(protectedNat.recommendedAction).toBe('preserve-protected-workload');
+
+    // Unsupported region returns null cost and unsupported-rate coverage (no cross-region fallback)
+    const unsupportedRegion = evaluateExtendedServiceIncident({
+      service: 'aws-vpc',
+      region: 'ap-south-1',
+      resourceId: 'nat-other-region',
+      protectionStatus: 'opted-in',
+      primaryUnitsPerHour: 2,
+      secondaryUnitsPerHour: 100,
+    });
+    expect(unsupportedRegion.coverageStatus).toBe('unsupported-rate');
+    expect(unsupportedRegion.hourlyCostUsd).toBeNull();
+    expect(unsupportedRegion.eligibleForContainment).toBe(false);
   });
 
   it('enforces standing policy >=3 approvals + revocation, timed opt-in brake with globalPause priority, and FR-13/EXT-06 notifications', async () => {
+    const makeExecAudit = (
+      seq: number,
+      outcome: DurableAuditEntry['outcome'] = 'executed-verified',
+      verificationState: DurableAuditEntry['verificationState'] = 'verified-applied',
+    ): DurableAuditEntry => ({
+      schemaVersion: SCHEMA_VERSION_V1,
+      sequence: seq,
+      correlationId: `corr-${seq}`,
+      accountAlias: WINTER_FEST_ACCOUNT,
+      region: WINTER_FEST_REGION,
+      resourceId: REHEARSAL_LAMBDA_ID,
+      actorOrPolicyRef: 'operator-winter-fest',
+      phase: 'execute',
+      operationKey: `op-exec-${seq}`,
+      proposalDigest: 'a'.repeat(64),
+      previousDigest: '0'.repeat(64),
+      entryDigest: String(seq).padStart(64, '0'),
+      outcome,
+      verificationState,
+      reason: `test audit ${seq}`,
+      recordedAtUtc: '2026-12-18T22:00:00Z',
+    });
+
     const offer2 = offerStandingPolicyAfterThreeApprovals({
-      cleanApprovalCount: 2,
+      auditEntries: [makeExecAudit(1), makeExecAudit(2)],
       standingPolicyId: 'sp-rehearsal-1',
       policyVersion: 'cedar-v1.0.0-ask-default',
       accountAlias: WINTER_FEST_ACCOUNT,
@@ -113,8 +160,28 @@ describe('FR-04/09/13/20/21/24/26 & S03/EXT-04/05/06 Extended catalog, calibrati
     });
     expect(offer2.eligible).toBe(false);
 
+    // An intervening ambiguous hold resets consecutive eligibility
+    const offerBroken = offerStandingPolicyAfterThreeApprovals({
+      auditEntries: [
+        makeExecAudit(1),
+        makeExecAudit(2),
+        makeExecAudit(3, 'held-ambiguous-write', 'attempted-unverified'),
+        makeExecAudit(4),
+      ],
+      standingPolicyId: 'sp-rehearsal-1',
+      policyVersion: 'cedar-v1.0.0-ask-default',
+      accountAlias: WINTER_FEST_ACCOUNT,
+      region: WINTER_FEST_REGION,
+      resourceId: REHEARSAL_LAMBDA_ID,
+      minConcurrencyCap: 1,
+      maxConcurrencyCap: 5,
+      expiresAtUtc: '2026-12-25T00:00:00Z',
+    });
+    expect(offerBroken.eligible).toBe(false);
+    expect(offerBroken.cleanApprovalCount).toBe(1);
+
     const offer3 = offerStandingPolicyAfterThreeApprovals({
-      cleanApprovalCount: 3,
+      auditEntries: [makeExecAudit(1), makeExecAudit(2), makeExecAudit(3)],
       standingPolicyId: 'sp-rehearsal-1',
       policyVersion: 'cedar-v1.0.0-ask-default',
       accountAlias: WINTER_FEST_ACCOUNT,
@@ -216,6 +283,8 @@ describe('FR-04/09/13/20/21/24/26 & S03/EXT-04/05/06 Extended catalog, calibrati
       measuredDeliveryDelayMs: 180,
     });
     expect(emailNotif.incidentId).toBe(chatNotif.incidentId);
+    expect(emailNotif.publishLatencyMs).toBe(420);
+    expect(emailNotif.measuredReceiptDelayMs).toBeNull();
     expect(emailNotif.authenticatedActionUrl).toContain('/v1/approvals?');
     expect(emailNotif.authenticatedActionUrl).not.toContain('taskToken');
   });

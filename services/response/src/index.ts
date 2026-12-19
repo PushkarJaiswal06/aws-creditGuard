@@ -10,3 +10,4 @@ export * from './production-telemetry.js';
 export * from './s02-lambda-workers.js';
 export * from './scheduled-investigation.js';
 export * from './policy-and-notifications.js';
+export * from './config-bootstrap.js';
