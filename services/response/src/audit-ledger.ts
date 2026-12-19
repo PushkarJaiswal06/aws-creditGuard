@@ -4,6 +4,7 @@ import {
   parseDurableAuditEntry,
   SCHEMA_VERSION_V1,
   type DurableAuditEntry,
+  type MfaAssurance,
   type ResponseOutcome,
   type ResponseVerificationState,
 } from '@credit-guard/contracts';
@@ -25,6 +26,7 @@ export async function appendDurableAuditEntry(params: {
   readonly proposalDigest: string;
   readonly outcome: ResponseOutcome;
   readonly verificationState: ResponseVerificationState;
+  readonly mfaAssurance?: MfaAssurance;
   readonly reason: string;
   readonly recordedAtUtc: string;
   readonly sha256?: (input: string) => string;
@@ -49,6 +51,7 @@ export async function appendDurableAuditEntry(params: {
       previousDigest,
       outcome: params.outcome,
       verificationState: params.verificationState,
+      ...(params.mfaAssurance !== undefined ? { mfaAssurance: params.mfaAssurance } : {}),
       reason: params.reason,
       recordedAtUtc: params.recordedAtUtc,
     }),
@@ -69,6 +72,7 @@ export async function appendDurableAuditEntry(params: {
     entryDigest,
     outcome: params.outcome,
     verificationState: params.verificationState,
+    ...(params.mfaAssurance !== undefined ? { mfaAssurance: params.mfaAssurance } : {}),
     reason: params.reason,
     recordedAtUtc: params.recordedAtUtc,
   });
@@ -121,6 +125,7 @@ export function verifyAuditChain(
         previousDigest: entry.previousDigest,
         outcome: entry.outcome,
         verificationState: entry.verificationState,
+        ...(entry.mfaAssurance !== undefined ? { mfaAssurance: entry.mfaAssurance } : {}),
         reason: entry.reason,
         recordedAtUtc: entry.recordedAtUtc,
       }),

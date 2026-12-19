@@ -70,6 +70,15 @@ import {
 } from './scheduled-investigation.js';
 import type { SnsPublishClient } from './policy-and-notifications.js';
 import { createAwsSdkSnsPublishClient } from './sns-client.js';
+import { createAwsSdkCognitoAdminUserMfaClient } from './cognito-mfa-client.js';
+import {
+  DEFAULT_ACTION_MAX_AUTH_AGE_SECONDS,
+  extractCognitoUserPoolIdFromIssuer,
+  hasClaimLevelMfaSignal,
+  resolveVerifiedMfaAssurance,
+  type CognitoAdminUserMfaClient,
+  type UnresolvedSessionClaimsCandidate,
+} from './mfa-assurance.js';
 import { prepareInvestigatorProposalForWorkflow } from './workflow.js';
 
 export type CallbackDeliveryStatus =
@@ -557,17 +566,12 @@ function decodeBase64UrlJson(segment: string): Record<string, unknown> {
   return JSON.parse(raw) as Record<string, unknown>;
 }
 
-/**
- * Verifies an HS256 JWT signature, `iss`, `aud`, `exp`, `nbf`, and `amr` claims,
- * or extracts Cognito/API Gateway HTTP API JWT authorizer claims when explicitly trusted.
- * Rejects forged body `sessionClaims`, invalid signatures, wrong issuer/audience, and unauthenticated invocations.
- */
-export function verifyInboundIdentityClaims(params: {
+function parseVerifiedJwtClaimsCandidate(params: {
   readonly event: ApprovalHttpOrApiEvent;
   readonly authConfig: ServerJwtAuthConfig;
   readonly expectedAccountAlias: string;
   readonly expectedAwsAccountId: string;
-}): VerifiedSessionClaims {
+}): UnresolvedSessionClaimsCandidate {
   const rawAuthHeader =
     params.event.authorizationHeader ??
     params.event.headers?.['authorization'] ??
@@ -654,6 +658,12 @@ export function verifyInboundIdentityClaims(params: {
   }
 
   const sub = String(rawClaims['sub'] ?? '');
+  const verifiedUsername =
+    typeof rawClaims['username'] === 'string' && rawClaims['username'].trim()
+      ? rawClaims['username'].trim()
+      : typeof rawClaims['cognito:username'] === 'string' && rawClaims['cognito:username'].trim()
+        ? rawClaims['cognito:username'].trim()
+        : undefined;
   const rolesRaw = rawClaims['roles'] ?? rawClaims['cognito:groups'];
   const roles = Array.isArray(rolesRaw)
     ? rolesRaw.map(String)
@@ -687,10 +697,10 @@ export function verifyInboundIdentityClaims(params: {
     );
   }
 
-  return parseWithBoundary('VerifiedSessionClaims', VerifiedSessionClaimsSchema, {
-    schemaVersion: SCHEMA_VERSION_V1,
+  return {
     issuer: String(rawClaims['iss']),
     subjectId: sub,
+    ...(verifiedUsername !== undefined ? { username: verifiedUsername } : {}),
     accountAlias: String(rawClaims['account_alias'] ?? params.expectedAccountAlias),
     expectedAwsAccountId: String(
       rawClaims['aws_account_id'] ?? params.expectedAwsAccountId,
@@ -700,7 +710,57 @@ export function verifyInboundIdentityClaims(params: {
     expiresAtUtc: new Date(expSec * 1000).toISOString(),
     amr: normalizedAmr,
     tokenId: String(rawClaims['jti'] ?? ''),
+  };
+}
+
+/**
+ * Verifies an HS256 JWT signature, `iss`, `aud`, `exp`, `nbf`, and `amr` claims,
+ * or extracts Cognito/API Gateway HTTP API JWT authorizer claims when explicitly trusted.
+ * Remains strictly claim-based (sync): rejects empty `amr`.
+ * For Cognito tokens without `amr`, both the dashboard and approval worker must call
+ * `resolveAuthenticatedSessionClaims(...)` instead.
+ */
+export function verifyInboundIdentityClaims(params: {
+  readonly event: ApprovalHttpOrApiEvent;
+  readonly authConfig: ServerJwtAuthConfig;
+  readonly expectedAccountAlias: string;
+  readonly expectedAwsAccountId: string;
+}): VerifiedSessionClaims {
+  const candidate = parseVerifiedJwtClaimsCandidate(params);
+  return parseWithBoundary('VerifiedSessionClaims', VerifiedSessionClaimsSchema, {
+    schemaVersion: SCHEMA_VERSION_V1,
+    ...candidate,
+    ...(hasClaimLevelMfaSignal(candidate.amr) ? { mfaAssurance: 'claim-amr' as const } : {}),
   });
+}
+
+/**
+ * Single shared identity + MFA-assurance resolver used by BOTH the dashboard server
+ * and the deployed approval Lambda worker.
+ * - Verifies JWT signature/authorizer boundary, `iss`, `aud`/`client_id`, `exp`, and `auth_time` recency.
+ * - Accepts claim-level `amr` (`claim-amr`) OR pool-scoped read-only `AdminGetUser` TOTP verification
+ *   (`pool-required-totp`) using `username` taken ONLY from verified JWT claims.
+ * - Never fabricates `amr` and fails closed on every error.
+ */
+export async function resolveAuthenticatedSessionClaims(params: {
+  readonly event: ApprovalHttpOrApiEvent;
+  readonly authConfig: ServerJwtAuthConfig;
+  readonly expectedAccountAlias: string;
+  readonly expectedAwsAccountId: string;
+  readonly serviceClock: () => string;
+  readonly maxAuthAgeSeconds?: number;
+  readonly cognitoUserPoolId?: string;
+  readonly cognitoMfaClient?: CognitoAdminUserMfaClient;
+}): Promise<VerifiedSessionClaims> {
+  const candidate = parseVerifiedJwtClaimsCandidate(params);
+  const resolved = await resolveVerifiedMfaAssurance({
+    candidate,
+    serviceClock: params.serviceClock,
+    maxAuthAgeSeconds: params.maxAuthAgeSeconds,
+    cognitoUserPoolId: params.cognitoUserPoolId,
+    cognitoMfaClient: params.cognitoMfaClient,
+  });
+  return resolved.claims;
 }
 
 export async function authenticateServerSessionActor(params: {
@@ -739,15 +799,17 @@ export async function authenticateServerSessionActor(params: {
   }
 
   const mfaSatisfied =
-    claims.amr.includes('mfa') || claims.amr.includes('hwk') || claims.amr.includes('otp');
+    claims.mfaAssurance === 'pool-required-totp' || hasClaimLevelMfaSignal(claims.amr);
   if (!mfaSatisfied) {
     throw new ContractValidationError(
       'INVALID_CONTRACT',
       'MfaRequired',
-      'Verified session claims lack MFA authentication method reference (amr)',
+      'Verified session claims lack MFA authentication method reference (amr) or pool-required-totp assurance',
       [{ path: 'amr', message: 'MFA assurance required' }],
     );
   }
+  const mfaAssurance =
+    claims.mfaAssurance ?? (hasClaimLevelMfaSignal(claims.amr) ? 'claim-amr' : undefined);
 
   const trustedActor = await params.store.getTrustedActorIdentity(claims.subjectId);
   if (!trustedActor) {
@@ -789,6 +851,7 @@ export async function authenticateServerSessionActor(params: {
     authenticatedAtUtc: claims.authTimeUtc,
     sessionExpiresAtUtc: claims.expiresAtUtc,
     mfaVerified: true,
+    ...(mfaAssurance ? { mfaAssurance } : {}),
   });
 }
 
@@ -797,6 +860,9 @@ export interface S02WorkerDependencies {
   readonly lambdaClient: LambdaConcurrencyControlClient;
   readonly callbackClient: StepFunctionsCallbackClient;
   readonly authConfig: ServerJwtAuthConfig;
+  readonly cognitoUserPoolId?: string;
+  readonly cognitoMfaClient?: CognitoAdminUserMfaClient;
+  readonly maxActionAuthAgeSeconds?: number;
   readonly serviceClock: () => string;
   readonly accountAlias: string;
   readonly expectedAwsAccountId: string;
@@ -1011,11 +1077,15 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
     async approvalEndpointHandler(rawEvent) {
       const nowUtc = parseWithBoundary('nowUtc', UtcTimestampSchema, deps.serviceClock());
       const event = normalizeApprovalHttpEvent(rawEvent);
-      const claims = verifyInboundIdentityClaims({
+      const claims = await resolveAuthenticatedSessionClaims({
         event: rawEvent,
         authConfig: deps.authConfig,
         expectedAccountAlias: deps.accountAlias,
         expectedAwsAccountId: deps.expectedAwsAccountId,
+        serviceClock: deps.serviceClock,
+        maxAuthAgeSeconds: deps.maxActionAuthAgeSeconds ?? DEFAULT_ACTION_MAX_AUTH_AGE_SECONDS,
+        cognitoUserPoolId: deps.cognitoUserPoolId,
+        cognitoMfaClient: deps.cognitoMfaClient,
       });
       const actor = await authenticateServerSessionActor({
         store: deps.store,
@@ -1728,6 +1798,10 @@ function buildRuntimeHandlersFromEnv(): S02WorkerHandlers {
   const expectedIssuer = process.env['CREDIT_GUARD_AUTH_ISSUER'] ?? '';
   const expectedAudience = process.env['CREDIT_GUARD_AUTH_AUDIENCE'] ?? '';
   const trustApiGatewayAuthorizer = process.env['CREDIT_GUARD_TRUST_APIGW_AUTH'] === 'true';
+  const cognitoUserPoolId =
+    process.env['CREDIT_GUARD_COGNITO_USER_POOL_ID'] ||
+    extractCognitoUserPoolIdFromIssuer(expectedIssuer, region) ||
+    '';
   const queueBaseUrl = process.env['CREDIT_GUARD_SQS_BASE_URL'] ?? '';
   const stateMachineArn = process.env['CREDIT_GUARD_STATE_MACHINE_ARN'] ?? '';
   const topicArn = process.env['CREDIT_GUARD_OPERATOR_TOPIC_ARN'] ?? '';
@@ -1783,6 +1857,16 @@ function buildRuntimeHandlersFromEnv(): S02WorkerHandlers {
       expectedAudience,
       trustApiGatewayAuthorizer,
     },
+    ...(cognitoUserPoolId
+      ? {
+          cognitoUserPoolId,
+          cognitoMfaClient: createAwsSdkCognitoAdminUserMfaClient({
+            region,
+            expectedAwsAccountId,
+            userPoolId: cognitoUserPoolId,
+          }),
+        }
+      : {}),
     serviceClock: () => new Date().toISOString(),
     accountAlias,
     expectedAwsAccountId,

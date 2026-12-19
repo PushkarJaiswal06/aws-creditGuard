@@ -107,7 +107,7 @@ function signTestJwt(sub = 'operator-winter-fest'): string {
       account_alias: WINTER_FEST_ACCOUNT,
       aws_account_id: EXPECTED_ACCOUNT_ID,
       roles: ['credit-guard:approver', 'credit-guard:undo-operator'],
-      auth_time: Math.floor(Date.parse('2026-12-18T22:00:00Z') / 1000),
+      auth_time: Math.floor(Date.parse('2026-12-18T22:24:00Z') / 1000),
       exp: Math.floor(Date.parse('2026-12-19T06:00:00Z') / 1000),
       amr: ['SOFTWARE_TOKEN_MFA'],
       jti: `r20-jti-${sub}`,

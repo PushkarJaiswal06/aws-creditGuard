@@ -3,8 +3,12 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  verifyInboundIdentityClaims,
+  DEFAULT_ACTION_MAX_AUTH_AGE_SECONDS,
+  DEFAULT_VIEW_MAX_AUTH_AGE_SECONDS,
+  hasClaimLevelMfaSignal,
+  resolveAuthenticatedSessionClaims,
   type ApprovalHttpOrApiEvent,
+  type CognitoAdminUserMfaClient,
   type ServerJwtAuthConfig,
 } from '@credit-guard/response';
 import type { VerifiedSessionClaims } from '@credit-guard/contracts';
@@ -16,6 +20,12 @@ import {
   type OnboardingProfile,
 } from './dashboard-model.js';
 
+import {
+  buildSafeAuthDiagnostic,
+  classifyAuthError,
+  isAuthDiagnosticsEnabled,
+  type SafeAuthDiagnostic,
+} from './auth-diagnostics.js';
 import type { DashboardIncidentDataProvider } from './durable-state-provider.js';
 
 export interface DashboardSettingsPersistence {
@@ -27,6 +37,10 @@ export interface DashboardServerOptions {
   readonly initialState: DashboardState;
   readonly authConfig: ServerJwtAuthConfig;
   readonly verifyBrowserToken?: (token: string) => Promise<Record<string, unknown>>;
+  readonly cognitoUserPoolId?: string;
+  readonly cognitoMfaClient?: CognitoAdminUserMfaClient;
+  readonly maxViewAuthAgeSeconds?: number;
+  readonly maxActionAuthAgeSeconds?: number;
   readonly expectedAccountAlias: string;
   readonly expectedAwsAccountId: string;
   readonly approvalHandler: (event: ApprovalHttpOrApiEvent) => Promise<unknown>;
@@ -36,6 +50,7 @@ export interface DashboardServerOptions {
   readonly settingsPersistence?: DashboardSettingsPersistence;
   readonly stateProvider?: DashboardIncidentDataProvider;
   readonly simulatorLoopbackOnly?: boolean;
+  readonly devDiagnostics?: boolean;
   readonly cognitoDomain?: string;
   readonly cognitoRedirectUri?: string;
   readonly onApprovalResult?: (params: {
@@ -179,27 +194,66 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
 } {
   const webDistDir = options.webDistDir ?? DEFAULT_WEB_DIST_DIR;
   const serviceClock = options.serviceClock ?? (() => new Date().toISOString());
+  const devDiagnosticsEnabled = isAuthDiagnosticsEnabled(options.devDiagnostics);
   const sessionStates = new Map<string, DashboardState>();
   const revokedTokenIds = new Set<string>();
+
+  const sendAuthError = (
+    res: ServerResponse,
+    corsHeaders: Record<string, string>,
+    auth: { readonly status: number; readonly error: string; readonly diagnostic?: SafeAuthDiagnostic },
+  ): void => {
+    if (devDiagnosticsEnabled && auth.diagnostic) {
+      // Safe metadata only: reason code, allow-listed token_use enum, and claim key names (never values).
+      console.warn(`[credit-guard auth-diag] ${JSON.stringify(auth.diagnostic)}`);
+      sendJson(res, corsHeaders, auth.status, {
+        error: auth.error,
+        diagnostic: auth.diagnostic,
+      });
+      return;
+    }
+    sendJson(res, corsHeaders, auth.status, { error: auth.error });
+  };
 
   const scopeKeyForClaims = (claims: VerifiedSessionClaims): string =>
     `${claims.accountAlias}::${claims.subjectId}`;
 
   const authenticateRequest = async (
     req: IncomingMessage,
+    maxAuthAgeSeconds = options.maxViewAuthAgeSeconds ?? DEFAULT_VIEW_MAX_AUTH_AGE_SECONDS,
   ): Promise<
     | { readonly ok: true; readonly claims: VerifiedSessionClaims; readonly scopeKey: string; readonly mfaAssured: boolean }
-    | { readonly ok: false; readonly status: number; readonly error: string }> => {
+    | { readonly ok: false; readonly status: number; readonly error: string; readonly diagnostic?: SafeAuthDiagnostic }
+  > => {
     const authHeader = req.headers['authorization'];
     if (typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) {
-      return { ok: false, status: 401, error: 'AuthenticationRequired' };
+      return {
+        ok: false,
+        status: 401,
+        error: 'AuthenticationRequired',
+        ...(devDiagnosticsEnabled
+          ? { diagnostic: buildSafeAuthDiagnostic({ reasonCode: 'missing-token' }) }
+          : {}),
+      };
     }
+    const rawToken = authHeader.slice('Bearer '.length).trim();
+    if (!rawToken) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'AuthenticationRequired',
+        ...(devDiagnosticsEnabled
+          ? { diagnostic: buildSafeAuthDiagnostic({ reasonCode: 'missing-token' }) }
+          : {}),
+      };
+    }
+    let verified: Record<string, unknown> | undefined;
     let claims: VerifiedSessionClaims;
     try {
-      const verified = options.verifyBrowserToken
-        ? await options.verifyBrowserToken(authHeader.slice('Bearer '.length))
+      verified = options.verifyBrowserToken
+        ? await options.verifyBrowserToken(rawToken)
         : undefined;
-      claims = verifyInboundIdentityClaims({
+      claims = await resolveAuthenticatedSessionClaims({
         event: {
           authorizationHeader: authHeader,
           headers: { authorization: authHeader },
@@ -208,35 +262,122 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
         authConfig: options.authConfig,
         expectedAccountAlias: options.expectedAccountAlias,
         expectedAwsAccountId: options.expectedAwsAccountId,
+        serviceClock,
+        maxAuthAgeSeconds,
+        cognitoUserPoolId: options.cognitoUserPoolId,
+        cognitoMfaClient: options.cognitoMfaClient,
       });
     } catch (err) {
       return {
         ok: false,
         status: 401,
         error: err instanceof Error ? err.message : 'InvalidBearerToken',
+        ...(devDiagnosticsEnabled
+          ? {
+              diagnostic: buildSafeAuthDiagnostic({
+                reasonCode: classifyAuthError(err),
+                ...(verified ? { claims: verified } : { rawToken }),
+              }),
+            }
+          : {}),
       };
     }
 
     const nowMs = Date.parse(serviceClock());
-    if (nowMs < Date.parse(claims.authTimeUtc) || nowMs >= Date.parse(claims.expiresAtUtc)) {
-      return { ok: false, status: 401, error: 'SessionExpired' };
+    if (nowMs >= Date.parse(claims.expiresAtUtc)) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'SessionExpired',
+        ...(devDiagnosticsEnabled
+          ? {
+              diagnostic: buildSafeAuthDiagnostic({
+                reasonCode: 'expired',
+                ...(verified ? { claims: verified } : { rawToken }),
+              }),
+            }
+          : {}),
+      };
+    }
+    if (nowMs < Date.parse(claims.authTimeUtc)) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'SessionExpired',
+        ...(devDiagnosticsEnabled
+          ? {
+              diagnostic: buildSafeAuthDiagnostic({
+                reasonCode: 'auth-time-stale',
+                ...(verified ? { claims: verified } : { rawToken }),
+              }),
+            }
+          : {}),
+      };
     }
     if (claims.tokenId && revokedTokenIds.has(claims.tokenId)) {
-      return { ok: false, status: 401, error: 'SessionRevoked' };
+      return {
+        ok: false,
+        status: 401,
+        error: 'SessionRevoked',
+        ...(devDiagnosticsEnabled
+          ? {
+              diagnostic: buildSafeAuthDiagnostic({
+                reasonCode: 'session-revoked',
+                ...(verified ? { claims: verified } : { rawToken }),
+              }),
+            }
+          : {}),
+      };
     }
     if (
       claims.accountAlias !== options.expectedAccountAlias ||
       claims.expectedAwsAccountId !== options.expectedAwsAccountId
     ) {
-      return { ok: false, status: 403, error: 'AccountScopeDenied' };
+      return {
+        ok: false,
+        status: 403,
+        error: 'AccountScopeDenied',
+        ...(devDiagnosticsEnabled
+          ? {
+              diagnostic: buildSafeAuthDiagnostic({
+                reasonCode: 'account-scope-denied',
+                ...(verified ? { claims: verified } : { rawToken }),
+              }),
+            }
+          : {}),
+      };
     }
     const mfaAssured =
-      claims.amr.includes('mfa') || claims.amr.includes('hwk') || claims.amr.includes('otp');
+      claims.mfaAssurance === 'pool-required-totp' || hasClaimLevelMfaSignal(claims.amr);
     if (!mfaAssured) {
-      return { ok: false, status: 401, error: 'MfaRequired' };
+      return {
+        ok: false,
+        status: 401,
+        error: 'MfaRequired',
+        ...(devDiagnosticsEnabled
+          ? {
+              diagnostic: buildSafeAuthDiagnostic({
+                reasonCode: 'missing-mfa-signal',
+                ...(verified ? { claims: verified } : { rawToken }),
+              }),
+            }
+          : {}),
+      };
     }
     if (!isAuthorizedDashboardRole(claims)) {
-      return { ok: false, status: 403, error: 'InsufficientRole' };
+      return {
+        ok: false,
+        status: 403,
+        error: 'InsufficientRole',
+        ...(devDiagnosticsEnabled
+          ? {
+              diagnostic: buildSafeAuthDiagnostic({
+                reasonCode: 'missing-role',
+                ...(verified ? { claims: verified } : { rawToken }),
+              }),
+            }
+          : {}),
+      };
     }
     return {
       ok: true,
@@ -271,6 +412,7 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
       issuer: claims.issuer,
       audience: options.authConfig.expectedAudience,
       mfaAssured,
+      mfaAssurance: claims.mfaAssurance ?? (hasClaimLevelMfaSignal(claims.amr) ? 'claim-amr' : null),
       roles: claims.roles,
       expiresAtUtc: claims.expiresAtUtc,
     });
@@ -347,7 +489,7 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
       if (method === 'GET' && urlPath === '/api/incidents') {
         const auth = await authenticateRequest(req);
         if (!auth.ok) {
-          sendJson(res, cors.headers, auth.status, { error: auth.error });
+          sendAuthError(res, cors.headers, auth);
           return;
         }
         const incidents = options.stateProvider?.listIncidents
@@ -375,7 +517,7 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
       if (method === 'GET' && (urlPath === '/api/state' || urlPath === '/api/dashboard-state')) {
         const auth = await authenticateRequest(req);
         if (!auth.ok) {
-          sendJson(res, cors.headers, auth.status, { error: auth.error });
+          sendAuthError(res, cors.headers, auth);
           return;
         }
         const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -395,7 +537,7 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
       if (method === 'POST' && urlPath === '/api/onboarding') {
         const auth = await authenticateRequest(req);
         if (!auth.ok) {
-          sendJson(res, cors.headers, auth.status, { error: auth.error });
+          sendAuthError(res, cors.headers, auth);
           return;
         }
         const currentUserState = await getOrInitUserState(auth.claims, auth.mfaAssured);
@@ -440,7 +582,7 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
       if (method === 'POST' && urlPath === '/api/session') {
         const auth = await authenticateRequest(req);
         if (!auth.ok) {
-          sendJson(res, cors.headers, auth.status, { error: auth.error });
+          sendAuthError(res, cors.headers, auth);
           return;
         }
         const userState = await getOrInitUserState(auth.claims, auth.mfaAssured);
@@ -451,7 +593,7 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
       if (method === 'POST' && urlPath === '/api/session/sign-out') {
         const auth = await authenticateRequest(req);
         if (!auth.ok) {
-          sendJson(res, cors.headers, auth.status, { error: auth.error });
+          sendAuthError(res, cors.headers, auth);
           return;
         }
         if (auth.claims.tokenId) {
@@ -475,9 +617,12 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
       }
 
       if (method === 'POST' && urlPath === '/v1/approvals') {
-        const auth = await authenticateRequest(req);
+        const auth = await authenticateRequest(
+          req,
+          options.maxActionAuthAgeSeconds ?? DEFAULT_ACTION_MAX_AUTH_AGE_SECONDS,
+        );
         if (!auth.ok) {
-          sendJson(res, cors.headers, auth.status, { error: auth.error });
+          sendAuthError(res, cors.headers, auth);
           return;
         }
         const rawChunks: Buffer[] = [];

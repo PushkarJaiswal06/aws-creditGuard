@@ -1,5 +1,9 @@
 import type { AddressInfo } from 'node:net';
-import { createAwsSdkDynamoDbResponseStore } from '@credit-guard/response';
+import {
+  createAwsSdkCognitoAdminUserMfaClient,
+  createAwsSdkDynamoDbResponseStore,
+  extractCognitoUserPoolIdFromIssuer,
+} from '@credit-guard/response';
 import { createInitialDashboardState } from './dashboard-model.js';
 import { createDurableDashboardStateProvider } from './durable-state-provider.js';
 import { createDashboardHttpServer } from './server.js';
@@ -64,6 +68,10 @@ export function buildLiveDashboardServerFromEnv(env: NodeJS.ProcessEnv = process
   });
 
   const apiEndpoint = `${approvalApiUrl.replace(/\/$/, '')}/v1/approvals`;
+  const cognitoUserPoolId =
+    env['CREDIT_GUARD_COGNITO_USER_POOL_ID'] ||
+    extractCognitoUserPoolIdFromIssuer(expectedIssuer, region) ||
+    '';
 
   return createDashboardHttpServer({
     initialState,
@@ -72,6 +80,16 @@ export function buildLiveDashboardServerFromEnv(env: NodeJS.ProcessEnv = process
       clientId: expectedAudience,
       region,
     }),
+    ...(cognitoUserPoolId
+      ? {
+          cognitoUserPoolId,
+          cognitoMfaClient: createAwsSdkCognitoAdminUserMfaClient({
+            region,
+            expectedAwsAccountId,
+            userPoolId: cognitoUserPoolId,
+          }),
+        }
+      : {}),
     authConfig: {
       expectedIssuer,
       expectedAudience,
@@ -80,6 +98,7 @@ export function buildLiveDashboardServerFromEnv(env: NodeJS.ProcessEnv = process
     expectedAccountAlias: accountAlias,
     expectedAwsAccountId,
     simulatorLoopbackOnly: false,
+    devDiagnostics: env['CREDIT_GUARD_AUTH_DIAGNOSTICS'] === 'true',
     ...(allowedOrigins.length > 0 ? { allowedOrigins } : {}),
     ...(cognitoDomain ? { cognitoDomain } : {}),
     ...(cognitoRedirectUri ? { cognitoRedirectUri } : {}),

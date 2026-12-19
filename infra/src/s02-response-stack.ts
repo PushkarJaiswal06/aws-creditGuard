@@ -607,6 +607,9 @@ export class CreditGuardS02ResponseStack extends Stack {
         : [props.jwtAudience]
       : undefined;
 
+    let resolvedCognitoUserPoolId: string | undefined;
+    let resolvedCognitoUserPoolArn: string | undefined;
+
     if (!resolvedIssuer) {
       const operatorPool = new cognito.UserPool(this, 'OperatorIdentityPool', {
         userPoolName: `credit-guard-operators-${accountAlias}`,
@@ -615,17 +618,21 @@ export class CreditGuardS02ResponseStack extends Stack {
         signInAliases: { email: true },
         removalPolicy: RemovalPolicy.DESTROY,
       });
+      resolvedCognitoUserPoolId = operatorPool.userPoolId;
+      resolvedCognitoUserPoolArn = operatorPool.userPoolArn;
       const operatorClient = operatorPool.addClient('OperatorApiClient', {
         authFlows: { userSrp: true },
         generateSecret: false,
-        ...(props.enableManagedLogin ? {
-          oAuth: {
-            flows: { authorizationCodeGrant: true },
-            scopes: [cognito.OAuthScope.OPENID, cognito.OAuthScope.EMAIL, cognito.OAuthScope.PROFILE],
-            callbackUrls: ['http://localhost:4174/'],
-            logoutUrls: ['http://localhost:4174/'],
-          },
-        } : {}),
+        ...(props.enableManagedLogin
+          ? {
+              oAuth: {
+                flows: { authorizationCodeGrant: true, implicitCodeGrant: false },
+                scopes: [cognito.OAuthScope.OPENID, cognito.OAuthScope.EMAIL, cognito.OAuthScope.PROFILE],
+                callbackUrls: ['http://localhost:4174/'],
+                logoutUrls: ['http://localhost:4174/'],
+              },
+            }
+          : { disableOAuth: true }),
       });
       if (props.enableManagedLogin) {
         const suffix = createHash('sha256').update(`${props.expectedAwsAccountId}:${region}:${accountAlias}`).digest('hex').slice(0, 16);
@@ -645,8 +652,33 @@ export class CreditGuardS02ResponseStack extends Stack {
       }
       resolvedIssuer = operatorPool.userPoolProviderUrl;
       resolvedAudiences = resolvedAudiences ?? [operatorClient.userPoolClientId];
-    } else if (!resolvedAudiences || resolvedAudiences.length === 0) {
-      resolvedAudiences = ['credit-guard-operator-api'];
+    } else {
+      const issuerPrefix = `https://cognito-idp.${region}.amazonaws.com/`;
+      if (resolvedIssuer.startsWith(issuerPrefix)) {
+        const parsedPoolId = resolvedIssuer.slice(issuerPrefix.length);
+        if (
+          parsedPoolId.startsWith(`${region}_`) &&
+          /^[a-z0-9-]+_[A-Za-z0-9]+$/.test(parsedPoolId)
+        ) {
+          resolvedCognitoUserPoolId = parsedPoolId;
+          resolvedCognitoUserPoolArn = `arn:aws:cognito-idp:${region}:${props.expectedAwsAccountId}:userpool/${parsedPoolId}`;
+        }
+      }
+      if (!resolvedAudiences || resolvedAudiences.length === 0) {
+        resolvedAudiences = ['credit-guard-operator-api'];
+      }
+    }
+
+    if (resolvedCognitoUserPoolArn) {
+      // Read-only MFA enrollment lookup scoped to this single Cognito User Pool ARN only.
+      this.approvalCallbackRole.addToPolicy(
+        new iam.PolicyStatement({
+          sid: 'AdminGetUserMfaAssuranceOnOperatorPoolOnly',
+          effect: iam.Effect.ALLOW,
+          actions: ['cognito-idp:AdminGetUser'],
+          resources: [resolvedCognitoUserPoolArn],
+        }),
+      );
     }
 
     this.initCallbackFunction = makeWorkerFn(
@@ -665,6 +697,9 @@ export class CreditGuardS02ResponseStack extends Stack {
         CREDIT_GUARD_AUTH_ISSUER: resolvedIssuer,
         CREDIT_GUARD_AUTH_AUDIENCE: resolvedAudiences[0]!,
         CREDIT_GUARD_TRUST_APIGW_AUTH: 'true',
+        ...(resolvedCognitoUserPoolId
+          ? { CREDIT_GUARD_COGNITO_USER_POOL_ID: resolvedCognitoUserPoolId }
+          : {}),
       },
     );
     this.retryOutboxFunction = makeWorkerFn(

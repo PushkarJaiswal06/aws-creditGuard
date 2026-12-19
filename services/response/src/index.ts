@@ -11,3 +11,5 @@ export * from './s02-lambda-workers.js';
 export * from './scheduled-investigation.js';
 export * from './policy-and-notifications.js';
 export * from './config-bootstrap.js';
+export * from './mfa-assurance.js';
+export * from './cognito-mfa-client.js';
