@@ -7,6 +7,7 @@ import { IncidentWorkspace } from './components/IncidentWorkspace';
 import { SignInModal } from './components/SignInModal';
 import { TopBar } from './components/TopBar';
 import type { DashboardState, OperatorSessionSummary } from './types';
+import { completeCognitoLogin } from './cognito-login';
 
 interface PublicConfig {
   readonly issuer: string;
@@ -42,11 +43,26 @@ export function App() {
   const [signInOpen, setSignInOpen] = useState(false);
 
   const loadState = useCallback(async (tokenOverride?: string, incidentOverride?: string) => {
-    const token = tokenOverride ?? bearerToken;
+    let token = tokenOverride ?? bearerToken;
     try {
       const cfgRes = await fetch('/api/public-config');
       if (cfgRes.ok) {
-        setPublicConfig((await cfgRes.json()) as PublicConfig);
+        const config = (await cfgRes.json()) as PublicConfig;
+        setPublicConfig(config);
+        if (!token && config.cognitoDomain) {
+          const returnedToken = await completeCognitoLogin({
+            domain: config.cognitoDomain, clientId: config.audience,
+            redirectUri: config.cognitoRedirectUri ?? `${window.location.origin}/`,
+          });
+          if (returnedToken) {
+            const sessionResponse = await fetch('/api/session', {
+              method: 'POST', headers: { authorization: `Bearer ${returnedToken}` },
+            });
+            if (!sessionResponse.ok) throw new Error('Operator MFA session could not be verified');
+            token = returnedToken;
+            setBearerToken(returnedToken);
+          }
+        }
       }
       if (!token) {
         setState(null);

@@ -3,6 +3,7 @@ import { createAwsSdkDynamoDbResponseStore } from '@credit-guard/response';
 import { createInitialDashboardState } from './dashboard-model.js';
 import { createDurableDashboardStateProvider } from './durable-state-provider.js';
 import { createDashboardHttpServer } from './server.js';
+import { createCognitoBrowserTokenVerifier } from './cognito-jwt.js';
 
 /**
  * Real AWS-backed operator dashboard server launcher.
@@ -66,6 +67,11 @@ export function buildLiveDashboardServerFromEnv(env: NodeJS.ProcessEnv = process
 
   return createDashboardHttpServer({
     initialState,
+    verifyBrowserToken: createCognitoBrowserTokenVerifier({
+      issuer: expectedIssuer,
+      clientId: expectedAudience,
+      region,
+    }),
     authConfig: {
       expectedIssuer,
       expectedAudience,

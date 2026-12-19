@@ -24,6 +24,7 @@ export function buildS02DeployApp(overrides?: {
   readonly operatorEmail?: string;
   readonly dashboardBaseUrl?: string;
   readonly investigationScheduleEnabled?: boolean;
+  readonly enableManagedLogin?: boolean;
 }): App {
   const app = new App({ analyticsReporting: false });
   const accountAlias =
@@ -44,6 +45,7 @@ export function buildS02DeployApp(overrides?: {
   const targetFunctionName =
     overrides?.targetFunctionName ??
     (app.node.tryGetContext('targetFunctionName') as string | undefined) ??
+    process.env['CREDIT_GUARD_TARGET_FUNCTION_NAME'] ??
     'winter-fest-rehearsal-clip-processor';
   const bedrockModelId =
     overrides?.bedrockModelId ??
@@ -73,6 +75,8 @@ export function buildS02DeployApp(overrides?: {
     ...(operatorEmail ? { operatorEmail } : {}),
     ...(dashboardBaseUrl ? { dashboardBaseUrl } : {}),
     investigationScheduleEnabled,
+    enableManagedLogin: overrides?.enableManagedLogin ??
+      (process.env['CREDIT_GUARD_MANAGED_LOGIN_ENABLED'] === 'true'),
   });
   return app;
 }

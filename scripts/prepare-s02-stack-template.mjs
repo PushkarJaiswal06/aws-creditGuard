@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 // pilot bucket. This avoids a general-purpose CDK bootstrap in the account.
 const account = process.env.CREDIT_GUARD_EXPECTED_ACCOUNT_ID;
 const key = process.env.CREDIT_GUARD_S02_ASSET_KEY;
+const expectedTargetArn = `arn:aws:lambda:us-east-1:${account}:function:credit-guard-s02-pilot-rehearsal`;
 if (!/^\d{12}$/.test(account ?? '') || !/^workers-[a-f0-9]{64}\.zip$/.test(key ?? '')) {
   throw new Error('Expected scoped account and content-addressed Lambda asset');
 }
@@ -18,8 +19,13 @@ for (const resource of Object.values(template.Resources)) {
     const props = resource.Properties;
     if (props.Code?.S3Bucket !== `cdk-hnb659fds-assets-${account}-us-east-1` ||
         typeof props.Code.S3Key !== 'string' ||
-        props.Environment?.Variables?.CREDIT_GUARD_MUTATIONS_ENABLED !== 'false') {
+        props.Environment?.Variables?.CREDIT_GUARD_MUTATIONS_ENABLED !== 'false' ||
+        props.Environment?.Variables?.CREDIT_GUARD_ALLOWED_MUTATION_ARN !== expectedTargetArn) {
       throw new Error('Unexpected worker asset or mutation configuration');
+    }
+    if (props.Handler === 'index.scheduledInvestigatorHandler' &&
+      props.Environment.Variables.CREDIT_GUARD_TARGET_FUNCTION_NAME !== 'credit-guard-s02-pilot-rehearsal') {
+      throw new Error('Scheduled investigator target mismatch');
     }
     props.Code = { S3Bucket: bucket, S3Key: key };
     functions++;
@@ -31,6 +37,30 @@ for (const resource of Object.values(template.Resources)) {
   }
 }
 if (functions !== 9) throw new Error('Unexpected worker count');
+if (process.env.CREDIT_GUARD_S02_MANUAL_STAGE === 'true') {
+  // CloudFormation's API Gateway V2 stage provider adds system tags and can
+  // require an undocumented TagResource IAM action on the stage collection.
+  // Create the untagged default stage after the authenticated route exists.
+  const stages = Object.entries(template.Resources).filter(([, r]) => r.Type === 'AWS::ApiGatewayV2::Stage');
+  if (stages.length !== 1 || stages[0][1].Properties?.StageName !== '$default' ||
+      stages[0][1].Properties?.AutoDeploy !== true) throw new Error('Unexpected default API stage');
+  const [logicalId] = stages[0];
+  delete template.Resources[logicalId];
+  if (JSON.stringify(template).includes(logicalId)) throw new Error('Stage still referenced by stack resource');
+  console.log('Default API stage must be created after the stack completes');
+}
+if (process.env.CREDIT_GUARD_S02_MANUAL_SUBSCRIPTION === 'true') {
+  // A pending email confirmation is not a usable subscription ARN during
+  // rollback. Subscribe after successful stack creation instead.
+  const subscriptions = Object.entries(template.Resources).filter(([, r]) => r.Type === 'AWS::SNS::Subscription');
+  if (subscriptions.length !== 1 || subscriptions[0][1].Properties?.Protocol !== 'email') {
+    throw new Error('Unexpected operator subscription');
+  }
+  const [logicalId] = subscriptions[0];
+  delete template.Resources[logicalId];
+  if (JSON.stringify(template).includes(logicalId)) throw new Error('Subscription still referenced by stack resource');
+  console.log('Operator email subscription must be created after the stack completes');
+}
 delete template.Parameters?.BootstrapVersion;
 delete template.Rules?.CheckBootstrapVersion;
 const body = JSON.stringify(template);

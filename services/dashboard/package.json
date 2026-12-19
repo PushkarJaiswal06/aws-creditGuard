@@ -18,7 +18,8 @@
   "dependencies": {
     "@credit-guard/contracts": "workspace:*",
     "@credit-guard/estimator": "workspace:*",
-    "@credit-guard/response": "workspace:*"
+    "@credit-guard/response": "workspace:*",
+    "aws-jwt-verify": "5.1.0"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",

@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { KeyRound, ShieldCheck, X } from 'lucide-react';
 import type { OperatorSessionSummary } from '../types';
+import { beginCognitoLogin } from '../cognito-login';
 
 interface SignInModalProps {
   readonly open: boolean;
@@ -89,12 +90,16 @@ export function SignInModal({
               <p className="mt-0.5 text-sky-800">
                 Authenticate directly via the configured Cognito Hosted UI domain to obtain a short-lived MFA token.
               </p>
-              <a
-                href={`https://${cognitoDomain.replace(/^https?:\/\//, '').replace(/\/$/, '')}/login?client_id=${encodeURIComponent(session.audience)}&response_type=token&scope=openid+profile+email&redirect_uri=${encodeURIComponent(cognitoRedirectUri ?? window.location.origin)}`}
+              <button
+                type="button"
+                onClick={() => void beginCognitoLogin({
+                  domain: cognitoDomain, clientId: session.audience,
+                  redirectUri: cognitoRedirectUri ?? `${window.location.origin}/`,
+                }).catch(() => setError('Could not start Cognito sign-in.'))}
                 className="mt-2 inline-flex items-center rounded-lg bg-sky-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-800"
               >
                 Open Cognito Hosted UI Sign-In
-              </a>
+              </button>
             </div>
           )}
 

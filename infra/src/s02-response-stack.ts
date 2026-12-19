@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
   AccountAliasSchema,
@@ -45,6 +46,7 @@ export interface CreditGuardS02ResponseStackProps extends StackProps {
   readonly operatorEmail?: string;
   readonly dashboardBaseUrl?: string;
   readonly investigationScheduleEnabled?: boolean;
+  readonly enableManagedLogin?: boolean;
 }
 
 export const READ_ONLY_INVESTIGATOR_ACTIONS = [
@@ -616,7 +618,31 @@ export class CreditGuardS02ResponseStack extends Stack {
       const operatorClient = operatorPool.addClient('OperatorApiClient', {
         authFlows: { userSrp: true },
         generateSecret: false,
+        ...(props.enableManagedLogin ? {
+          oAuth: {
+            flows: { authorizationCodeGrant: true },
+            scopes: [cognito.OAuthScope.OPENID, cognito.OAuthScope.EMAIL, cognito.OAuthScope.PROFILE],
+            callbackUrls: ['http://localhost:4174/'],
+            logoutUrls: ['http://localhost:4174/'],
+          },
+        } : {}),
       });
+      if (props.enableManagedLogin) {
+        const suffix = createHash('sha256').update(`${props.expectedAwsAccountId}:${region}:${accountAlias}`).digest('hex').slice(0, 16);
+        const domain = operatorPool.addDomain('OperatorLoginDomain', {
+          cognitoDomain: { domainPrefix: `credit-guard-${suffix}` },
+        });
+        for (const [id, groupName] of [
+          ['ApproverGroup', 'credit-guard:approver'],
+          ['UndoOperatorGroup', 'credit-guard:undo-operator'],
+        ] as const) {
+          new cognito.CfnUserPoolGroup(this, id, { groupName, userPoolId: operatorPool.userPoolId });
+        }
+        new CfnOutput(this, 'OperatorUserPoolId', { value: operatorPool.userPoolId });
+        new CfnOutput(this, 'OperatorClientId', { value: operatorClient.userPoolClientId });
+        new CfnOutput(this, 'OperatorIssuer', { value: operatorPool.userPoolProviderUrl });
+        new CfnOutput(this, 'OperatorLoginDomainUrl', { value: domain.baseUrl() });
+      }
       resolvedIssuer = operatorPool.userPoolProviderUrl;
       resolvedAudiences = resolvedAudiences ?? [operatorClient.userPoolClientId];
     } else if (!resolvedAudiences || resolvedAudiences.length === 0) {

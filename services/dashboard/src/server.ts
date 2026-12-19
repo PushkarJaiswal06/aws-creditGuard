@@ -26,6 +26,7 @@ export interface DashboardSettingsPersistence {
 export interface DashboardServerOptions {
   readonly initialState: DashboardState;
   readonly authConfig: ServerJwtAuthConfig;
+  readonly verifyBrowserToken?: (token: string) => Promise<Record<string, unknown>>;
   readonly expectedAccountAlias: string;
   readonly expectedAwsAccountId: string;
   readonly approvalHandler: (event: ApprovalHttpOrApiEvent) => Promise<unknown>;
@@ -184,21 +185,25 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
   const scopeKeyForClaims = (claims: VerifiedSessionClaims): string =>
     `${claims.accountAlias}::${claims.subjectId}`;
 
-  const authenticateRequest = (
+  const authenticateRequest = async (
     req: IncomingMessage,
-  ):
+  ): Promise<
     | { readonly ok: true; readonly claims: VerifiedSessionClaims; readonly scopeKey: string; readonly mfaAssured: boolean }
-    | { readonly ok: false; readonly status: number; readonly error: string } => {
+    | { readonly ok: false; readonly status: number; readonly error: string }> => {
     const authHeader = req.headers['authorization'];
     if (typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) {
       return { ok: false, status: 401, error: 'AuthenticationRequired' };
     }
     let claims: VerifiedSessionClaims;
     try {
+      const verified = options.verifyBrowserToken
+        ? await options.verifyBrowserToken(authHeader.slice('Bearer '.length))
+        : undefined;
       claims = verifyInboundIdentityClaims({
         event: {
           authorizationHeader: authHeader,
           headers: { authorization: authHeader },
+          ...(verified ? { requestContext: { authorizer: { jwt: { claims: verified } } } } : {}),
         },
         authConfig: options.authConfig,
         expectedAccountAlias: options.expectedAccountAlias,
@@ -340,7 +345,7 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
       }
 
       if (method === 'GET' && urlPath === '/api/incidents') {
-        const auth = authenticateRequest(req);
+        const auth = await authenticateRequest(req);
         if (!auth.ok) {
           sendJson(res, cors.headers, auth.status, { error: auth.error });
           return;
@@ -368,7 +373,7 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
       }
 
       if (method === 'GET' && (urlPath === '/api/state' || urlPath === '/api/dashboard-state')) {
-        const auth = authenticateRequest(req);
+        const auth = await authenticateRequest(req);
         if (!auth.ok) {
           sendJson(res, cors.headers, auth.status, { error: auth.error });
           return;
@@ -388,7 +393,7 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
       }
 
       if (method === 'POST' && urlPath === '/api/onboarding') {
-        const auth = authenticateRequest(req);
+        const auth = await authenticateRequest(req);
         if (!auth.ok) {
           sendJson(res, cors.headers, auth.status, { error: auth.error });
           return;
@@ -433,7 +438,7 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
       }
 
       if (method === 'POST' && urlPath === '/api/session') {
-        const auth = authenticateRequest(req);
+        const auth = await authenticateRequest(req);
         if (!auth.ok) {
           sendJson(res, cors.headers, auth.status, { error: auth.error });
           return;
@@ -444,7 +449,7 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
       }
 
       if (method === 'POST' && urlPath === '/api/session/sign-out') {
-        const auth = authenticateRequest(req);
+        const auth = await authenticateRequest(req);
         if (!auth.ok) {
           sendJson(res, cors.headers, auth.status, { error: auth.error });
           return;
@@ -470,7 +475,7 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
       }
 
       if (method === 'POST' && urlPath === '/v1/approvals') {
-        const auth = authenticateRequest(req);
+        const auth = await authenticateRequest(req);
         if (!auth.ok) {
           sendJson(res, cors.headers, auth.status, { error: auth.error });
           return;
