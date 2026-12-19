@@ -21,6 +21,7 @@
     "demo:response": "pnpm build && node scripts/demo-response.mjs",
     "demo:investigate": "pnpm build && node scripts/demo-investigation.mjs",
     "start:dashboard": "pnpm build && node services/dashboard/dist/cli.js",
+    "start:dashboard:live": "node services/dashboard/dist/live-cli.js",
     "bootstrap:s02": "node services/response/dist/bootstrap-cli.js",
     "install:verify": "powershell -ExecutionPolicy Bypass -File scripts/install-and-verify.ps1 -Offline",
     "synth:infra": "pnpm --filter @credit-guard/infra synth"

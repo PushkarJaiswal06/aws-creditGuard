@@ -268,6 +268,12 @@ export interface DynamoDbResponseStore {
 
   putIncidentRevisionIfNext(record: IncidentRevisionRecord): Promise<void>;
   getLatestIncidentRevision(incidentId: string): Promise<IncidentRevisionRecord | null>;
+  listLatestIncidentRevisions?(scope?: {
+    readonly accountAlias?: string;
+    readonly region?: string;
+    readonly resourceId?: string;
+    readonly limit?: number;
+  }): Promise<readonly IncidentRevisionRecord[]>;
 
   getInvestigationWakeLease(incidentId: string, revision: number): Promise<IncidentWakeLease | null>;
   acquireInvestigationWakeLease(params: {
@@ -305,6 +311,7 @@ export interface DynamoDbResponseStore {
     incidentId: string,
     revision: number,
   ): Promise<ExecutionHandoffRecord | null>;
+  listPendingInvestigationNotifications?(): Promise<readonly ExecutionHandoffRecord[]>;
 }
 
 export interface ExecutionHandoffRecord {
@@ -1312,6 +1319,31 @@ export class InMemoryDynamoDbResponseStore implements DynamoDbResponseStore {
       );
     }
     this.executionHandoffs.set(mapKey, record);
+  }
+
+  public async listPendingInvestigationNotifications(): Promise<readonly ExecutionHandoffRecord[]> {
+    return [...this.executionHandoffs.values()].filter(
+      (h) => h.notificationStatus === 'PENDING' || h.notificationStatus === 'RETRY_PENDING',
+    );
+  }
+
+  public async listLatestIncidentRevisions(scope?: {
+    readonly accountAlias?: string;
+    readonly region?: string;
+    readonly resourceId?: string;
+    readonly limit?: number;
+  }): Promise<readonly IncidentRevisionRecord[]> {
+    const rows: IncidentRevisionRecord[] = [];
+    for (const list of this.incidentRevisions.values()) {
+      const latest = list[list.length - 1];
+      if (!latest) continue;
+      if (scope?.accountAlias && latest.accountAlias !== scope.accountAlias) continue;
+      if (scope?.region && latest.region !== scope.region) continue;
+      if (scope?.resourceId && latest.resourceId !== scope.resourceId) continue;
+      rows.push(latest);
+    }
+    rows.sort((a, b) => Date.parse(b.recordedAtUtc) - Date.parse(a.recordedAtUtc));
+    return scope?.limit ? rows.slice(0, Math.max(1, scope.limit)) : rows;
   }
 
   public async updateExecutionHandoffNotification(params: {

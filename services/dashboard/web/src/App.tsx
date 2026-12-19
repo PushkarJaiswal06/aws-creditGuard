@@ -15,10 +15,25 @@ interface PublicConfig {
   readonly region: string;
   readonly provenance: 'aws-live' | 'synthetic-fixture';
   readonly simulatorLoopbackOnly: boolean;
+  readonly cognitoDomain?: string;
+  readonly cognitoRedirectUri?: string;
+}
+
+interface DiscoveredIncident {
+  readonly incidentId: string;
+  readonly revision: number;
+  readonly resourceId: string;
+  readonly status: string;
+  readonly recordedAtUtc: string;
+  readonly hasProposal: boolean;
 }
 
 export function App() {
   const [publicConfig, setPublicConfig] = useState<PublicConfig | null>(null);
+  const [incidents, setIncidents] = useState<readonly DiscoveredIncident[]>([]);
+  const [selectedIncidentId, setSelectedIncidentId] = useState<string>(
+    () => new URLSearchParams(window.location.search).get('incidentId') ?? '',
+  );
   const [state, setState] = useState<DashboardState | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -26,7 +41,7 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [signInOpen, setSignInOpen] = useState(false);
 
-  const loadState = useCallback(async (tokenOverride?: string) => {
+  const loadState = useCallback(async (tokenOverride?: string, incidentOverride?: string) => {
     const token = tokenOverride ?? bearerToken;
     try {
       const cfgRes = await fetch('/api/public-config');
@@ -35,10 +50,18 @@ export function App() {
       }
       if (!token) {
         setState(null);
+        setIncidents([]);
         setError(null);
         return;
       }
-      const incidentId = new URLSearchParams(window.location.search).get('incidentId');
+      const listRes = await fetch('/api/incidents', {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      if (listRes.ok) {
+        const listData = (await listRes.json()) as { incidents?: DiscoveredIncident[] };
+        setIncidents(listData.incidents ?? []);
+      }
+      const incidentId = incidentOverride ?? selectedIncidentId;
       const stateUrl = incidentId
         ? `/api/state?incidentId=${encodeURIComponent(incidentId)}`
         : '/api/state';
@@ -58,13 +81,16 @@ export function App() {
       }
       const data = (await res.json()) as DashboardState;
       setState(data);
+      if (!incidentId && data.incident?.incidentId) {
+        setSelectedIncidentId(data.incident.incidentId);
+      }
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load Credit Guard dashboard state');
     } finally {
       setLoading(false);
     }
-  }, [bearerToken]);
+  }, [bearerToken, selectedIncidentId]);
 
   useEffect(() => {
     void loadState();
@@ -141,6 +167,8 @@ export function App() {
         <SignInModal
           open={signInOpen}
           session={unauthSession}
+          cognitoDomain={publicConfig?.cognitoDomain}
+          cognitoRedirectUri={publicConfig?.cognitoRedirectUri}
           onClose={() => setSignInOpen(false)}
           onAuthenticated={(jwt) => {
             setBearerToken(jwt);
@@ -168,6 +196,29 @@ export function App() {
       />
 
       <main id="main-content" className="mx-auto max-w-7xl space-y-5 px-4 py-6 sm:px-6">
+        {incidents.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+            <label htmlFor="incident-selector" className="font-semibold text-slate-700">
+              Active Incident ({incidents.length} discovered)
+            </label>
+            <select
+              id="incident-selector"
+              value={selectedIncidentId}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                setSelectedIncidentId(nextId);
+                void loadState(undefined, nextId);
+              }}
+              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900"
+            >
+              {incidents.map((inc) => (
+                <option key={inc.incidentId} value={inc.incidentId}>
+                  {inc.incidentId} · rev {inc.revision} · {inc.status}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
         <HeroStrip state={state} />
 
         <IncidentWorkspace
@@ -195,6 +246,8 @@ export function App() {
       <SignInModal
         open={signInOpen}
         session={state.session}
+        cognitoDomain={publicConfig?.cognitoDomain}
+        cognitoRedirectUri={publicConfig?.cognitoRedirectUri}
         onClose={() => setSignInOpen(false)}
         onAuthenticated={(jwt) => {
           setBearerToken(jwt);

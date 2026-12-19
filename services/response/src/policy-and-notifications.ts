@@ -382,6 +382,7 @@ export async function publishIncidentNotificationViaSns(params: {
       proposalId: basePayload.proposalId,
       authenticatedActionUrl: basePayload.authenticatedActionUrl,
       summary: basePayload.summary,
+      deliverySemantics: 'standard-sns-at-least-once',
     }),
   });
   params.sentDeduplicationKeys?.add(basePayload.deduplicationKey);

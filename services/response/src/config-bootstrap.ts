@@ -52,15 +52,7 @@ function assertReadBackMatches<T>(label: string, expected: T, actual: T | null):
   }
 }
 
-/**
- * Scoped control-plane bootstrap writer for live stacks. Validates every trusted
- * record at the contract boundary, checks cross-record scope and operator claims,
- * persists PRICE#, FUNDING#, INTENT#, CONTROL#, and optional ACTOR# snapshots,
- * then reads every written record back and confirms canonical equality.
- */
-export async function bootstrapLiveConfigurationSnapshot(
-  input: LiveConfigurationBootstrapInput,
-): Promise<LiveConfigurationBootstrapResult> {
+export function validateBootstrapConfiguration(input: Omit<LiveConfigurationBootstrapInput, 'store'>) {
   const controlState = parseResponseControlState(input.controlState);
   const intent = parseWorkloadIntent(input.intent);
   const priceCatalog = parsePriceCatalog(input.priceCatalog);
@@ -111,6 +103,21 @@ export async function bootstrapLiveConfigurationSnapshot(
     }
     return parsed;
   });
+
+  return { controlState, intent, priceCatalog, funding, parsedActors };
+}
+
+/**
+ * Scoped control-plane bootstrap writer for live stacks. Validates every trusted
+ * record at the contract boundary, checks cross-record scope and operator claims,
+ * persists PRICE#, FUNDING#, INTENT#, CONTROL#, and optional ACTOR# snapshots,
+ * then reads every written record back and confirms canonical equality.
+ */
+export async function bootstrapLiveConfigurationSnapshot(
+  input: LiveConfigurationBootstrapInput,
+): Promise<LiveConfigurationBootstrapResult> {
+  const { controlState, intent, priceCatalog, funding, parsedActors } =
+    validateBootstrapConfiguration(input);
 
   await input.store.putTrustedPriceCatalog(priceCatalog);
   await input.store.putTrustedFundingSnapshot(funding);

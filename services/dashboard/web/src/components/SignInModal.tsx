@@ -5,11 +5,20 @@ import type { OperatorSessionSummary } from '../types';
 interface SignInModalProps {
   readonly open: boolean;
   readonly session: OperatorSessionSummary;
+  readonly cognitoDomain?: string;
+  readonly cognitoRedirectUri?: string;
   readonly onClose: () => void;
   readonly onAuthenticated: (jwt: string) => void;
 }
 
-export function SignInModal({ open, session, onClose, onAuthenticated }: SignInModalProps) {
+export function SignInModal({
+  open,
+  session,
+  cognitoDomain,
+  cognitoRedirectUri,
+  onClose,
+  onAuthenticated,
+}: SignInModalProps) {
   const [jwt, setJwt] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -74,6 +83,21 @@ export function SignInModal({ open, session, onClose, onAuthenticated }: SignInM
         </div>
 
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4 p-5">
+          {cognitoDomain && (
+            <div className="rounded-lg border border-sky-200 bg-sky-50 p-3 text-xs text-sky-900">
+              <div className="font-semibold">Cognito Managed Login (MFA Required)</div>
+              <p className="mt-0.5 text-sky-800">
+                Authenticate directly via the configured Cognito Hosted UI domain to obtain a short-lived MFA token.
+              </p>
+              <a
+                href={`https://${cognitoDomain.replace(/^https?:\/\//, '').replace(/\/$/, '')}/login?client_id=${encodeURIComponent(session.audience)}&response_type=token&scope=openid+profile+email&redirect_uri=${encodeURIComponent(cognitoRedirectUri ?? window.location.origin)}`}
+                className="mt-2 inline-flex items-center rounded-lg bg-sky-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-800"
+              >
+                Open Cognito Hosted UI Sign-In
+              </a>
+            </div>
+          )}
+
           <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
             <div>
               Issuer: <code className="font-mono text-slate-800">{session.issuer}</code>

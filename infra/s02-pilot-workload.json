@@ -1,0 +1,92 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Credit Guard dedicated, bounded S02 rehearsal workload",
+  "Resources": {
+    "RehearsalQueue": {
+      "Type": "AWS::SQS::Queue",
+      "Properties": {
+        "QueueName": "credit-guard-s02-pilot-rehearsal",
+        "VisibilityTimeout": 60,
+        "MessageRetentionPeriod": 3600,
+        "SqsManagedSseEnabled": true,
+        "Tags": [
+          { "Key": "Project", "Value": "CreditGuard" },
+          { "Key": "Purpose", "Value": "Pilot" }
+        ]
+      }
+    },
+    "RehearsalLogs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": "/aws/lambda/credit-guard-s02-pilot-rehearsal",
+        "RetentionInDays": 1
+      }
+    },
+    "RehearsalRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            { "Effect": "Allow", "Principal": { "Service": "lambda.amazonaws.com" }, "Action": "sts:AssumeRole" }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "PilotQueueAndLogs",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"],
+                  "Resource": { "Fn::GetAtt": ["RehearsalQueue", "Arn"] }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+                  "Resource": { "Fn::GetAtt": ["RehearsalLogs", "Arn"] }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "RehearsalFunction": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "FunctionName": "credit-guard-s02-pilot-rehearsal",
+        "Runtime": "python3.12",
+        "Handler": "index.handler",
+        "Role": { "Fn::GetAtt": ["RehearsalRole", "Arn"] },
+        "MemorySize": 128,
+        "Timeout": 10,
+        "Code": {
+          "ZipFile": "import time\ndef handler(event, context):\n    records = event.get('Records', [])\n    if len(records) != 1 or records[0].get('eventSource') != 'aws:sqs':\n        raise ValueError('Expected one SQS record')\n    time.sleep(0.5)\n    return {'processed': 1}\n"
+        },
+        "Tags": [
+          { "Key": "Project", "Value": "CreditGuard" },
+          { "Key": "Purpose", "Value": "Pilot" }
+        ]
+      },
+      "DependsOn": ["RehearsalLogs", "RehearsalRole"]
+    },
+    "RehearsalTrigger": {
+      "Type": "AWS::Lambda::EventSourceMapping",
+      "Properties": {
+        "FunctionName": { "Ref": "RehearsalFunction" },
+        "EventSourceArn": { "Fn::GetAtt": ["RehearsalQueue", "Arn"] },
+        "Enabled": true,
+        "BatchSize": 1,
+        "ScalingConfig": { "MaximumConcurrency": 2 }
+      }
+    }
+  },
+  "Outputs": {
+    "FunctionName": { "Value": { "Ref": "RehearsalFunction" } },
+    "FunctionArn": { "Value": { "Fn::GetAtt": ["RehearsalFunction", "Arn"] } },
+    "QueueArn": { "Value": { "Fn::GetAtt": ["RehearsalQueue", "Arn"] } },
+    "QueueUrl": { "Value": { "Ref": "RehearsalQueue" } }
+  }
+}

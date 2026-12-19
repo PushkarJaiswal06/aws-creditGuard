@@ -14,6 +14,7 @@ import { createAwsSdkDynamoDbResponseStore } from './aws-dynamodb-store.js';
 import {
   bootstrapLiveConfigurationSnapshot,
   evaluateLiveReadiness,
+  validateBootstrapConfiguration,
   type BootstrapConfigDocument,
 } from './config-bootstrap.js';
 import type { DynamoDbResponseStore } from './dynamodb-store.js';
@@ -101,6 +102,14 @@ export async function runBootstrapCli(options: BootstrapCliOptions): Promise<Boo
   const doc = parseBootstrapConfigDocument(raw);
 
   if (options.dryRun) {
+    // Run full cross-record scope & actor claim validation even in --dry-run!
+    validateBootstrapConfiguration({
+      controlState: doc.controlState,
+      intent: doc.intent,
+      priceCatalog: doc.priceCatalog,
+      funding: doc.funding,
+      actors: doc.actors,
+    });
     return {
       mode: 'dry-run',
       accountAlias: doc.controlState.accountAlias,

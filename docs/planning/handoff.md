@@ -1,5 +1,9 @@
 # Workstream handoffs
 
+## Live deployment checkpoint
+
+Read [the S02 deployment checkpoint](s02-live-deployment-checkpoint.md). The owner has authorized the dedicated S02 deployment and reversible action within the USD 5 pilot ceiling. Codex owns the rehearsal workload template and AWS deployment. Antigravity owns the real Cognito authentication path, managed login or SRP configuration, and the remaining live dashboard integration. The dedicated CLI session needs MFA refresh. Keep the scheduled investigator and mutations disabled during initial provisioning.
+
 ## Current assignment after R20
 
 Read [the R20 pillar review](r20-pillar-review.md) first. Prioritize live dashboard launch, authenticated approval and undo, durable handoff recovery, readiness and the pilot runbook. Codex owns the incident/forecast persistence and read-only AWS preflight. Coordinate shared files and leave the next diff uncommitted.

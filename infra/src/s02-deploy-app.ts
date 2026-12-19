@@ -22,6 +22,8 @@ export function buildS02DeployApp(overrides?: {
   readonly targetFunctionName?: string;
   readonly bedrockModelId?: string;
   readonly operatorEmail?: string;
+  readonly dashboardBaseUrl?: string;
+  readonly investigationScheduleEnabled?: boolean;
 }): App {
   const app = new App({ analyticsReporting: false });
   const accountAlias =
@@ -51,6 +53,16 @@ export function buildS02DeployApp(overrides?: {
     overrides?.operatorEmail ??
     (app.node.tryGetContext('operatorEmail') as string | undefined) ??
     process.env['CREDIT_GUARD_OPERATOR_EMAIL'];
+  const dashboardBaseUrl =
+    overrides?.dashboardBaseUrl ??
+    (app.node.tryGetContext('dashboardBaseUrl') as string | undefined) ??
+    process.env['CREDIT_GUARD_DASHBOARD_URL'];
+  const investigationScheduleEnabledRaw =
+    overrides?.investigationScheduleEnabled ??
+    app.node.tryGetContext('investigationScheduleEnabled') ??
+    process.env['CREDIT_GUARD_INVESTIGATION_SCHEDULE_ENABLED'];
+  const investigationScheduleEnabled =
+    investigationScheduleEnabledRaw === true || investigationScheduleEnabledRaw === 'true';
 
   new CreditGuardS02ResponseStack(app, `CreditGuardS02ResponseStack-${accountAlias}`, {
     accountAlias,
@@ -59,6 +71,8 @@ export function buildS02DeployApp(overrides?: {
     targetFunctionName,
     ...(bedrockModelId ? { bedrockModelId } : {}),
     ...(operatorEmail ? { operatorEmail } : {}),
+    ...(dashboardBaseUrl ? { dashboardBaseUrl } : {}),
+    investigationScheduleEnabled,
   });
   return app;
 }

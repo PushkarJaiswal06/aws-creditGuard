@@ -45,11 +45,13 @@ export function IncidentWorkspace({
     state.session.signedIn &&
     state.session.mfaAssured &&
     proposal !== null &&
+    Boolean(state.executionId) &&
     Boolean(bearerToken) &&
     proposalStatus === 'pending';
   const canUndo =
     state.session.signedIn &&
     state.session.mfaAssured &&
+    Boolean(state.executionId) &&
     Boolean(bearerToken) &&
     proposalStatus === 'verified-applied' &&
     Boolean(state.undoRequest);
@@ -68,7 +70,11 @@ export function IncidentWorkspace({
     setSubmitting(action);
     setActionFeedback(null);
     try {
-      const executionId = state.executionId ?? 'exec-dashboard-demo-1';
+      const executionId = state.executionId;
+      if (!executionId) {
+        setActionFeedback({ ok: false, text: 'No durable execution ARN is bound to this incident.' });
+        return;
+      }
       const body =
         action === 'undo'
           ? { action: 'undo', executionId, undoRequest: state.undoRequest }

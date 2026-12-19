@@ -1,9 +1,12 @@
-import type {
-  Incident,
-  IncidentRevisionRecord,
-  VerifiedSessionClaims,
+import {
+  SCHEMA_VERSION_V1,
+  type Incident,
+  type IncidentRevisionRecord,
+  type UndoRequest,
+  type VerifiedSessionClaims,
 } from '@credit-guard/contracts';
 import {
+  computeExpectedUndoDigest,
   deriveConsecutiveVerifiedApprovals,
   type DynamoDbResponseStore,
 } from '@credit-guard/response';
@@ -14,12 +17,25 @@ import type {
   ProtectedWorkloadSummary,
 } from './dashboard-model.js';
 
+export interface DiscoveredIncidentSummary {
+  readonly incidentId: string;
+  readonly revision: number;
+  readonly resourceId: string;
+  readonly status: string;
+  readonly provenance: 'aws-live' | 'synthetic-fixture';
+  readonly recordedAtUtc: string;
+  readonly hasProposal: boolean;
+}
+
 export interface DashboardIncidentDataProvider {
   loadAuthenticatedDashboardState(params: {
     readonly claims: VerifiedSessionClaims;
     readonly requestedIncidentId?: string | null;
     readonly baseState: DashboardState;
   }): Promise<DashboardState>;
+  listIncidents?(params: {
+    readonly claims: VerifiedSessionClaims;
+  }): Promise<readonly DiscoveredIncidentSummary[]>;
 }
 
 export interface DurableDashboardStateProviderOptions {
@@ -28,14 +44,20 @@ export interface DurableDashboardStateProviderOptions {
   readonly region: string;
   readonly resourceId: string;
   readonly defaultIncidentId?: string;
+  readonly serviceClock?: () => string;
 }
 
 function mapSnapshotToProposalStatus(params: {
   readonly currentState: string;
+  readonly phase?: string | null;
   readonly verificationState?: string | null;
   readonly outcome?: string | null;
 }): ProposalLifecycleStatus {
-  if (params.currentState === 'Completed' && params.verificationState === 'verified-applied') {
+  if (
+    params.currentState === 'Completed' &&
+    params.phase === 'undo' &&
+    params.verificationState === 'verified-applied'
+  ) {
     return 'undo-verified';
   }
   if (params.outcome === 'denied-owner-conflict') {
@@ -83,12 +105,45 @@ function mapSnapshotToProposalStatus(params: {
 export function createDurableDashboardStateProvider(
   options: DurableDashboardStateProviderOptions,
 ): DashboardIncidentDataProvider {
+  const serviceClock = options.serviceClock ?? (() => new Date().toISOString());
   return {
+    async listIncidents({ claims }) {
+      if (claims.accountAlias !== options.accountAlias) {
+        throw new Error('Dashboard account scope mismatch');
+      }
+      if (!options.store.listLatestIncidentRevisions) {
+        return [];
+      }
+      const rows = await options.store.listLatestIncidentRevisions({
+        accountAlias: options.accountAlias,
+        region: options.region,
+        resourceId: options.resourceId,
+        limit: 25,
+      });
+      return rows.map((r) => ({
+        incidentId: r.incidentId,
+        revision: r.revision,
+        resourceId: r.resourceId,
+        status: r.status,
+        provenance: r.provenance,
+        recordedAtUtc: r.recordedAtUtc,
+        hasProposal: r.proposal !== null,
+      }));
+    },
     async loadAuthenticatedDashboardState({ claims, requestedIncidentId, baseState }) {
       if (claims.accountAlias !== options.accountAlias) {
         throw new Error('Dashboard account scope mismatch');
       }
-      const incidentId = requestedIncidentId?.trim() || options.defaultIncidentId || '';
+      let incidentId = requestedIncidentId?.trim() || options.defaultIncidentId || '';
+      if (!incidentId && options.store.listLatestIncidentRevisions) {
+        const latestRows = await options.store.listLatestIncidentRevisions({
+          accountAlias: options.accountAlias,
+          region: options.region,
+          resourceId: options.resourceId,
+          limit: 1,
+        });
+        incidentId = latestRows[0]?.incidentId ?? '';
+      }
       const [controls, intent, funding, auditEntries] = await Promise.all([
         options.store.getTrustedControlState(
           options.accountAlias,
@@ -175,10 +230,89 @@ export function createDurableDashboardStateProvider(
       const proposalStatus: ProposalLifecycleStatus = executionSnapshot
         ? mapSnapshotToProposalStatus({
             currentState: executionSnapshot.currentState,
+            phase: executionSnapshot.lastActionResult?.phase ?? null,
             verificationState: executionSnapshot.lastActionResult?.verificationState ?? null,
             outcome: executionSnapshot.lastActionResult?.outcome ?? null,
           })
         : 'pending';
+
+      // Build an action-specific validated UndoRequest strictly from durable verified execution records
+      // and current operator authorization; never fabricate placeholder undo requests.
+      const resolvedExecutionArn = handoff?.executionArn ?? executionSnapshot?.executionId ?? null;
+      let derivedUndoRequest: UndoRequest | null = null;
+      if (
+        proposalStatus === 'verified-applied' &&
+        resolvedExecutionArn &&
+        executionSnapshot?.executeOperationKey &&
+        controls &&
+        !controls.globalPause
+      ) {
+        const origOp = await options.store.getOperation(executionSnapshot.executeOperationKey);
+        const targetLock = await options.store.getTargetLock(executionSnapshot.targetKey);
+        const trustedActor = await options.store.getTrustedActorIdentity(claims.subjectId);
+        const nowUtc = serviceClock();
+        const nowMs = Date.parse(nowUtc);
+        const hasUndoRole = trustedActor?.roles.some(
+          (r) =>
+            r === 'credit-guard:undo-operator' ||
+            r === 'credit-guard:approver' ||
+            r === 'credit-guard:operator',
+        );
+        if (
+          origOp &&
+          origOp.phase === 'execute' &&
+          origOp.status === 'VERIFIED_APPLIED' &&
+          origOp.afterConfig !== null &&
+          origOp.executionId === resolvedExecutionArn &&
+          origOp.accountAlias === claims.accountAlias &&
+          targetLock?.heldDueToUncertainty !== true &&
+          trustedActor &&
+          trustedActor.mfaVerified &&
+          hasUndoRole &&
+          nowMs >= Date.parse(trustedActor.authenticatedAtUtc) &&
+          nowMs < Date.parse(trustedActor.sessionExpiresAtUtc)
+        ) {
+          const expiresAtMs = Math.min(
+            Date.parse(trustedActor.sessionExpiresAtUtc),
+            nowMs + 60 * 60 * 1000,
+          );
+          const expiresAtUtc = new Date(expiresAtMs).toISOString();
+          const undoBase: Omit<UndoRequest, 'undoDigest'> = {
+            schemaVersion: SCHEMA_VERSION_V1,
+            undoProposalId: `undo-${origOp.proposalId}`,
+            executionId: resolvedExecutionArn,
+            originalOperationKey: origOp.operationKey,
+            originalProposalId: origOp.proposalId,
+            originalProposalDigest: origOp.proposalDigest,
+            accountAlias: origOp.accountAlias,
+            region: origOp.region,
+            resourceId: origOp.resourceId,
+            service: 'aws-lambda',
+            action: 'undo-lambda-concurrency-cap',
+            dryRun: origOp.proposalDryRun,
+            expectedCurrentConfig: {
+              reservedConcurrentExecutions: origOp.afterConfig.reservedConcurrentExecutions,
+              configVersion: origOp.afterConfig.configVersion,
+            },
+            restoreTargetConfig: {
+              reservedConcurrentExecutions: origOp.beforeConfig.reservedConcurrentExecutions,
+              configVersion: origOp.beforeConfig.configVersion,
+            },
+            policyVersion: controls.policyVersion,
+            expiresAtUtc,
+            actor: trustedActor,
+            decidedAtUtc: nowUtc,
+            reason: 'Explicit operator restoration of verified prior Lambda concurrency',
+          };
+          derivedUndoRequest = {
+            ...undoBase,
+            undoDigest: computeExpectedUndoDigest({
+              ...undoBase,
+              undoDigest: '0'.repeat(64),
+            }),
+          };
+        }
+      }
 
       const onboarding = {
         ...baseState.onboarding,
@@ -232,7 +366,7 @@ export function createDurableDashboardStateProvider(
         evidence: revision?.evidence ?? [],
         proposal: revision?.proposal ?? null,
         proposalStatus,
-        undoRequest: null,
+        undoRequest: derivedUndoRequest,
         notifications:
           handoff && handoff.notificationStatus
             ? [

@@ -43,6 +43,8 @@ export interface CreditGuardS02ResponseStackProps extends StackProps {
   readonly investigationScheduleMinutes?: number;
   readonly bedrockModelId?: string;
   readonly operatorEmail?: string;
+  readonly dashboardBaseUrl?: string;
+  readonly investigationScheduleEnabled?: boolean;
 }
 
 export const READ_ONLY_INVESTIGATOR_ACTIONS = [
@@ -209,6 +211,14 @@ export class CreditGuardS02ResponseStack extends Stack {
         effect: iam.Effect.ALLOW,
         actions: ['states:StartExecution'],
         resources: [scopedStateMachineArn],
+      }),
+    );
+    this.investigatorRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'InvestigatorDescribeScopedExecution',
+        effect: iam.Effect.ALLOW,
+        actions: ['states:DescribeExecution'],
+        resources: [scopedExecutionArnPrefix],
       }),
     );
     if (props.bedrockModelId) {
@@ -679,11 +689,14 @@ export class CreditGuardS02ResponseStack extends Stack {
         CREDIT_GUARD_TARGET_FUNCTION_NAME: targetFunctionName,
         CREDIT_GUARD_STATE_MACHINE_ARN: scopedStateMachineArn,
         ...(props.bedrockModelId ? { CREDIT_GUARD_BEDROCK_MODEL_ID: props.bedrockModelId } : {}),
+        ...(props.dashboardBaseUrl ? { CREDIT_GUARD_DASHBOARD_URL: props.dashboardBaseUrl } : {}),
       },
     );
     const invMinutes = props.investigationScheduleMinutes ?? 5;
+    // Readiness-gated: disabled by default until verified bootstrap configuration completes.
     this.scheduledInvestigationRule = new events.Rule(this, 'ScheduledInvestigationRule', {
       ruleName: `credit-guard-scheduled-investigator-${accountAlias}`,
+      enabled: props.investigationScheduleEnabled ?? false,
       schedule: events.Schedule.rate(Duration.minutes(invMinutes)),
       description: 'Scheduled scoped CloudWatch collection and Strands investigation sweep.',
     });

@@ -35,6 +35,8 @@ export interface DashboardServerOptions {
   readonly settingsPersistence?: DashboardSettingsPersistence;
   readonly stateProvider?: DashboardIncidentDataProvider;
   readonly simulatorLoopbackOnly?: boolean;
+  readonly cognitoDomain?: string;
+  readonly cognitoRedirectUri?: string;
   readonly onApprovalResult?: (params: {
     readonly state: DashboardState;
     readonly rawBody: string;
@@ -331,7 +333,37 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
           region: options.initialState.onboarding.region,
           provenance: options.initialState.provenance,
           simulatorLoopbackOnly: options.simulatorLoopbackOnly ?? true,
+          ...(options.cognitoDomain ? { cognitoDomain: options.cognitoDomain } : {}),
+          ...(options.cognitoRedirectUri ? { cognitoRedirectUri: options.cognitoRedirectUri } : {}),
         });
+        return;
+      }
+
+      if (method === 'GET' && urlPath === '/api/incidents') {
+        const auth = authenticateRequest(req);
+        if (!auth.ok) {
+          sendJson(res, cors.headers, auth.status, { error: auth.error });
+          return;
+        }
+        const incidents = options.stateProvider?.listIncidents
+          ? await options.stateProvider.listIncidents({ claims: auth.claims })
+          : (() => {
+              const inc = options.initialState.incident;
+              return inc
+                ? [
+                    {
+                      incidentId: inc.incidentId,
+                      revision: 1,
+                      resourceId: inc.resourceId,
+                      status: inc.status,
+                      provenance: options.initialState.provenance,
+                      recordedAtUtc: inc.lastObservedUtc,
+                      hasProposal: options.initialState.proposal !== null,
+                    },
+                  ]
+                : [];
+            })();
+        sendJson(res, cors.headers, 200, { incidents });
         return;
       }
 

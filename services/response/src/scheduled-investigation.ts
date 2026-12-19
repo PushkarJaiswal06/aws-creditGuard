@@ -138,6 +138,52 @@ export async function runScheduledScopedInvestigation(
 ): Promise<ScheduledScopedInvestigationResult> {
   const nowUtc = parseWithBoundary('nowUtc', UtcTimestampSchema, params.serviceClock());
 
+  // Drain any previously stranded PENDING / RETRY_PENDING notifications independent of signature changes!
+  if (params.notification && params.store.listPendingInvestigationNotifications) {
+    const pendingNotifs = await params.store.listPendingInvestigationNotifications();
+    for (const pending of pendingNotifs) {
+      const pendingRev = await params.store.getLatestIncidentRevision(pending.incidentId);
+      const revIncident = pendingRev?.incident;
+      if (!revIncident) {
+        continue;
+      }
+      const prop = pendingRev?.revision === pending.revision ? pendingRev.proposal : null;
+      try {
+        const retried = await publishIncidentNotificationViaSns({
+          snsClient: params.notification.snsClient,
+          topicArn: params.notification.topicArn,
+          incident: revIncident,
+          proposal: prop,
+          approvalApiUrl: params.notification.approvalApiUrl,
+          dashboardBaseUrl: params.notification.dashboardBaseUrl,
+        });
+        if (params.store.updateExecutionHandoffNotification) {
+          await params.store.updateExecutionHandoffNotification({
+            incidentId: pending.incidentId,
+            revision: pending.revision,
+            notificationStatus: 'SENT',
+            notificationMessageId: retried.messageId,
+            notificationLastError: null,
+            updatedAtUtc: nowUtc,
+          });
+        }
+      } catch (err) {
+        if (params.store.updateExecutionHandoffNotification) {
+          await params.store
+            .updateExecutionHandoffNotification({
+              incidentId: pending.incidentId,
+              revision: pending.revision,
+              notificationStatus: 'RETRY_PENDING',
+              notificationMessageId: null,
+              notificationLastError: (err instanceof Error ? err.message : String(err)).slice(0, 240),
+              updatedAtUtc: nowUtc,
+            })
+            .catch(() => undefined);
+        }
+      }
+    }
+  }
+
   const intent = await params.store.getTrustedWorkloadIntent(
     params.accountAlias,
     params.region,
@@ -410,14 +456,15 @@ export async function runScheduledScopedInvestigation(
       notificationMessageId = handoff.notificationMessageId ?? null;
     } else {
       executionId = `cg-s02-${sha256Hex(`${eligibleProposal.accountAlias}:${eligibleProposal.resourceId}:${eligibleProposal.proposalDigest}`).slice(0, 32)}`;
-      const intendedInput = JSON.stringify({
+      const intendedInputObj = {
         proposal: eligibleProposal,
         incidentId: targetRevision!.incidentId,
         revision: targetRevision!.revision,
         investigationSource: investigation.source,
         fallbackReason: investigation.fallbackReason,
-      });
-      const inputDigest = sha256Hex(intendedInput);
+      };
+      const intendedInput = JSON.stringify(intendedInputObj);
+      const inputDigest = sha256Hex(canonicalJson(intendedInputObj));
       let executionArn = `${params.stateMachineArn.replace(':stateMachine:', ':execution:')}:${executionId}`;
       try {
         const started = await params.executionStarter.startExecution({
@@ -432,7 +479,7 @@ export async function runScheduledScopedInvestigation(
         if (errName !== 'ExecutionAlreadyExists') {
           throw err;
         }
-        // Verify recovered execution matches exact intended input before accepting ExecutionAlreadyExists!
+        // Verify recovered execution matches FULL canonical input digest before accepting ExecutionAlreadyExists!
         if (params.executionStarter.describeExecutionInput) {
           const actualInput = await params.executionStarter.describeExecutionInput({ executionArn });
           if (!actualInput) {
@@ -440,29 +487,18 @@ export async function runScheduledScopedInvestigation(
               `Execution '${executionArn}' already exists but its input could not be read back for verification.`,
             );
           }
-          let parsedActual: {
-            readonly proposal?: { readonly proposalDigest?: string };
-            readonly incidentId?: string;
-            readonly revision?: number;
-          } | null = null;
+          let parsedActual: unknown;
           try {
-            parsedActual = JSON.parse(actualInput) as {
-              readonly proposal?: { readonly proposalDigest?: string };
-              readonly incidentId?: string;
-              readonly revision?: number;
-            };
+            parsedActual = JSON.parse(actualInput);
           } catch {
             throw new ExecutionIdentityMismatchError(
               `Execution '${executionArn}' already exists with unparseable input.`,
             );
           }
-          if (
-            parsedActual?.proposal?.proposalDigest !== eligibleProposal.proposalDigest ||
-            parsedActual?.incidentId !== targetRevision!.incidentId ||
-            parsedActual?.revision !== targetRevision!.revision
-          ) {
+          const actualDigest = sha256Hex(canonicalJson(parsedActual));
+          if (actualDigest !== inputDigest) {
             throw new ExecutionIdentityMismatchError(
-              `Execution '${executionArn}' already exists with mismatched proposalDigest, incidentId, or revision.`,
+              `Execution '${executionArn}' already exists with canonical input digest mismatch.`,
             );
           }
         }

@@ -469,10 +469,34 @@ export class AwsDynamoDbResponseStore implements DynamoDbResponseStore {
     await this.tx([
       this.put(latestKey, parsed, latest),
       this.put(key('INCIDENT#' + parsed.incidentId, 'REV#' + String(parsed.revision).padStart(8, '0')), parsed, null),
+      this.put(
+        key(
+          'INCIDENT#INDEX#' + target({ accountAlias: parsed.accountAlias, region: parsed.region, resourceId: parsed.resourceId }),
+          parsed.incidentId,
+        ),
+        parsed,
+        latest,
+      ),
     ]);
   }
   getLatestIncidentRevision(incidentId: string) {
     return this.read(key('INCIDENT#' + incidentId, 'REV#LATEST'), IncidentRevisionRecordSchema);
+  }
+  async listLatestIncidentRevisions(scope?: {
+    readonly accountAlias?: string;
+    readonly region?: string;
+    readonly resourceId?: string;
+    readonly limit?: number;
+  }) {
+    if (!scope?.accountAlias || !scope?.region || !scope?.resourceId) {
+      return [];
+    }
+    const rows = await this.query(
+      'INCIDENT#INDEX#' + target({ accountAlias: scope.accountAlias, region: scope.region, resourceId: scope.resourceId }),
+      IncidentRevisionRecordSchema,
+    );
+    rows.sort((a, b) => Date.parse(b.recordedAtUtc) - Date.parse(a.recordedAtUtc));
+    return scope.limit ? rows.slice(0, Math.max(1, scope.limit)) : rows;
   }
   getInvestigationWakeLease(incidentId: string, revision: number) {
     return this.read(key('WAKE#' + incidentId, 'REV#' + String(revision).padStart(8, '0')), IncidentWakeLeaseSchema);
@@ -518,9 +542,14 @@ export class AwsDynamoDbResponseStore implements DynamoDbResponseStore {
     return this.read(key('INVESTIGATION#' + incidentId, 'REV#' + String(revision).padStart(8, '0')), InvestigationResultRecordSchema);
   }
   async putExecutionHandoffIfAbsent(record: ExecutionHandoffRecord) {
-    await this.tx([
-      this.put(key('WAKE#' + record.incidentId, 'HANDOFF#REV#' + String(record.revision).padStart(8, '0')), record, null),
-    ]);
+    const revPad = String(record.revision).padStart(8, '0');
+    const writes: TransactWriteItem[] = [
+      this.put(key('WAKE#' + record.incidentId, 'HANDOFF#REV#' + revPad), record, null),
+    ];
+    if (record.notificationStatus === 'PENDING' || record.notificationStatus === 'RETRY_PENDING') {
+      writes.push(this.put(key('WAKE#NOTIFY_PENDING', 'ITEM#' + record.incidentId + '#' + revPad), record, null));
+    }
+    await this.tx(writes);
   }
   async updateExecutionHandoffNotification(p: {
     readonly incidentId: string;
@@ -530,7 +559,8 @@ export class AwsDynamoDbResponseStore implements DynamoDbResponseStore {
     readonly notificationLastError?: string | null;
     readonly updatedAtUtc: string;
   }): Promise<ExecutionHandoffRecord> {
-    const k = key('WAKE#' + p.incidentId, 'HANDOFF#REV#' + String(p.revision).padStart(8, '0'));
+    const revPad = String(p.revision).padStart(8, '0');
+    const k = key('WAKE#' + p.incidentId, 'HANDOFF#REV#' + revPad);
     const current = await this.read(k, { parse: (v) => v as ExecutionHandoffRecord });
     if (!current) return fail('execution handoff notification');
     const next: ExecutionHandoffRecord = {
@@ -540,8 +570,23 @@ export class AwsDynamoDbResponseStore implements DynamoDbResponseStore {
       notificationLastError: p.notificationLastError ?? null,
       notificationUpdatedAtUtc: p.updatedAtUtc,
     };
-    await this.tx([this.put(k, next, current)]);
+    const pendingKey = key('WAKE#NOTIFY_PENDING', 'ITEM#' + p.incidentId + '#' + revPad);
+    const pendingExisting = await this.read(pendingKey, { parse: (v) => v as ExecutionHandoffRecord });
+    await this.tx([
+      this.put(k, next, current),
+      this.put(pendingKey, next, pendingExisting),
+    ]);
     return next;
+  }
+  async listPendingInvestigationNotifications(): Promise<readonly ExecutionHandoffRecord[]> {
+    const rows = await this.query(
+      'WAKE#NOTIFY_PENDING',
+      { parse: (v) => v as ExecutionHandoffRecord },
+      'ITEM#',
+    );
+    return rows.filter(
+      (h) => h.notificationStatus === 'PENDING' || h.notificationStatus === 'RETRY_PENDING',
+    );
   }
   getExecutionHandoff(incidentId: string, revision: number) {
     return this.read(
