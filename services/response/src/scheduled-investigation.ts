@@ -3,6 +3,7 @@ import {
   ContractValidationError,
   IncidentRevisionRecordSchema,
   parseWithBoundary,
+  parseWorkloadIntent,
   SCHEMA_VERSION_V1,
   UtcTimestampSchema,
   type Funding,
@@ -23,6 +24,7 @@ import {
 import type { AgentConfig } from '@strands-agents/sdk';
 import { appendDurableAuditEntry, sha256Hex } from './audit-ledger.js';
 import type { DynamoDbResponseStore } from './dynamodb-store.js';
+import { collectLiveQueueSnapshot, type SqsQueueHealthClient } from './production-telemetry.js';
 import {
   publishIncidentNotificationViaSns,
   type SnsPublishClient,
@@ -78,6 +80,11 @@ export interface ScheduledScopedInvestigationParams {
   readonly leaseTtlSeconds?: number;
   readonly executionStarter?: StepFunctionsExecutionStarter;
   readonly stateMachineArn?: string;
+  /** Live SQS queue-health collection for SQS-triggered targets. */
+  readonly queueTelemetry?: {
+    readonly sqsClient: SqsQueueHealthClient;
+    readonly queueUrlResolver: (queueName: string) => string | null;
+  };
   readonly notification?: {
     readonly snsClient: SnsPublishClient;
     readonly topicArn: string;
@@ -221,8 +228,35 @@ export async function runScheduledScopedInvestigation(
     );
   }
 
+  // The detector refuses SQS-triggered proposals without fresh queue health.
+  // Replace the bootstrapped queue snapshot with a live read when possible;
+  // on any gap keep the stored snapshot so its staleness stays visible.
+  let effectiveIntent = intent;
+  const queueName = intent.triggerType === 'sqs' ? intent.queueSnapshot?.queueName ?? null : null;
+  if (queueName && params.queueTelemetry) {
+    const queueUrl = params.queueTelemetry.queueUrlResolver(queueName);
+    if (queueUrl) {
+      try {
+        const live = await collectLiveQueueSnapshot({
+          sqsClient: params.queueTelemetry.sqsClient,
+          metricsClient: params.metricsClient,
+          queueUrl,
+          queueName,
+          arrivalWindow: params.queryWindow,
+          nowUtc,
+          maxAgeSeconds: intent.queueSnapshot?.maxAgeSeconds ?? 300,
+        });
+        if (live.snapshot) {
+          effectiveIntent = parseWorkloadIntent({ ...intent, queueSnapshot: live.snapshot });
+        }
+      } catch {
+        effectiveIntent = intent;
+      }
+    }
+  }
+
   const assessment = await evaluateReadOnlyLambdaIncident({
-    intent,
+    intent: effectiveIntent,
     funding,
     catalog,
     cloudWatchClient: params.metricsClient,

@@ -49,7 +49,16 @@ const intent = parseWorkloadIntent({
   baseline: { expectedRequestsPerHour: 0, expectedGbSecondsPerHour: 0, expectedHourlyCostUsd: '0' },
   impactThreshold: { minSpikeMultiplier: 2, minHourlyIncreaseUsd: alertFloor, minHorizonImpactUsd: alertFloor },
   proposedCapConcurrency: 0,
-  queueSnapshot: null,
+  // Queue binding from a live GetQueueAttributes read at bootstrap time. The
+  // scheduled investigator replaces it with a fresh live snapshot on each run.
+  queueSnapshot: facts.queue ? {
+    queueName: facts.queue.queueName,
+    queuedItems: facts.queue.visible + facts.queue.inFlight,
+    oldestItemAgeSeconds: facts.queue.visible + facts.queue.inFlight === 0 ? 0 : (() => { throw new Error('Bootstrap queue must be idle'); })(),
+    arrivalRatePerMinute: 0,
+    observedAtUtc: new Date(facts.queue.observedAtUtc).toISOString(),
+    maxAgeSeconds: 300,
+  } : null,
   updatedBy: 'pilot-owner-approved', updatedAtUtc: observedAtUtc,
 });
 const controlState = parseResponseControlState({

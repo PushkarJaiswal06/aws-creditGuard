@@ -20,6 +20,8 @@ import {
   type FollowUpQueueSample,
   type FollowUpTelemetrySample,
   type PriceCatalog,
+  QueueSnapshotSchema,
+  type QueueSnapshot,
 } from '@credit-guard/contracts';
 import { z } from 'zod';
 import type { DynamoDbResponseStore } from './dynamodb-store.js';
@@ -27,6 +29,8 @@ import type { DynamoDbResponseStore } from './dynamodb-store.js';
 export interface SqsQueueAttributesOutput {
   readonly approximateNumberOfMessages: number | null;
   readonly approximateAgeOfOldestMessageSeconds: number | null;
+  /** In-flight (received, not yet deleted) messages; optional for older fakes. */
+  readonly approximateNumberOfMessagesNotVisible?: number | null;
   readonly observedAtUtc: string;
 }
 
@@ -75,11 +79,15 @@ export function createAwsSdkSqsQueueHealthClient(params: {
         const attrs = res.Attributes as Record<string, string | undefined> | undefined;
         const msgRaw = attrs?.['ApproximateNumberOfMessages'];
         const ageRaw = attrs?.['ApproximateAgeOfOldestMessage'];
+        const inFlightRaw = attrs?.['ApproximateNumberOfMessagesNotVisible'];
         const msgs = msgRaw !== undefined && /^\d+$/.test(msgRaw) ? Number(msgRaw) : null;
         const age = ageRaw !== undefined && /^\d+$/.test(ageRaw) ? Number(ageRaw) : null;
+        const inFlight =
+          inFlightRaw !== undefined && /^\d+$/.test(inFlightRaw) ? Number(inFlightRaw) : null;
         return {
           approximateNumberOfMessages: msgs,
           approximateAgeOfOldestMessageSeconds: age,
+          approximateNumberOfMessagesNotVisible: inFlight,
           observedAtUtc: input.observedAtUtc,
         };
       });
@@ -394,6 +402,113 @@ export async function collectLiveFollowUpTelemetry(params: {
     provenance: 'aws-live',
     telemetrySample,
     queueSample,
+    warnings,
+  };
+}
+
+/**
+ * Live SQS queue-health snapshot for the scheduled investigator. The detector
+ * requires fresh queue evidence before proposing a pause on an SQS-triggered
+ * function. Missing values stay missing (null snapshot); a queue with zero
+ * visible and zero in-flight messages has an oldest-message age of exactly 0.
+ */
+export async function collectLiveQueueSnapshot(params: {
+  readonly sqsClient: SqsQueueHealthClient;
+  readonly metricsClient: CloudWatchMetricsClient;
+  readonly queueUrl: string;
+  readonly queueName: string;
+  readonly arrivalWindow: { readonly startUtc: string; readonly endUtc: string };
+  readonly nowUtc: string;
+  readonly maxAgeSeconds: number;
+}): Promise<{ readonly snapshot: QueueSnapshot | null; readonly warnings: readonly string[] }> {
+  const warnings: string[] = [];
+  const nowMs = Date.parse(params.nowUtc);
+  const q = await params.sqsClient.getQueueAttributes({
+    queueUrl: params.queueUrl,
+    observedAtUtc: params.nowUtc,
+  });
+  if (q.approximateNumberOfMessages === null) {
+    return { snapshot: null, warnings: ['Live SQS ApproximateNumberOfMessages unavailable.'] };
+  }
+  const inFlight = q.approximateNumberOfMessagesNotVisible ?? null;
+
+  let ageSeconds: number | null = q.approximateAgeOfOldestMessageSeconds;
+  if (ageSeconds === null && q.approximateNumberOfMessages === 0 && inFlight === 0) {
+    ageSeconds = 0;
+  }
+  if (ageSeconds === null) {
+    const res = await params.metricsClient.getMetricData({
+      StartTime: new Date(nowMs - 10 * 60_000),
+      EndTime: new Date(nowMs),
+      MetricDataQueries: [
+        {
+          Id: 'sqs_oldest_age',
+          MetricStat: {
+            Metric: {
+              Namespace: 'AWS/SQS',
+              MetricName: 'ApproximateAgeOfOldestMessage',
+              Dimensions: [{ Name: 'QueueName', Value: params.queueName }],
+            },
+            Period: 60,
+            Stat: 'Maximum',
+          },
+          ReturnData: true,
+        },
+      ],
+    });
+    const series = res.MetricDataResults?.find((r) => r.Id === 'sqs_oldest_age');
+    const values = series && series.StatusCode === 'Complete' ? series.Values ?? [] : [];
+    const latest = values.length > 0 ? values[0] : undefined;
+    if (typeof latest === 'number' && Number.isFinite(latest) && latest >= 0) {
+      ageSeconds = Math.round(latest);
+    } else {
+      warnings.push('CloudWatch AWS/SQS ApproximateAgeOfOldestMessage missing for a non-empty queue.');
+      return { snapshot: null, warnings };
+    }
+  }
+
+  const startMs = Date.parse(params.arrivalWindow.startUtc);
+  const endMs = Date.parse(params.arrivalWindow.endUtc);
+  const windowSeconds = Math.max(60, Math.floor((endMs - startMs) / 60_000) * 60);
+  const sent = await params.metricsClient.getMetricData({
+    StartTime: new Date(startMs),
+    EndTime: new Date(startMs + windowSeconds * 1000),
+    MetricDataQueries: [
+      {
+        Id: 'sqs_sent',
+        MetricStat: {
+          Metric: {
+            Namespace: 'AWS/SQS',
+            MetricName: 'NumberOfMessagesSent',
+            Dimensions: [{ Name: 'QueueName', Value: params.queueName }],
+          },
+          Period: windowSeconds,
+          Stat: 'Sum',
+        },
+        ReturnData: true,
+      },
+    ],
+  });
+  const sentSeries = sent.MetricDataResults?.find((r) => r.Id === 'sqs_sent');
+  const sentValues = sentSeries && sentSeries.StatusCode === 'Complete' ? sentSeries.Values ?? [] : [];
+  const sentTotal = sentValues.reduce(
+    (acc, v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? acc + v : acc),
+    0,
+  );
+  if (sentValues.length === 0) {
+    warnings.push('CloudWatch AWS/SQS NumberOfMessagesSent missing for the arrival window.');
+    return { snapshot: null, warnings };
+  }
+
+  return {
+    snapshot: QueueSnapshotSchema.parse({
+      queueName: params.queueName,
+      queuedItems: q.approximateNumberOfMessages + (inFlight ?? 0),
+      oldestItemAgeSeconds: ageSeconds,
+      arrivalRatePerMinute: Number((sentTotal / (windowSeconds / 60)).toFixed(4)),
+      observedAtUtc: q.observedAtUtc,
+      maxAgeSeconds: params.maxAgeSeconds,
+    }),
     warnings,
   };
 }

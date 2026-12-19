@@ -584,13 +584,24 @@ export class CreditGuardS02ResponseStack extends Stack {
       description: string,
       timeoutSeconds = 15,
       extraEnv: Record<string, string> = {},
-    ) =>
-      new lambda.Function(this, constructId, {
+    ) => {
+      // Each worker writes only to its own short-retention log group. The
+      // workers load a ~9 MB bundle plus the Cedar WASM engine, which exhausts
+      // the 128 MB default (observed live: 127/128 MB, 30 s timeout).
+      const logGroup = new logs.LogGroup(this, `${constructId}Logs`, {
+        logGroupName: `/aws/lambda/CreditGuardS02-${accountAlias}-${constructId}`,
+        retention: logs.RetentionDays.ONE_WEEK,
+        removalPolicy: RemovalPolicy.DESTROY,
+      });
+      logGroup.grantWrite(role);
+      return new lambda.Function(this, constructId, {
         runtime: lambda.Runtime.NODEJS_22_X,
         architecture: lambda.Architecture.ARM_64,
         handler: `index.${handlerName}`,
         role,
         code: workerCode,
+        memorySize: 512,
+        logGroup,
         timeout: Duration.seconds(timeoutSeconds),
         environment: {
           ...baseWorkerEnv,
@@ -598,6 +609,7 @@ export class CreditGuardS02ResponseStack extends Stack {
         },
         description,
       });
+    };
 
     // Identity provider / JWT configuration for authenticated approval HTTP API
     let resolvedIssuer = props.jwtIssuer;
@@ -743,11 +755,12 @@ export class CreditGuardS02ResponseStack extends Stack {
       'scheduledInvestigatorHandler',
       this.investigatorRole,
       'Scheduled scoped CloudWatch collector, durable incident revision writer, and Strands Bedrock investigator with deterministic fallback.',
-      30,
+      90,
       {
         CREDIT_GUARD_BEDROCK_ENABLED: props.bedrockModelId ? 'true' : 'false',
         CREDIT_GUARD_TARGET_RESOURCE_ID: `lambda:${targetFunctionName}`,
         CREDIT_GUARD_TARGET_FUNCTION_NAME: targetFunctionName,
+        CREDIT_GUARD_SQS_BASE_URL: `https://sqs.${region}.amazonaws.com/${props.expectedAwsAccountId}`,
         CREDIT_GUARD_STATE_MACHINE_ARN: scopedStateMachineArn,
         ...(props.bedrockModelId ? { CREDIT_GUARD_BEDROCK_MODEL_ID: props.bedrockModelId } : {}),
         ...(props.dashboardBaseUrl ? { CREDIT_GUARD_DASHBOARD_URL: props.dashboardBaseUrl } : {}),
