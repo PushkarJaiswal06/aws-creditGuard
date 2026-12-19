@@ -5,14 +5,19 @@ import { resolve } from 'node:path';
 // pilot bucket. This avoids a general-purpose CDK bootstrap in the account.
 const account = process.env.CREDIT_GUARD_EXPECTED_ACCOUNT_ID;
 const key = process.env.CREDIT_GUARD_S02_ASSET_KEY;
-const expectedTargetArn = `arn:aws:lambda:us-east-1:${account}:function:credit-guard-s02-pilot-rehearsal`;
+const alias = process.env.CREDIT_GUARD_ACCOUNT_ALIAS ?? 's02-pilot';
+const targetName = process.env.CREDIT_GUARD_TARGET_FUNCTION_NAME ?? 'credit-guard-s02-pilot-rehearsal';
+if (!/^[a-z0-9-]{3,32}$/.test(alias) || !/^[A-Za-z0-9-_]{1,64}$/.test(targetName)) {
+  throw new Error('Expected a lowercase alias and a valid Lambda function name');
+}
+const expectedTargetArn = `arn:aws:lambda:us-east-1:${account}:function:${targetName}`;
 if (!/^\d{12}$/.test(account ?? '') || !/^workers-[a-f0-9]{64}\.zip$/.test(key ?? '')) {
   throw new Error('Expected scoped account and content-addressed Lambda asset');
 }
-const directory = resolve('cdk.out/s02-private');
-const path = resolve(directory, 'assembly/CreditGuardS02ResponseStack-s02-pilot.template.json');
+const directory = resolve(process.env.CREDIT_GUARD_PRIVATE_DIR ?? 'cdk.out/s02-private');
+const path = resolve(directory, `assembly/CreditGuardS02ResponseStack-${alias}.template.json`);
 const template = JSON.parse(readFileSync(path, 'utf8'));
-const bucket = `credit-guard-s02-pilot-${account}`;
+const bucket = `credit-guard-${alias}-${account}`;
 let functions = 0;
 for (const resource of Object.values(template.Resources)) {
   if (resource.Type === 'AWS::Lambda::Function') {
@@ -24,14 +29,14 @@ for (const resource of Object.values(template.Resources)) {
       throw new Error('Unexpected worker asset or mutation configuration');
     }
     if (props.Handler === 'index.scheduledInvestigatorHandler' &&
-      props.Environment.Variables.CREDIT_GUARD_TARGET_FUNCTION_NAME !== 'credit-guard-s02-pilot-rehearsal') {
+      props.Environment.Variables.CREDIT_GUARD_TARGET_FUNCTION_NAME !== targetName) {
       throw new Error('Scheduled investigator target mismatch');
     }
     props.Code = { S3Bucket: bucket, S3Key: key };
     functions++;
   }
   if (resource.Type === 'AWS::Events::Rule' &&
-      resource.Properties.Name === 'credit-guard-scheduled-investigator-s02-pilot' &&
+      resource.Properties.Name === `credit-guard-scheduled-investigator-${alias}` &&
       resource.Properties.State !== 'DISABLED') {
     throw new Error('Scheduled investigation must start disabled');
   }

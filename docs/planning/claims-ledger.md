@@ -82,6 +82,7 @@ Last reviewed December 20, 2026 (about 04:00 IST) against `6e23f42` plus the unc
 | A5 | Hosted dashboard reachable at `GET /` | Pending | — | Scheduled after live S02 (frozen scope) |
 | A6 | Under-three-minute demo video | Pending | — | Due Dec 20 midnight IST |
 | A7 | One-command deploy of the disarmed pilot | Verified live (update path) | MEASURED | `node scripts/deploy-s02.mjs --account <id> --apply`: identity check, build, synth, content-addressed bundle, stack update, stage, subscription, bootstrap readiness in 119 to 120 s (twice). First-time create path not re-run on a fresh account |
+| A7b | One-command install for any account's chosen Lambda (`scripts/setup-guard.mjs`) | Verified live on the pilot account only | MEASURED | Dec 20 ~03:40 IST: deploy, live facts, 7-day learned baseline (1.6 req/h), live Price List rates, Free-plan credits, existing operator kept (no duplicate invite), bootstrap applied and verified `ready`, dry-run ON, 114 s. Not yet run on a second, clean account; x86 and us-east-1 only |
 | A8 | Dashboard guardrail edits written to AWS can only make the Guard more cautious | Verified locally | FIXTURE | `intent-guardrails.test.ts`, `dashboard-guardrail-endpoints.test.ts`: planned/protected windows and mark-protected accepted; loosening, unknown, past or over-long edits refused; approver role and read-back required. Live write pending the morning demo |
 
 ## Corrections from the previous ledger

@@ -21,19 +21,21 @@ import { tmpdir } from 'node:os';
 import { join, relative, resolve, sep } from 'node:path';
 import { crc32, deflateRawSync } from 'node:zlib';
 
-const ALIAS = 's02-pilot';
-const REGION = 'us-east-1';
-const TARGET = 'credit-guard-s02-pilot-rehearsal';
-const RESPONSE_STACK = `CreditGuardS02ResponseStack-${ALIAS}`;
-const WORKLOAD_STACK = 'CreditGuardS02PilotWorkload';
-const PRIV = resolve('cdk.out/s02-private');
-
 const args = process.argv.slice(2);
 const flag = (n) => args.includes(`--${n}`);
 const opt = (n) => {
   const i = args.indexOf(`--${n}`);
   return i >= 0 ? args[i + 1] : undefined;
 };
+const ALIAS = opt('alias') ?? 's02-pilot';
+const REGION = 'us-east-1';
+const TARGET = opt('target-function') ?? 'credit-guard-s02-pilot-rehearsal';
+const PILOT = TARGET === 'credit-guard-s02-pilot-rehearsal';
+const RESPONSE_STACK = `CreditGuardS02ResponseStack-${ALIAS}`;
+const WORKLOAD_STACK = 'CreditGuardS02PilotWorkload';
+// Private, git-ignored working files; the pilot keeps its historical folder.
+const PRIV = resolve(ALIAS === 's02-pilot' ? 'cdk.out/s02-private' : `cdk.out/private-${ALIAS}`);
+if (!/^[a-z0-9-]{3,32}$/.test(ALIAS)) throw new Error('--alias must be 3-32 lowercase letters, digits or hyphens');
 const account = opt('account') ?? '';
 const profile = opt('profile') ?? process.env.AWS_PROFILE;
 const apply = flag('apply');
@@ -134,7 +136,7 @@ function deployTemplate(name, templatePath, tags) {
   return stackStatus(name);
 }
 
-const bucket = `credit-guard-s02-pilot-${account}`;
+const bucket = `credit-guard-${ALIAS}-${account}`;
 const tags = ['Key=Project,Value=CreditGuard', 'Key=Purpose,Value=Pilot'];
 mkdirSync(PRIV, { recursive: true });
 
@@ -146,7 +148,9 @@ await step('Verify caller identity', () => {
 
 const plan = await step('Read current state', () => {
   const bucketState = aws(['s3api', 'head-bucket', '--bucket', bucket], { allowFail: true }).__error ? 'absent' : 'present';
-  return `workload=${stackStatus(WORKLOAD_STACK)} response=${stackStatus(RESPONSE_STACK)} bucket=${bucketState}`;
+  const target = aws(['lambda', 'get-function-configuration', '--function-name', TARGET], { allowFail: true });
+  if (target.__error && !(PILOT && flag('with-workload'))) throw new Error(`Target Lambda ${TARGET} not found in this account/region`);
+  return `target=${target.__error ? 'absent' : target.State} response=${stackStatus(RESPONSE_STACK)} bucket=${bucketState}`;
 });
 
 if (!apply) {
@@ -155,9 +159,10 @@ if (!apply) {
 }
 
 if (flag('with-workload')) {
+  if (!PILOT) throw new Error('--with-workload only deploys the bundled rehearsal Lambda');
   await step(`Deploy workload stack ${WORKLOAD_STACK}`, () => deployTemplate(WORKLOAD_STACK, resolve('infra/s02-pilot-workload.json'), tags));
 }
-if (stackStatus(WORKLOAD_STACK) === 'ABSENT') throw new Error('Pilot workload stack is absent: run with --with-workload');
+if (PILOT && stackStatus(WORKLOAD_STACK) === 'ABSENT') throw new Error('Pilot workload stack is absent: run with --with-workload');
 
 if (!flag('skip-build')) await step('Build workspace and worker bundle', () => run('pnpm', ['build']));
 
@@ -204,6 +209,8 @@ await step('Prepare and validate disarmed template', () => {
   rmSync(synthDir, { recursive: true, force: true });
   run('node', ['scripts/prepare-s02-stack-template.mjs'], {
     CREDIT_GUARD_EXPECTED_ACCOUNT_ID: account, CREDIT_GUARD_S02_ASSET_KEY: key,
+    CREDIT_GUARD_ACCOUNT_ALIAS: ALIAS, CREDIT_GUARD_TARGET_FUNCTION_NAME: TARGET,
+    CREDIT_GUARD_PRIVATE_DIR: PRIV,
     CREDIT_GUARD_S02_MANUAL_STAGE: 'true', CREDIT_GUARD_S02_MANUAL_SUBSCRIPTION: 'true',
   });
   return 'mutations off, schedule disabled';

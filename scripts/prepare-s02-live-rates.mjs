@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
-const directory = resolve('cdk.out/s02-private');
+const directory = resolve(process.env.CREDIT_GUARD_PRIVATE_DIR ?? 'cdk.out/s02-private');
 const now = new Date();
 const publishedAtUtc = now.toISOString();
 const priceVersion = 'lambda-rates-v1.0.0';

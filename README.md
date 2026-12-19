@@ -75,6 +75,8 @@ node infra/dist/s02-deploy-app.js        # S02 deploy app
 
 ## Deploying to AWS
 
+Install on any AWS account (us-east-1, one x86 Lambda) with one command: `node scripts/setup-guard.mjs --account <12-digit> --target-function <lambda> --operator-email <email> --apply` (add `--monthly-budget <USD>` on Paid accounts). It deploys the Guard disarmed, learns the Lambda's 7-day baseline from CloudWatch, reads live prices and Free-plan credits, emails the operator a Cognito invite (they set their own password and MFA), and writes verified trusted config in Ask mode with dry-run on. Tested end to end on the pilot account only (114 s).
+
 Live deployment is a gated, human-authorized step. One command deploys the pilot disarmed (no CDK bootstrap needed): `node scripts/deploy-s02.mjs --account <12-digit> --profile <profile>` prints the plan, and adding `--apply` builds, publishes a content-addressed worker bundle to a private bucket, creates or updates the stack with mutations off and the schedule disabled, adds the API stage and email subscription, and checks bootstrap readiness (about two minutes). `node services/response/dist/guard-cost-cli.js` measures the Guard's own cost over a window. Follow the [S02 live pilot runbook](docs/planning/s02-live-pilot-runbook.md) and the [preflight guide](docs/planning/s02-preflight.md): read-only preflight, deploy disarmed with the schedule disabled, bootstrap configuration with `pnpm bootstrap:s02 --dry-run` then `--verify-only`, arm one ARN for one bounded run, verify, undo, disarm and tear down with `scripts/teardown.ps1`. Keep account IDs, emails, ARNs and raw logs out of tracked files.
 
 ## Documentation
