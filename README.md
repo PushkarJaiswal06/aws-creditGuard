@@ -4,7 +4,7 @@ Credit Guard is a self-hosted AWS cost guard for Free-plan builders, Paid-plan d
 
 It was built for AWS Winter Hacks 2026. The demo story follows a campus winter-fest tech lead whose overnight rehearsal clip processor starts burning through the credits reserved for tomorrow's livestream.
 
-> **Status.** Every claim in this README carries an evidence status in the [claims ledger](docs/planning/claims-ledger.md). In short: EC2 lifecycle ingestion and pricing have run live on AWS. The full detect, approve, act, verify and undo loop runs locally against fixtures and fake AWS transports. Both S02 stacks are deployed live and disarmed, and the live callback isolation check passed. The live Pause and Undo run is in progress.
+> **Status.** Every claim in this README carries an evidence status in the [claims ledger](docs/planning/claims-ledger.md). In short: EC2 lifecycle ingestion and pricing have run live on AWS. On the live, disarmed S02 pilot, a real Lambda spike was detected, the Strands investigator ran on Bedrock under its own role, a dry-run pause proposal opened, the SNS email arrived in under a minute, and the approval workflow waited for the MFA operator. The Guard's own running cost is measured live. The full act, verify and undo loop runs locally against fixtures; the live Pause and Undo run is next.
 
 ## What it does
 
@@ -63,7 +63,7 @@ Add `--json` variants (`pnpm --silent demo:json`, `demo:view:json`, and so on) f
 pnpm start:dashboard        # http://127.0.0.1:4173
 ```
 
-The local server prints a demo operator token for the loopback session. API routes reject requests without a valid token. `pnpm start:dashboard:live` starts the console against a deployed stack and verifies real Cognito access tokens.
+The local server prints a demo operator token for the loopback session. API routes reject requests without a valid token. `pnpm start:dashboard:live` starts the console against a deployed stack and verifies real Cognito access tokens. Set `CREDIT_GUARD_GUARD_COST_RESOURCES_FILE` to a private stack-resource listing to enable the Guard Running Cost tab. In the live console, the guardrails drawer writes planned-work and protected windows to the trusted workload intent; these edits can only make the Guard more cautious.
 
 ### Offline infrastructure synth
 
@@ -75,7 +75,7 @@ node infra/dist/s02-deploy-app.js        # S02 deploy app
 
 ## Deploying to AWS
 
-Live deployment is a gated, human-authorized step. Follow the [S02 live pilot runbook](docs/planning/s02-live-pilot-runbook.md) and the [preflight guide](docs/planning/s02-preflight.md): read-only preflight, deploy disarmed with the schedule disabled, bootstrap configuration with `pnpm bootstrap:s02 --dry-run` then `--verify-only`, arm one ARN for one bounded run, verify, undo, disarm and tear down with `scripts/teardown.ps1`. Keep account IDs, emails, ARNs and raw logs out of tracked files.
+Live deployment is a gated, human-authorized step. One command deploys the pilot disarmed (no CDK bootstrap needed): `node scripts/deploy-s02.mjs --account <12-digit> --profile <profile>` prints the plan, and adding `--apply` builds, publishes a content-addressed worker bundle to a private bucket, creates or updates the stack with mutations off and the schedule disabled, adds the API stage and email subscription, and checks bootstrap readiness (about two minutes). `node services/response/dist/guard-cost-cli.js` measures the Guard's own cost over a window. Follow the [S02 live pilot runbook](docs/planning/s02-live-pilot-runbook.md) and the [preflight guide](docs/planning/s02-preflight.md): read-only preflight, deploy disarmed with the schedule disabled, bootstrap configuration with `pnpm bootstrap:s02 --dry-run` then `--verify-only`, arm one ARN for one bounded run, verify, undo, disarm and tear down with `scripts/teardown.ps1`. Keep account IDs, emails, ARNs and raw logs out of tracked files.
 
 ## Documentation
 

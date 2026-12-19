@@ -1,16 +1,62 @@
-import { useState } from 'react';
-import { Bell, Clock, FileCode2, Link2, ShieldCheck } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Bell, Clock, FileCode2, Link2, Receipt, ShieldCheck } from 'lucide-react';
 import type { DashboardState } from '../types';
 import { formatHumanUtc, truncateDigest } from '../utils';
 
 interface BottomTabsProps {
   readonly state: DashboardState;
+  readonly bearerToken?: string;
 }
 
-type TabId = 'policies' | 'timeline' | 'audit' | 'notifications';
+type TabId = 'policies' | 'timeline' | 'audit' | 'notifications' | 'guard-cost';
 
-export function BottomTabs({ state }: BottomTabsProps) {
+interface GuardCostLine {
+  readonly service: string;
+  readonly meter: string;
+  readonly quantity: number | null;
+  readonly unit: string;
+  readonly costUsd: number | null;
+  readonly provenance: 'measured' | 'counted' | 'modeled' | 'unknown';
+  readonly note?: string;
+}
+
+interface GuardCostReport {
+  readonly windowStartUtc: string;
+  readonly windowEndUtc: string;
+  readonly windowHours: number;
+  readonly priceVersion: string;
+  readonly lines: readonly GuardCostLine[];
+  readonly knownTotalUsd: number;
+  readonly projectedMonthlyUsd: number;
+  readonly targetMonthlyUsd: number;
+  readonly withinTarget: boolean | null;
+  readonly coverage: 'complete' | 'partial';
+  readonly rateNote: string;
+}
+
+export function BottomTabs({ state, bearerToken }: BottomTabsProps) {
   const [activeTab, setActiveTab] = useState<TabId>('policies');
+  const [guardCost, setGuardCost] = useState<GuardCostReport | null>(null);
+  const [guardCostStatus, setGuardCostStatus] = useState<string>('Not loaded');
+
+  useEffect(() => {
+    if (activeTab !== 'guard-cost' || !bearerToken) return;
+    let cancelled = false;
+    setGuardCostStatus('Measuring Guard usage from CloudWatch...');
+    fetch('/api/guard-cost', { headers: { authorization: `Bearer ${bearerToken}` } })
+      .then(async (res) => {
+        const body = (await res.json()) as { report?: GuardCostReport | null; reason?: string };
+        if (cancelled) return;
+        setGuardCost(body.report ?? null);
+        setGuardCostStatus(body.report ? '' : `Unavailable (${body.reason ?? `HTTP ${res.status}`})`);
+      })
+      .catch(() => {
+        if (!cancelled) setGuardCostStatus('Unavailable (request failed)');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, bearerToken]);
 
   const revisions = state.revisions ?? [];
   const auditHistory = state.auditHistory ?? [];
@@ -31,6 +77,7 @@ export function BottomTabs({ state }: BottomTabsProps) {
     { id: 'timeline', label: 'Incident Timeline', count: revisions.length, icon: Clock },
     { id: 'audit', label: 'Hash-Chained Audit Log', count: auditHistory.length, icon: Link2 },
     { id: 'notifications', label: 'Notifications', count: notifications.length, icon: Bell },
+    { id: 'guard-cost', label: 'Guard Running Cost', count: guardCost?.lines.length ?? 0, icon: Receipt },
   ];
 
   return (
@@ -225,6 +272,75 @@ export function BottomTabs({ state }: BottomTabsProps) {
                 )}
               </tbody>
             </table>
+          </div>
+        )}
+
+        {activeTab === 'guard-cost' && (
+          <div className="space-y-3" aria-live="polite">
+            {!guardCost ? (
+              <p className="text-xs text-slate-500">{guardCostStatus}</p>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-baseline gap-x-6 gap-y-1 text-xs text-slate-600">
+                  <span>
+                    <span className="font-mono text-lg font-bold text-slate-900">
+                      ${guardCost.knownTotalUsd.toFixed(4)}
+                    </span>{' '}
+                    measured over the last {guardCost.windowHours.toFixed(0)} h
+                  </span>
+                  <span>
+                    ~${guardCost.projectedMonthlyUsd.toFixed(2)}/month linear projection vs $
+                    {guardCost.targetMonthlyUsd} target:{' '}
+                    <strong
+                      className={
+                        guardCost.withinTarget === null
+                          ? 'text-slate-500'
+                          : guardCost.withinTarget
+                            ? 'text-emerald-700'
+                            : 'text-red-700'
+                      }
+                    >
+                      {guardCost.withinTarget === null
+                        ? 'unknown (partial coverage)'
+                        : guardCost.withinTarget
+                          ? 'within target'
+                          : 'over target'}
+                    </strong>
+                  </span>
+                </div>
+                <table className="w-full text-left text-xs">
+                  <thead className="text-[10px] uppercase tracking-wide text-slate-500">
+                    <tr>
+                      <th className="py-1.5 pr-3">Service</th>
+                      <th className="py-1.5 pr-3">Meter</th>
+                      <th className="py-1.5 pr-3 text-right">Usage</th>
+                      <th className="py-1.5 pr-3 text-right">List cost</th>
+                      <th className="py-1.5">Source</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {guardCost.lines.map((l) => (
+                      <tr key={`${l.service}-${l.meter}`} title={l.note ?? ''}>
+                        <td className="py-1.5 pr-3 font-medium text-slate-800">{l.service}</td>
+                        <td className="py-1.5 pr-3 text-slate-600">{l.meter}</td>
+                        <td className="py-1.5 pr-3 text-right font-mono text-slate-700">
+                          {l.quantity === null ? 'unknown' : `${l.quantity} ${l.unit}`}
+                        </td>
+                        <td className="py-1.5 pr-3 text-right font-mono text-slate-900">
+                          {l.costUsd === null ? 'unknown' : `$${l.costUsd.toFixed(6)}`}
+                        </td>
+                        <td className="py-1.5 text-[10px] font-bold uppercase text-slate-500">
+                          {l.provenance}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                <p className="text-[11px] text-slate-500">
+                  {guardCost.priceVersion}. {guardCost.rateNote}
+                </p>
+              </>
+            )}
           </div>
         )}
 

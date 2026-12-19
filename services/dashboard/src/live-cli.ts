@@ -1,5 +1,11 @@
+import { readFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
+import { createAwsSdkCloudWatchClient } from '@credit-guard/collectors';
 import {
+  collectGuardOperatingCost,
+  createSfnTransitionCounter,
+  resourcesFromStack,
+  writeConservativeIntentChange,
   createAwsSdkCognitoAdminUserMfaClient,
   createAwsSdkDynamoDbResponseStore,
   extractCognitoUserPoolIdFromIssuer,
@@ -73,7 +79,40 @@ export function buildLiveDashboardServerFromEnv(env: NodeJS.ProcessEnv = process
     extractCognitoUserPoolIdFromIssuer(expectedIssuer, region) ||
     '';
 
+  // FR-26: optional live Guard operating cost over the trailing 24 h, cached 5 min.
+  const guardCostResourcesFile = env['CREDIT_GUARD_GUARD_COST_RESOURCES_FILE'];
+  let guardCostCache: { atMs: number; report: unknown } | null = null;
+  const guardCostProvider = guardCostResourcesFile
+    ? async () => {
+        const nowMs = Date.now();
+        if (guardCostCache && nowMs - guardCostCache.atMs < 5 * 60_000) return guardCostCache.report;
+        const resources = resourcesFromStack(JSON.parse(readFileSync(guardCostResourcesFile, 'utf8')));
+        const report = await collectGuardOperatingCost({
+          metricsClient: createAwsSdkCloudWatchClient({ region, expectedAwsAccountId }),
+          resources,
+          windowStartUtc: new Date(nowMs - 24 * 3_600_000).toISOString(),
+          windowEndUtc: new Date(nowMs).toISOString(),
+          targetMonthlyUsd: Number(env['CREDIT_GUARD_GUARD_COST_TARGET_USD'] ?? 5),
+          ...(resources.stateMachineArn ? { transitionCounter: createSfnTransitionCounter(region) } : {}),
+        });
+        guardCostCache = { atMs: nowMs, report };
+        return report;
+      }
+    : undefined;
+
   return createDashboardHttpServer({
+    ...(guardCostProvider ? { guardCostProvider } : {}),
+    intentGuardrailHandler: ({ claims, change }) =>
+      writeConservativeIntentChange({
+        store,
+        accountAlias,
+        region,
+        resourceId,
+        change,
+        actorId: claims.subjectId,
+        actorRoles: claims.roles,
+        nowUtc: new Date().toISOString(),
+      }),
     initialState,
     verifyBrowserToken: createCognitoBrowserTokenVerifier({
       issuer: expectedIssuer,

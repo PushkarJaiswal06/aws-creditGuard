@@ -13,3 +13,6 @@ export * from './policy-and-notifications.js';
 export * from './config-bootstrap.js';
 export * from './mfa-assurance.js';
 export * from './cognito-mfa-client.js';
+export * from './guard-operating-cost.js';
+export * from './guard-cost-aws.js';
+export * from './intent-guardrails.js';

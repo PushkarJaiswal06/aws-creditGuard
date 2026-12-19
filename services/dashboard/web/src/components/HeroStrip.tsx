@@ -298,7 +298,9 @@ export function HeroStrip({ state }: HeroStripProps) {
             </span>
             <span className="text-xs font-medium text-slate-500">
               {avoidableUsd !== null
-                ? `avoidable over ${state.proposal?.expectedEffects.horizonHours ?? 'unknown'}h`
+                ? state.proposal?.expectedEffects.horizonHours != null
+                  ? `avoidable over ${state.proposal.expectedEffects.horizonHours}h`
+                  : 'avoidable (no active proposal horizon)'
                 : 'missing price/telemetry'}
             </span>
           </div>

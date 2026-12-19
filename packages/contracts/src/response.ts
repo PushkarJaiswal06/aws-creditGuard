@@ -33,6 +33,16 @@ export const MfaAssuranceSchema = z.enum(['claim-amr', 'pool-required-totp']);
 
 export type MfaAssurance = z.infer<typeof MfaAssuranceSchema>;
 
+/**
+ * Step Functions task tokens are opaque and far longer than ordinary
+ * identifiers (observed live: >256 chars). AWS documents 1-2048 characters
+ * for SendTaskSuccess/SendTaskFailure taskToken.
+ */
+export const StepFunctionsTaskTokenSchema = z
+  .string()
+  .min(1, 'Task token must not be empty')
+  .max(2048, 'Task token exceeds the Step Functions maximum length');
+
 export const AuthenticatedActorSchema = z
   .object({
     actorId: RedactedActorIdSchema,
@@ -109,7 +119,7 @@ export const ApprovalSubmissionSchema = z
     decision: z.enum(['approve', 'decline']),
     actor: AuthenticatedActorSchema,
     decidedAtUtc: UtcTimestampSchema,
-    taskToken: NonEmptyIdSchema.optional(),
+    taskToken: StepFunctionsTaskTokenSchema.optional(),
   })
   .strict();
 
@@ -178,7 +188,7 @@ export const PrivateCallbackRecordSchema = z
     proposalId: NonEmptyIdSchema,
     proposalDigest: HexSha256Schema,
     expiresAtUtc: UtcTimestampSchema,
-    taskToken: NonEmptyIdSchema,
+    taskToken: StepFunctionsTaskTokenSchema,
     tokenDigest: HexSha256Schema,
     consumed: z.boolean(),
     createdAtUtc: UtcTimestampSchema,

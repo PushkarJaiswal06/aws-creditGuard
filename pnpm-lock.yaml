@@ -98,6 +98,9 @@ importers:
 
   services/dashboard:
     dependencies:
+      '@credit-guard/collectors':
+        specifier: workspace:*
+        version: link:../collectors
       '@credit-guard/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts

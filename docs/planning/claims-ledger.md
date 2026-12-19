@@ -10,14 +10,14 @@ Every claim in the README, writeup and demo video must appear here with an evide
 
 **Nature of a number** (kept from the earlier ledger): `MEASURED` (observed), `MODELED` (calculated from versioned rates, not an invoice), `FIXTURE` (synthetic input).
 
-Last reviewed December 19, 2026 against `89e42de` (main) and the planning docs listed in each row. Local rows were re-run on a clean Linux checkout the same day. Live rows also draw on [the live handoff](claude-code-live-handoff.md). A live session is adding the remaining S02 measurements.
+Last reviewed December 20, 2026 (about 04:00 IST) against `6e23f42` plus the uncommitted overnight changes listed in [evidence log R22](evidence-log.md). Live rows R11 to R16, I3, A4 and A7 were measured in the pilot account between 19:20 and 22:30 UTC on December 19. Times are UTC unless marked IST.
 
 ## Local build and test
 
 | # | Claim | Status | Nature | Evidence |
 |---|---|---|---|---|
 | L1 | Clean checkout installs, builds and typechecks with Node 22 and pnpm 10 | Verified locally | MEASURED | Clean Linux checkout, Dec 19: install 2 s (warm store), build 12 s, typecheck 9 s, all exit 0 |
-| L2 | Scenario suite passes: 27 files, 147 tests | Verified locally | MEASURED | `pnpm test` on `89e42de`, Dec 19. Supersedes R21's 23 files / 131 tests |
+| L2 | Scenario suite passes: 31 files, 160 tests | Verified locally | MEASURED | `pnpm test` on Windows, Dec 20 ~04:00 IST, including the overnight task-token, queue-snapshot, FR-01/02/26 tests. Supersedes 27 files / 147 tests |
 | L3 | S02 preflight script tests pass: 13 of 13 | Verified locally | MEASURED | `node --test scripts/s02-preflight.test.mjs`, Dec 19 |
 | L4 | All six demos run | Verified locally | MEASURED | `demo`, `demo:collector`, `demo:view`, `demo:ingest`, `demo:investigate`, `demo:response` all exit 0, Dec 19 |
 | L5 | Three offline CDK synths succeed (EC2 ingestion 8 resources; S02 response 36 resources incl. 9 Lambda workers) | Verified locally | MEASURED | `synth:infra`, `synth-cli.js --s02`, `s02-deploy-app.js`, Dec 19 |
@@ -47,7 +47,7 @@ Last reviewed December 19, 2026 against `89e42de` (main) and the planning docs l
 |---|---|---|---|---|
 | I1 | Strands investigator uses read-only tools, validates output and falls back to a deterministic explanation | Verified locally | FIXTURE | `strands-investigator.test.ts`, `pnpm demo:investigate` (scripted model) |
 | I2 | Bedrock Nova Micro is reachable from the account | Verified live | MEASURED | Direct `Converse` probe Dec 19: 281 ms, 4 input / 8 output tokens ([runbook](s02-live-pilot-runbook.md)). Supersedes the Dec 18 `NOT_AUTHORIZED` result |
-| I3 | Deployed investigator role runs the Strands tool loop on Bedrock | Pending | — | Needs the S02 stack deployed and a scheduled or manual run |
+| I3 | Deployed investigator role runs the Strands tool loop on Bedrock | Verified live | MEASURED | Scheduled investigator Lambda under its own role returned `source: strands`, no fallback, on every run from 19:38 UTC; CloudWatch `AWS/Bedrock` shows Nova Micro input/output tokens for those runs. After the Dec 20 prompt clarification the model selected `review-existing-proposal` for the open proposal (21:20 UTC). The model's choice is advisory and validated |
 
 ## Response, approval and safety (S02, A01–A09)
 
@@ -63,11 +63,13 @@ Last reviewed December 19, 2026 against `89e42de` (main) and the planning docs l
 | R8 | Server-side MFA assurance and single-use PKCE for operator sign-in | Verified locally | FIXTURE | `mfa-assurance.test.ts`, `cognito-auth-diagnostics.test.ts` (commit `dd2360f`) |
 | R9 | Regional Lambda concurrency quota allows a positive cap (400 total, 400 unreserved) | Verified live | MEASURED | `GetAccountSettings` Dec 19 ([runbook](s02-live-pilot-runbook.md)). Supersedes the Dec 18 quota of 10 |
 | R10 | Dedicated S02 rehearsal workload deployed (128 MiB, SQS batch 1, max concurrency 2); 3 smoke plus 30 bounded burst messages produced 33 Lambda REPORT records | Verified live | MEASURED | `CreditGuardS02PilotWorkload` CREATE_COMPLETE, [live handoff](claude-code-live-handoff.md). Original reserved concurrency verified absent (null) |
-| R11 | S02 response stack deployed on AWS, disarmed, schedule disabled; bootstrap configuration applied and read back | Verified live | MEASURED | `CreditGuardS02ResponseStack-s02-pilot` CREATE_COMPLETE with 9 workers, Cognito, Step Functions, DynamoDB, API Gateway, SNS ([live handoff](claude-code-live-handoff.md)). Target-corrected stack update was still pending at handoff |
+| R11 | S02 response stack deployed on AWS, disarmed, schedule disabled; bootstrap configuration applied and read back | Verified live | MEASURED | `CreditGuardS02ResponseStack-s02-pilot` with 9 workers (512 MB, own log groups), Cognito, Step Functions, DynamoDB, API Gateway, SNS. Target corrected to the real pilot Lambda; bootstrap `ready` on read-back after each update |
+| R11a | Live spike detected and a dry-run pause proposal opened against the real pilot Lambda | Verified live | MEASURED | Bounded 60-message SQS bursts: investigator measured 360 requests/h vs baseline 0 (spike threshold crossed), live queue snapshot, complete meters; incident `awaiting-approval`, proposal `set-lambda-concurrency-cap` to 0, dry-run. Detection runs on settled 5-minute CloudWatch buckets |
+| R11b | Approval workflow starts and waits for a human callback | Verified live | MEASURED | Step Functions Standard execution entered `WaitForApprovalCallback` and stayed RUNNING (02:17 IST). An earlier run failed there because real task tokens exceed 256 characters; fixed by `StepFunctionsTaskTokenSchema` (max 2048) |
 | R12 | Live Pause (reserved concurrency 0) with exact Undo on the dedicated Lambda | Pending | — | Needs R11 and the owner's typed authorization for one ARN |
 | R13 | Live `CALLBACK#*` AccessDenied for roles other than the callback role | Verified live | MEASURED | Ephemeral probe Lambda under the real investigator role: CONTROL read allowed, synthetic `CALLBACK#` read denied ([live handoff](claude-code-live-handoff.md)). Probe deleted |
-| R14 | Live Cognito MFA sign-in with verified token claims | Pending | — | No live signed operator token observed yet |
-| R15 | SNS email notification arrives with a measured delivery delay | Pending | — | Publisher verified locally (`sns-runtime.test.ts`); receipt delay is `null` until measured |
+| R14 | Live Cognito MFA sign-in accepted by the live dashboard | Verified live | MEASURED | Operator enrolled TOTP; live dashboard accepted the session with `MFA: pool-required-totp` (server-side AdminGetUser check, not an MFA claim in the token). Trusted actor record written and read back |
+| R15 | SNS email notification arrives with a measured delivery delay | Verified live | MEASURED | Incident persisted ~20:20:12 UTC, published by 20:20:17, inbox shows 01:50 IST (20:20 UTC): under 60 s at minute resolution. Sample of one; standard SNS is at-least-once |
 
 ## Account and submission
 
@@ -76,12 +78,15 @@ Last reviewed December 19, 2026 against `89e42de` (main) and the planning docs l
 | A1 | Free-plan credit balance about USD 140, expiry 2027-03-14 18:55:57 UTC | Verified live | MEASURED | Free Tier API; latest reading about USD 139.999539 on Dec 19 ([checkpoint](s02-live-deployment-checkpoint.md)) |
 | A2 | Pilot spend stays within the owner-approved USD 5 ceiling | Pending | — | Authorization limit, not a measurement. Billed cost for R14 and S02 runs not yet checked |
 | A3 | All live test resources torn down after each run | Verified live for R14 only | MEASURED | R14 cleanup checks in [aws-pilot.md](aws-pilot.md). S02 cleanup pending |
-| A4 | Guard's own monitoring cost per account-day | Verified locally | MODELED | `estimateGuardOperatingCost`. Live measurement pending |
+| A4 | Guard's own operating cost from real usage | Verified live | MEASURED usage, MODELED price | `guard-cost-cli` over 18:30 to 21:00 UTC: 152 worker invocations, 58.5 GB-s, 613 WRU, 785 RRU, 2 SNS emails, 32k/4.3k Nova Micro tokens, priced at list rates = USD 0.0038 (linear projection about USD 1.10/month vs USD 5 target). CloudWatch API usage modeled; Bedrock metric is account-wide. Shown on the dashboard's Guard Running Cost tab |
 | A5 | Hosted dashboard reachable at `GET /` | Pending | — | Scheduled after live S02 (frozen scope) |
 | A6 | Under-three-minute demo video | Pending | — | Due Dec 20 midnight IST |
+| A7 | One-command deploy of the disarmed pilot | Verified live (update path) | MEASURED | `node scripts/deploy-s02.mjs --account <id> --apply`: identity check, build, synth, content-addressed bundle, stack update, stage, subscription, bootstrap readiness in 119 to 120 s (twice). First-time create path not re-run on a fresh account |
+| A8 | Dashboard guardrail edits written to AWS can only make the Guard more cautious | Verified locally | FIXTURE | `intent-guardrails.test.ts`, `dashboard-guardrail-endpoints.test.ts`: planned/protected windows and mark-protected accepted; loosening, unknown, past or over-long edits refused; approver role and read-back required. Live write pending the morning demo |
 
 ## Corrections from the previous ledger
 
 - Lambda quota of 10 with the 1,001 request `CASE_OPENED` is superseded by R9 (400 on Dec 19).
 - Bedrock Nova Micro `NOT_AUTHORIZED` is superseded by I2 (successful direct probe on Dec 19).
-- The 19-file / 110-test install figure is superseded by L2 (27 files / 147 tests).
+- The 19-file / 110-test install figure is superseded by L2 (31 files / 160 tests).
+- R14, R15, I3 and A4 moved from Pending or local to Verified live on Dec 19 to 20 (see rows).

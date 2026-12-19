@@ -49,6 +49,13 @@ export interface DashboardServerOptions {
   readonly serviceClock?: () => string;
   readonly settingsPersistence?: DashboardSettingsPersistence;
   readonly stateProvider?: DashboardIncidentDataProvider;
+  /** FR-26: returns the Guard's own measured operating cost (authenticated read). */
+  readonly guardCostProvider?: () => Promise<unknown>;
+  /** FR-02: records a conservative-only workload guardrail edit (planned/protected window, mark protected). */
+  readonly intentGuardrailHandler?: (params: {
+    readonly claims: VerifiedSessionClaims;
+    readonly change: Record<string, unknown>;
+  }) => Promise<{ readonly accepted: boolean; readonly reason: string; readonly changes: readonly string[] }>;
   readonly simulatorLoopbackOnly?: boolean;
   readonly devDiagnostics?: boolean;
   readonly cognitoDomain?: string;
@@ -483,6 +490,40 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
           ...(options.cognitoDomain ? { cognitoDomain: options.cognitoDomain } : {}),
           ...(options.cognitoRedirectUri ? { cognitoRedirectUri: options.cognitoRedirectUri } : {}),
         });
+        return;
+      }
+
+      if (method === 'POST' && urlPath === '/api/intent-guardrails') {
+        const auth = await authenticateRequest(req);
+        if (!auth.ok) {
+          sendAuthError(res, cors.headers, auth);
+          return;
+        }
+        if (!options.intentGuardrailHandler) {
+          sendJson(res, cors.headers, 501, { accepted: false, reason: 'Guardrail edits are not configured' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const result = await options.intentGuardrailHandler({ claims: auth.claims, change: body });
+        sendJson(res, cors.headers, result.accepted ? 200 : 422, result);
+        return;
+      }
+
+      if (method === 'GET' && urlPath === '/api/guard-cost') {
+        const auth = await authenticateRequest(req);
+        if (!auth.ok) {
+          sendAuthError(res, cors.headers, auth);
+          return;
+        }
+        if (!options.guardCostProvider) {
+          sendJson(res, cors.headers, 200, { report: null, reason: 'guard-cost-not-configured' });
+          return;
+        }
+        try {
+          sendJson(res, cors.headers, 200, { report: await options.guardCostProvider() });
+        } catch {
+          sendJson(res, cors.headers, 200, { report: null, reason: 'guard-cost-unavailable' });
+        }
         return;
       }
 

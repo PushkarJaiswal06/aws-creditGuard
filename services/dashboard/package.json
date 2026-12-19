@@ -16,6 +16,7 @@
     "start": "node dist/cli.js"
   },
   "dependencies": {
+    "@credit-guard/collectors": "workspace:*",
     "@credit-guard/contracts": "workspace:*",
     "@credit-guard/estimator": "workspace:*",
     "@credit-guard/response": "workspace:*",

@@ -98,3 +98,13 @@
 1. **Today (Live AWS with Human/Codex Authorization)**: Pause test (`PutFunctionConcurrency` = 0 on scratch Lambda), S02 live run (Pause with Undo / SQS disable, single allow-listed ARN armed for ~60m then disarmed), live `CALLBACK#*` AccessDenied negative proof, SNS email confirmation + delivery delay, Builder Center check-in.
 2. **Dec 19**: Complete `claims-ledger.md` with live S02 measurements, clean-checkout `README.md`, hosted `GET /` (only after live S02 works), record and rehearse under-3-minute demo video (including protected livestream beat, hiding account ID/email/local paths).
 3. **Dec 20**: Buffer and final submission.
+
+---
+
+## 6. Claude Code takeover checkpoint (Dec 20, ~04:00 IST)
+
+- Owner handed supervision from Codex to Claude Code on Dec 20 00:43 IST. All live work below was owner-approved in thread, disarmed (mutations OFF, schedule DISABLED, dry-run ON).
+- Live fixes found only in AWS: deployed target was the default name (resynth with the real pilot target); workers OOM at 128 MB with no logs (512 MB + per-worker log groups); scheduled investigator never collected the SQS queue snapshot the detector requires (`collectLiveQueueSnapshot`); real Step Functions task tokens exceed 256 chars (`StepFunctionsTaskTokenSchema`, max 2048); Nova Micro chose `monitor` over an open proposal (system prompt clarified; now `review-existing-proposal`).
+- New, uncommitted for owner review: `scripts/deploy-s02.mjs` (FR-01, ~120 s disarmed redeploy), `services/response/src/guard-operating-cost.ts` + `guard-cost-cli.ts` + dashboard tab (FR-26, live), `services/response/src/intent-guardrails.ts` + `/api/intent-guardrails` + drawer controls (FR-02/17, conservative-only), HeroStrip horizon text fix.
+- Evidence: claims-ledger rows I3, R11a, R11b, R14, R15, A4, A7, A8; evidence-log R22. 31 files / 160 tests pass.
+- Next (needs owner at 10:00 IST): fresh burst; owner clicks Approve on the dry-run proposal to show the Cedar refusal; owner's typed go-ahead to arm one ARN for <= 60 min for live Pause -> verify -> Undo -> verify -> disarm; live guardrail write demo; video; teardown (both stacks, manual stage + email subscription, private bucket, probe logs; admin removes the two temporary deployer policies).

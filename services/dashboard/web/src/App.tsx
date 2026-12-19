@@ -270,7 +270,7 @@ export function App() {
           }}
         />
 
-        <BottomTabs state={state} />
+        <BottomTabs state={state} bearerToken={bearerToken} />
       </main>
 
       <GuardrailsDrawer

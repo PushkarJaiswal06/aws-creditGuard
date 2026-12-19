@@ -32,6 +32,8 @@ export function GuardrailsDrawer({
   );
   const [saving, setSaving] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [windowHours, setWindowHours] = useState<string>('2');
+  const [guardrailMessage, setGuardrailMessage] = useState<string | null>(null);
 
   useEffect(() => {
     setAccountMode(onboarding.accountMode);
@@ -44,6 +46,40 @@ export function GuardrailsDrawer({
   }, [onboarding]);
 
   if (!open) return null;
+
+  // FR-02/FR-17: conservative-only edits written to the trusted workload intent in AWS.
+  async function recordGuardrail(kind: 'planned' | 'protected-window' | 'mark-protected') {
+    setGuardrailMessage(null);
+    const hours = Number(windowHours);
+    if (kind !== 'mark-protected' && (!Number.isFinite(hours) || hours <= 0 || hours > 168)) {
+      setGuardrailMessage('Window must be between 0 and 168 hours.');
+      return;
+    }
+    const startUtc = new Date().toISOString();
+    const endUtc = new Date(Date.now() + hours * 3_600_000).toISOString();
+    const change =
+      kind === 'planned'
+        ? { addPlannedWorkWindow: { startUtc, endUtc } }
+        : kind === 'protected-window'
+          ? { addProtectedWindow: { startUtc, endUtc } }
+          : { markProtected: true };
+    try {
+      const res = await fetch('/api/intent-guardrails', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${bearerToken}` },
+        body: JSON.stringify(change),
+      });
+      const body = (await res.json()) as { accepted?: boolean; reason?: string; changes?: string[] };
+      setGuardrailMessage(
+        body.accepted
+          ? `Recorded in AWS: ${(body.changes ?? []).join('; ')}`
+          : `Not recorded: ${body.reason ?? `HTTP ${res.status}`}`,
+      );
+      if (body.accepted) onSaved();
+    } catch {
+      setGuardrailMessage('Network error recording guardrail.');
+    }
+  }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -196,6 +232,55 @@ export function GuardrailsDrawer({
           <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900">
             <div className="font-semibold">Protected Windows</div>
             <p className="mt-0.5">{onboarding.protectedWindowSummary}</p>
+          </div>
+
+          <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-800">
+            <div className="font-semibold">Workload guardrails (written to AWS)</div>
+            <p className="text-slate-600">
+              These edits can only make Credit Guard more cautious. Loosening protection stays in the
+              reviewed bootstrap CLI.
+            </p>
+            <label htmlFor="guardrail-hours" className="block font-semibold text-slate-700">
+              Window length (hours, starting now)
+            </label>
+            <input
+              id="guardrail-hours"
+              type="number"
+              min="0.25"
+              max="168"
+              step="0.25"
+              value={windowHours}
+              onChange={(e) => setWindowHours(e.target.value)}
+              className="w-28 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-sm text-slate-900"
+            />
+            <div className="flex flex-wrap gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => void recordGuardrail('planned')}
+                className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-800 hover:bg-slate-100"
+              >
+                Declare planned work
+              </button>
+              <button
+                type="button"
+                onClick={() => void recordGuardrail('protected-window')}
+                className="rounded-lg border border-emerald-300 bg-white px-3 py-1.5 font-semibold text-emerald-800 hover:bg-emerald-50"
+              >
+                Add protected window
+              </button>
+              <button
+                type="button"
+                onClick={() => void recordGuardrail('mark-protected')}
+                className="rounded-lg border border-red-300 bg-white px-3 py-1.5 font-semibold text-red-800 hover:bg-red-50"
+              >
+                Mark workload protected
+              </button>
+            </div>
+            {guardrailMessage && (
+              <div role="status" className="text-slate-700">
+                {guardrailMessage}
+              </div>
+            )}
           </div>
 
           {statusMessage && (
