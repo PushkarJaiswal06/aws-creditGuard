@@ -208,7 +208,7 @@ describe('Lambda fresh protection tags (A01, Codex P1-7)', () => {
     expect(lambda.currentStateSnapshot(TIME).reservedConcurrentExecutions).toBeNull();
   });
 
-  it('still lets Undo restore the recorded value after the opt-in tag is removed (not protected)', async () => {
+  it('refuses Undo after opt-in removal and leaves the paused value intact', async () => {
     const { store, runner, lambda, proposal: p, executionId, res } = await approvedRun({ 'credit-guard:opt-in': 'true' });
     expect(lambda.writeCount()).toBe(1);
     const paused = lambda.currentStateSnapshot('2026-12-18T22:40:00Z');
@@ -242,8 +242,10 @@ describe('Lambda fresh protection tags (A01, Codex P1-7)', () => {
     const undo = await runner.executeUndoInWorkflow({
       executionId, undoRequest, lambdaClient: lambda, trustedClock: () => '2026-12-18T22:45:00Z',
     });
-    expect(undo.undoResult.verificationState).toBe('verified-applied');
-    expect(lambda.currentStateSnapshot('2026-12-18T22:46:00Z').reservedConcurrentExecutions).toBeNull();
+    expect(undo.undoResult.outcome).toBe('denied-protected');
+    expect(undo.undoResult.reason).toContain('restore the previous concurrency manually');
+    expect(lambda.writeCount()).toBe(1);
+    expect(lambda.currentStateSnapshot('2026-12-18T22:46:00Z').reservedConcurrentExecutions).toBe(paused.reservedConcurrentExecutions);
   });
 
   it('IAM lets the executor read tags and denies concurrency writes to protected-tagged functions', () => {

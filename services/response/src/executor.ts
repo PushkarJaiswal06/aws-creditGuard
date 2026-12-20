@@ -2292,7 +2292,9 @@ export async function executeVerifiedUndo(
 
     const inProtectedWindow = isInstantInProtectedWindow(trustedNowUtc, intent);
     const optedIn = intent.optedInActions.includes('set-lambda-concurrency-cap');
-    const liveTagGate = await checkLiveTagProtection(params.lambdaClient, undoReq.resourceId);
+    const liveTagGate = await checkLiveTagProtection(params.lambdaClient, undoReq.resourceId, {
+      requireOptIn: true,
+    });
     const liveTagRefusal = liveTagGate.kind === 'clear' ? null : liveTagGate.detail;
     const isProtected =
       intent.protectionStatus === 'protected' ||

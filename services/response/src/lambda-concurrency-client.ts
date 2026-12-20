@@ -48,9 +48,8 @@ export type LiveTagProtection =
 /**
  * Fresh tag gate (A01). The trusted intent says the target was actionable at setup; live tags can
  * only narrow that. `credit-guard:protected=true` or an explicit `credit-guard:opt-in=false` refuses
- * the write, and a tag read that fails also refuses (fail closed). With `requireOptIn` (every new
- * pause), the live tag `credit-guard:opt-in=true` must still be present: removing it revokes consent.
- * Undo omits it, because undo only restores the value recorded before the Guard's own change.
+ * the write, and a tag read that fails also refuses (fail closed). Both Pause and Undo require
+ * current opt-in. A removed tag requires operator review even when restoring a previous value.
  */
 export async function checkLiveTagProtection(
   client: Pick<LambdaConcurrencyControlClient, 'getProtectionTags'>,
