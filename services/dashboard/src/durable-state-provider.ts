@@ -25,6 +25,8 @@ export interface DiscoveredIncidentSummary {
   readonly provenance: 'aws-live' | 'synthetic-fixture';
   readonly recordedAtUtc: string;
   readonly hasProposal: boolean;
+  /** Where the incident stands now, from its durable approval record (not the revision status). */
+  readonly bucket?: 'active' | 'acted' | 'declined' | 'expired' | 'info';
 }
 
 export interface DashboardIncidentDataProvider {
@@ -120,15 +122,33 @@ export function createDurableDashboardStateProvider(
         resourceId: options.resourceId,
         limit: 25,
       });
-      return rows.map((r) => ({
-        incidentId: r.incidentId,
-        revision: r.revision,
-        resourceId: r.resourceId,
-        status: r.status,
-        provenance: r.provenance,
-        recordedAtUtc: r.recordedAtUtc,
-        hasProposal: r.proposal !== null,
-      }));
+      const nowMs = Date.parse(serviceClock());
+      return Promise.all(
+        rows.map(async (r) => {
+          let bucket: DiscoveredIncidentSummary['bucket'] = 'info';
+          if (r.proposal) {
+            const approval = await options.store.getApproval(r.proposal.proposalId).catch(() => null);
+            bucket =
+              approval?.status === 'APPROVED_CONSUMED'
+                ? 'acted'
+                : approval?.status === 'DECLINED'
+                  ? 'declined'
+                  : approval?.status === 'EXPIRED' || Date.parse(r.proposal.expiresAtUtc) <= nowMs
+                    ? 'expired'
+                    : 'active';
+          }
+          return {
+            incidentId: r.incidentId,
+            revision: r.revision,
+            resourceId: r.resourceId,
+            status: r.status,
+            provenance: r.provenance,
+            recordedAtUtc: r.recordedAtUtc,
+            hasProposal: r.proposal !== null,
+            bucket,
+          };
+        }),
+      );
     },
     async loadAuthenticatedDashboardState({ claims, requestedIncidentId, baseState }) {
       if (claims.accountAlias !== options.accountAlias) {

@@ -20,6 +20,7 @@ import {
   AuthenticatedActorSchema,
   AwsRegionSchema,
   ContractValidationError,
+  OperatorSettingsSchema,
   parsePriceCatalog,
   parseProposal,
   parseUndoRequest,
@@ -98,6 +99,24 @@ import {
   type UnresolvedSessionClaimsCandidate,
 } from './mfa-assurance.js';
 import { prepareInvestigatorProposalForWorkflow } from './workflow.js';
+import { writeConservativeIntentChange } from './intent-guardrails.js';
+
+/**
+ * A console write forwarded by the authenticated approval endpoint to the scoped operator-write
+ * worker. `actorId` is always the endpoint's authenticated actor, never a client value.
+ */
+export interface OperatorWritePayload {
+  readonly kind: 'guardrail' | 'settings';
+  readonly actorId: string;
+  readonly change?: Record<string, unknown>;
+  readonly settings?: Record<string, unknown>;
+}
+
+export interface OperatorWriteResult {
+  readonly accepted: boolean;
+  readonly reason?: string;
+  readonly [field: string]: unknown;
+}
 
 export type CallbackDeliveryStatus =
   | 'delivered'
@@ -495,6 +514,8 @@ export interface NormalizedApprovalRequest {
   readonly executionId: string;
   /** Present only for EC2 stop/undo decisions (body.kind === 'ec2'). */
   readonly ec2Request?: Record<string, unknown>;
+  /** Present only for console guardrail / settings writes (body.kind === 'guardrail' | 'settings'). */
+  readonly operatorWrite?: Omit<OperatorWritePayload, 'actorId'>;
   readonly proposal?: unknown;
   readonly undoRequest?: unknown;
   readonly authorizationHeader?: string;
@@ -552,6 +573,22 @@ export function normalizeApprovalHttpEvent(event: ApprovalHttpOrApiEvent): Norma
     }
   }
 
+  const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+    typeof v === 'object' && v !== null && !Array.isArray(v);
+  if (bodyObj['kind'] === 'guardrail' || bodyObj['kind'] === 'settings') {
+    const kind = bodyObj['kind'];
+    return {
+      action: 'approve',
+      executionId: `operator:${kind}`,
+      operatorWrite:
+        kind === 'guardrail'
+          ? { kind, change: isPlainObject(bodyObj['change']) ? bodyObj['change'] : {} }
+          : { kind, settings: isPlainObject(bodyObj['settings']) ? bodyObj['settings'] : {} },
+      authorizationHeader: event.authorizationHeader,
+      headers: event.headers,
+      requestContext: event.requestContext,
+    };
+  }
   const action = (event.action ?? bodyObj['action']) as unknown;
   if (bodyObj['kind'] === 'ec2' && (action === 'approve' || action === 'decline' || action === 'undo')) {
     const caseId = typeof bodyObj['caseId'] === 'string' ? bodyObj['caseId'] : '';
@@ -923,6 +960,8 @@ export function isEc2Store(store: DynamoDbResponseStore): store is Ec2ResponseSt
 export interface S02WorkerDependencies {
   readonly store: DynamoDbResponseStore;
   readonly ec2?: S02Ec2Dependencies;
+  /** Invokes the scoped operator-write worker (approval endpoint only). */
+  readonly operatorWrite?: { invoke(payload: OperatorWritePayload): Promise<OperatorWriteResult> };
   readonly lambdaClient: LambdaConcurrencyControlClient;
   readonly callbackClient: StepFunctionsCallbackClient;
   readonly authConfig: ServerJwtAuthConfig;
@@ -1048,6 +1087,13 @@ export interface S02WorkerHandlers {
     readonly instanceId?: string;
     readonly detectedVia?: 'eventbridge' | 'sweep';
   }): Promise<{ readonly ec2: readonly Ec2SweepOutcome[]; readonly skipped?: string }>;
+
+  /**
+   * Scoped writer for console guardrail edits (conservative INTENT# changes) and display
+   * settings (SETTINGS#). Invoked only by the approval endpoint after authentication; roles are
+   * re-read from the trusted ACTOR# record.
+   */
+  operatorWriteHandler(event: OperatorWritePayload): Promise<OperatorWriteResult>;
 
   /** Scoped EC2 executor: stop after an approved case, or start for an approved Undo. */
   ec2ExecuteHandler(event: {
@@ -1217,6 +1263,56 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
       return { ec2: outcomes };
     },
 
+    async operatorWriteHandler(event) {
+      const nowUtc = parseWithBoundary('nowUtc', UtcTimestampSchema, deps.serviceClock());
+      if (!event || (event.kind !== 'guardrail' && event.kind !== 'settings') || typeof event.actorId !== 'string') {
+        return { accepted: false, reason: 'Unsupported operator write.' };
+      }
+      // Roles come from the trusted ACTOR# record written at bootstrap, never from the caller.
+      const trusted = await deps.store.getTrustedActorIdentity(event.actorId);
+      if (
+        !trusted ||
+        trusted.accountAlias !== deps.accountAlias ||
+        trusted.expectedAwsAccountId !== deps.expectedAwsAccountId
+      ) {
+        return { accepted: false, reason: 'Actor is not a trusted operator for this install.' };
+      }
+      if (event.kind === 'guardrail') {
+        const resourceId = deps.investigatorConfig?.defaultResourceId;
+        if (!resourceId) return { accepted: false, reason: 'No primary target is configured.' };
+        const result = await writeConservativeIntentChange({
+          store: deps.store,
+          accountAlias: deps.accountAlias,
+          region: deps.region,
+          resourceId,
+          change: event.change ?? {},
+          actorId: trusted.actorId,
+          actorRoles: trusted.roles,
+          nowUtc,
+        });
+        return { ...result };
+      }
+      if (!deps.store.putOperatorSettings) {
+        return { accepted: false, reason: 'Settings storage is not available.' };
+      }
+      const s = event.settings ?? {};
+      const parsed = OperatorSettingsSchema.safeParse({
+        schemaVersion: SCHEMA_VERSION_V1,
+        accountAlias: deps.accountAlias,
+        actorId: trusted.actorId,
+        accountMode: s['accountMode'],
+        monthlyBudgetUsd: typeof s['monthlyBudgetUsd'] === 'number' ? s['monthlyBudgetUsd'] : null,
+        monitoredRegions: Array.isArray(s['monitoredRegions']) ? s['monitoredRegions'] : [deps.region],
+        notificationContact: typeof s['notificationContact'] === 'string' ? s['notificationContact'] : null,
+        updatedAtUtc: nowUtc,
+      });
+      if (!parsed.success) {
+        return { accepted: false, reason: 'Settings failed validation.' };
+      }
+      await deps.store.putOperatorSettings(parsed.data);
+      return { accepted: true, settings: parsed.data };
+    },
+
     async ec2ExecuteHandler(event) {
       if (!deps.ec2 || !isEc2Store(deps.store)) {
         return { caseId: event.caseId, status: 'refused', reason: 'EC2 response path is not configured.' };
@@ -1272,6 +1368,21 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
         expectedAwsAccountId: deps.expectedAwsAccountId,
         serviceClock: deps.serviceClock,
       });
+
+      if (event.operatorWrite) {
+        if (!deps.operatorWrite) {
+          return { accepted: false, outcome: 'denied-missing-trusted-state', operationKey: null, outboxId: null, callbackDelivered: false };
+        }
+        const written = await deps.operatorWrite.invoke({ ...event.operatorWrite, actorId: actor.actorId });
+        return {
+          ...written,
+          accepted: written.accepted === true,
+          outcome: written.accepted === true ? 'operator-write-accepted' : 'operator-write-refused',
+          operationKey: null,
+          outboxId: null,
+          callbackDelivered: false,
+        };
+      }
 
       if (event.ec2Request) {
         if (!deps.ec2 || !isEc2Store(deps.store)) {
@@ -2151,9 +2262,34 @@ function buildRuntimeHandlersFromEnv(): S02WorkerHandlers {
       }
     : undefined;
 
+  const operatorWriteFunction = process.env['CREDIT_GUARD_OPERATOR_WRITE_FUNCTION'] ?? '';
+  const operatorWrite = operatorWriteFunction
+    ? {
+        invoke: async (payload: OperatorWritePayload): Promise<OperatorWriteResult> => {
+          const { LambdaClient, InvokeCommand } = await import('@aws-sdk/client-lambda');
+          const client = new LambdaClient({ region });
+          const res = await client.send(
+            new InvokeCommand({
+              FunctionName: operatorWriteFunction,
+              InvocationType: 'RequestResponse',
+              Payload: Buffer.from(JSON.stringify(payload)),
+            }),
+          );
+          if (res.FunctionError || !res.Payload) {
+            return { accepted: false, reason: 'The operator-write worker failed; nothing was confirmed.' };
+          }
+          const parsed = JSON.parse(Buffer.from(res.Payload).toString('utf8')) as unknown;
+          return parsed && typeof parsed === 'object'
+            ? (parsed as OperatorWriteResult)
+            : { accepted: false, reason: 'Unexpected operator-write response.' };
+        },
+      }
+    : undefined;
+
   return createS02WorkerHandlers({
     store,
     ...(ec2Deps ? { ec2: ec2Deps } : {}),
+    ...(operatorWrite ? { operatorWrite } : {}),
     lambdaClient,
     callbackClient,
     authConfig: {
@@ -2247,6 +2383,11 @@ export function toApprovalRefusalResponse(err: unknown) {
       error: `Refused: ${err.message}`,
     }),
   };
+}
+export async function operatorWriteHandler(
+  event: Parameters<S02WorkerHandlers['operatorWriteHandler']>[0],
+) {
+  return getRuntimeHandlers().operatorWriteHandler(event);
 }
 export async function retryOutboxDeliveryHandler(
   event: Parameters<S02WorkerHandlers['retryOutboxDeliveryHandler']>[0],

@@ -6,10 +6,10 @@ import {
   canonicalJson, AwsRegionSchema, parseWithBoundary, ApprovalOutboxRecordSchema, AuthenticatedActorSchema,
   DurableApprovalRecordSchema, DurableAuditEntrySchema, DurableUndoApprovalRecordSchema,
   FollowUpQueueSampleSchema, FollowUpTelemetrySampleSchema,
-  FleetRegistrySchema, IncidentRevisionRecordSchema, IncidentWakeLeaseSchema, InvestigationResultRecordSchema, OperationRecordSchema, PrivateCallbackRecordSchema, ResponseControlStateSchema, StandingPolicySchema,
+  FleetRegistrySchema, OperatorSettingsSchema, IncidentRevisionRecordSchema, IncidentWakeLeaseSchema, InvestigationResultRecordSchema, OperationRecordSchema, PrivateCallbackRecordSchema, ResponseControlStateSchema, StandingPolicySchema,
   StepFunctionsExecutionSnapshotSchema, TargetLockRecordSchema, parseFunding, parsePriceCatalog, parseWorkloadIntent, SCHEMA_VERSION_V1,
   type ApprovalOutboxRecord, type DurableApprovalRecord, type DurableAuditEntry, type DurableUndoApprovalRecord,
-  type FleetRegistry, type FollowUpQueueSample, type FollowUpTelemetrySample, type Funding, type IncidentRevisionRecord, type IncidentWakeLease, type InvestigationResultRecord, type OperationRecord, type PriceCatalog,
+  type FleetRegistry, type OperatorSettings, type FollowUpQueueSample, type FollowUpTelemetrySample, type Funding, type IncidentRevisionRecord, type IncidentWakeLease, type InvestigationResultRecord, type OperationRecord, type PriceCatalog,
   type PrivateCallbackRecord, type ResponseControlState, type AuthenticatedActor, type StandingPolicy,
   type StepFunctionsExecutionSnapshot, type TargetLockRecord, type WorkloadIntent,
 } from '@credit-guard/contracts';
@@ -27,6 +27,7 @@ const controlKey = (scope: string) => key('CONTROL#' + scope);
 const intentKey = (scope: string) => key('INTENT#' + scope);
 const fleetKey = (accountAlias: string, region: string) => key(`FLEET#${accountAlias}::${region}`);
 const actorKey = (id: string) => key('ACTOR#' + id);
+const settingsKey = (accountAlias: string, actorId: string) => key(`SETTINGS#${accountAlias}::${actorId}`);
 const ec2Pk = (accountAlias: string, region: string) => `EC2#${accountAlias}::${region}`;
 const policyKey = (id: string) => key('POLICY#' + id);
 const operationKey = (id: string) => key('OP#' + id);
@@ -145,6 +146,13 @@ export class AwsDynamoDbResponseStore implements DynamoDbResponseStore {
   }
   getTrustedFleetRegistry(accountAlias: string, region: string) {
     return this.read(fleetKey(accountAlias, region), FleetRegistrySchema);
+  }
+  async putOperatorSettings(settings: OperatorSettings) {
+    const parsed = OperatorSettingsSchema.parse(settings);
+    await this.overwrite(settingsKey(parsed.accountAlias, parsed.actorId), parsed);
+  }
+  getOperatorSettings(accountAlias: string, actorId: string) {
+    return this.read(settingsKey(accountAlias, actorId), OperatorSettingsSchema);
   }
   async putEc2InventoryView(view: Ec2InventoryView) {
     const parsed = Ec2InventoryViewSchema.parse(view);

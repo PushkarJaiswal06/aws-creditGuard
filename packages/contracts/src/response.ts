@@ -305,6 +305,26 @@ export const FleetRegistrySchema = z
 
 export type FleetRegistry = z.infer<typeof FleetRegistrySchema>;
 
+/**
+ * An operator's console settings (Free/Paid view, budget, alert contact). Display-only: no
+ * response component reads them, so they never widen what the Guard may do. Written only by
+ * the scoped operator-write worker after JWT + MFA + trusted-actor checks.
+ */
+export const OperatorSettingsSchema = z
+  .object({
+    schemaVersion: SchemaVersionV1Schema,
+    accountAlias: AccountAliasSchema,
+    actorId: z.string().min(1).max(128).regex(/^[A-Za-z0-9._:@-]+$/),
+    accountMode: z.enum(['free', 'paid']),
+    monthlyBudgetUsd: z.number().nonnegative().max(1_000_000).nullable(),
+    monitoredRegions: z.array(AwsRegionSchema).max(20),
+    notificationContact: z.string().max(254).nullable(),
+    updatedAtUtc: UtcTimestampSchema,
+  })
+  .strict();
+
+export type OperatorSettings = z.infer<typeof OperatorSettingsSchema>;
+
 export const ResponseControlStateSchema = z
   .object({
     schemaVersion: SchemaVersionV1Schema,

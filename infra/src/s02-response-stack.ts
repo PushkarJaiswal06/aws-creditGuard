@@ -146,6 +146,9 @@ export class CreditGuardS02ResponseStack extends Stack {
   public readonly executorRole: iam.Role;
   public readonly initCallbackFunction: lambda.Function;
   public readonly approvalEndpointFunction: lambda.Function;
+  /** Writes guardrail (INTENT#) and display-settings (SETTINGS#) changes for the console. */
+  public readonly operatorWriteFunction: lambda.Function;
+  public readonly operatorWriteRole: iam.Role;
   public readonly retryOutboxFunction: lambda.Function;
   public readonly consumeAndLockFunction: lambda.Function;
   public readonly executeCapFunction: lambda.Function;
@@ -910,6 +913,74 @@ export class CreditGuardS02ResponseStack extends Stack {
           ? { CREDIT_GUARD_COGNITO_USER_POOL_ID: resolvedCognitoUserPoolId }
           : {}),
       },
+    );
+    // Hosted-console writes (guardrail edits, display settings) run in their own narrow worker.
+    // Only the authenticated approval endpoint may invoke it, after JWT + MFA + trusted-actor
+    // checks; it re-reads the actor's roles from ACTOR#, accepts only conservative intent
+    // changes, and can write nothing but INTENT# and SETTINGS#. The console role stays read-only.
+    this.operatorWriteRole = new iam.Role(this, 'OperatorWriteRole', {
+      assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
+      description: 'Scoped writer for conservative guardrail edits (INTENT#) and operator display settings (SETTINGS#) only.',
+    });
+    this.operatorWriteRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'ReadActorIntentAndSettings',
+        effect: iam.Effect.ALLOW,
+        actions: ['dynamodb:GetItem'],
+        resources: [this.responseTable.tableArn],
+        conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['ACTOR#*', 'INTENT#*', 'SETTINGS#*'] } },
+      }),
+    );
+    this.operatorWriteRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'WriteIntentAndSettingsOnly',
+        effect: iam.Effect.ALLOW,
+        actions: ['dynamodb:PutItem'],
+        resources: [this.responseTable.tableArn],
+        conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['INTENT#*', 'SETTINGS#*'] } },
+      }),
+    );
+    this.operatorWriteRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'StsCallerIdentityForScopedStore',
+        effect: iam.Effect.ALLOW,
+        actions: ['sts:GetCallerIdentity'],
+        resources: ['*'],
+        conditions: { StringEquals: { 'aws:PrincipalAccount': props.expectedAwsAccountId } },
+      }),
+    );
+    this.operatorWriteRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'DenyWorkloadAndIdentityMutationOnOperatorWriteRole',
+        effect: iam.Effect.DENY,
+        actions: [
+          'lambda:PutFunctionConcurrency',
+          'lambda:DeleteFunctionConcurrency',
+          'ec2:StopInstances',
+          'ec2:StartInstances',
+          'states:SendTaskSuccess',
+          'states:SendTaskFailure',
+          'iam:*',
+        ],
+        resources: ['*'],
+      }),
+    );
+    this.operatorWriteFunction = makeWorkerFn(
+      'OperatorWriteWorker',
+      'operatorWriteHandler',
+      this.operatorWriteRole,
+      'Conservative guardrail edits and operator display settings, invoked only by the approval endpoint.',
+      15,
+      { CREDIT_GUARD_TARGET_RESOURCE_ID: `lambda:${targetFunctionName}` },
+    );
+    this.approvalEndpointFunction.addEnvironment('CREDIT_GUARD_OPERATOR_WRITE_FUNCTION', this.operatorWriteFunction.functionName);
+    this.approvalCallbackRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'InvokeOperatorWriteWorkerOnly',
+        effect: iam.Effect.ALLOW,
+        actions: ['lambda:InvokeFunction'],
+        resources: [this.operatorWriteFunction.functionArn],
+      }),
     );
     this.retryOutboxFunction = makeWorkerFn(
       'RetryOutboxWorker',

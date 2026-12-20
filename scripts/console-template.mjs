@@ -29,6 +29,33 @@ export function buildConsoleTemplate(p) {
   if (!/^\d{12}$/.test(p.accountId)) throw new Error('console template: accountId must be 12 digits');
   if (!/^[a-z0-9-]{3,32}$/.test(p.alias)) throw new Error('console template: bad alias');
   const tableArn = `arn:aws:dynamodb:${p.region}:${p.accountId}:table/${p.tableName}`;
+  // Optional (FR-26 on the hosted console): the response stack's resources, so the console can
+  // measure the Guard's own running cost with read-only CloudWatch and Step Functions history.
+  const guardCost = Array.isArray(p.guardCostResources) && p.guardCostResources.length > 0 ? p.guardCostResources : null;
+  const stateMachineArn = guardCost?.find((r) => r.ResourceType === 'AWS::StepFunctions::StateMachine')?.PhysicalResourceId ?? null;
+  if (stateMachineArn && !stateMachineArn.startsWith(`arn:aws:states:${p.region}:${p.accountId}:stateMachine:`)) {
+    throw new Error('console template: state machine must be in this account and region');
+  }
+  const guardCostJson = guardCost
+    ? JSON.stringify(guardCost.map((r) => ({ LogicalResourceId: r.LogicalResourceId, PhysicalResourceId: r.PhysicalResourceId, ResourceType: r.ResourceType })))
+    : null;
+  if (guardCostJson && guardCostJson.length > 2500) throw new Error('console template: guard cost resource list is too large for the environment');
+  const telemetryStatements = guardCost
+    ? [
+        { Sid: 'ReadGuardTelemetry', Effect: 'Allow', Action: ['cloudwatch:GetMetricData', 'cloudwatch:GetMetricStatistics'], Resource: '*' },
+        ...(stateMachineArn
+          ? [
+              { Sid: 'ReadGuardWorkflowExecutions', Effect: 'Allow', Action: ['states:ListExecutions'], Resource: stateMachineArn },
+              {
+                Sid: 'ReadGuardWorkflowHistory',
+                Effect: 'Allow',
+                Action: ['states:GetExecutionHistory'],
+                Resource: `${stateMachineArn.replace(':stateMachine:', ':execution:')}:*`,
+              },
+            ]
+          : []),
+      ]
+    : [];
   const poolArn = `arn:aws:cognito-idp:${p.region}:${p.accountId}:userpool/${p.userPoolId}`;
   return {
     AWSTemplateFormatVersion: '2010-09-09',
@@ -58,6 +85,7 @@ export function buildConsoleTemplate(p) {
                     Condition: { 'ForAnyValue:StringLike': { 'dynamodb:LeadingKeys': ['CALLBACK#*'] } },
                   },
                   { Sid: 'OperatorMfaLookup', Effect: 'Allow', Action: ['cognito-idp:AdminGetUser'], Resource: poolArn },
+                  ...telemetryStatements,
                   { Sid: 'DenyAllWrites', Effect: 'Deny', Action: CONSOLE_DENIED_WRITE_ACTIONS, Resource: '*' },
                 ],
               },
@@ -91,6 +119,7 @@ export function buildConsoleTemplate(p) {
               CREDIT_GUARD_COGNITO_DOMAIN: p.cognitoDomain,
               CREDIT_GUARD_COGNITO_USER_POOL_ID: p.userPoolId,
               CREDIT_GUARD_WEB_DIST_DIR: '/var/task/web',
+              ...(guardCostJson ? { CREDIT_GUARD_GUARD_COST_RESOURCES_JSON: guardCostJson } : {}),
             },
           },
           Tags: [{ Key: 'Project', Value: 'CreditGuard' }],

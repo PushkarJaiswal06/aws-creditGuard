@@ -33,6 +33,7 @@ if (!/^\d{12}$/.test(account)) {
 }
 const PRIV = resolve(alias === 's02-pilot' ? 'cdk.out/s02-private' : `cdk.out/private-${alias}`);
 const STACK = `CreditGuardConsole-${alias}`;
+const RESPONSE_STACK = `CreditGuardS02ResponseStack-${alias}`;
 const bucket = `credit-guard-${alias}-${account}`;
 const redact = (s) => String(s).replaceAll(account, '<acct>');
 
@@ -134,10 +135,17 @@ const key = await step('Upload content-addressed bundle', () => {
 });
 const templatePath = join(PRIV, 'console-template.json');
 await step('Write read-only console template', () => {
+  // FR-26 on the hosted console: hand it the response stack's billable resources (read-only use).
+  const COST_TYPES = new Set(['AWS::Lambda::Function', 'AWS::StepFunctions::StateMachine', 'AWS::DynamoDB::Table', 'AWS::SNS::Topic', 'AWS::ApiGatewayV2::Api']);
+  const stackResources = aws(['cloudformation', 'list-stack-resources', '--stack-name', RESPONSE_STACK], { allowFail: true });
+  const guardCostResources = (stackResources.StackResourceSummaries ?? [])
+    .filter((r) => COST_TYPES.has(r.ResourceType) && r.PhysicalResourceId)
+    .map((r) => ({ LogicalResourceId: r.LogicalResourceId, PhysicalResourceId: r.PhysicalResourceId, ResourceType: r.ResourceType }));
   const t = buildConsoleTemplate({
     alias, accountId: account, region: REGION, tableName: outputs.ResponseTableName, userPoolId,
     issuer: outputs.OperatorIssuer, clientId: outputs.OperatorClientId, approvalApiUrl: outputs.ApprovalApiUrl,
     cognitoDomain: outputs.OperatorLoginDomainUrl, targetResourceId, codeBucket: bucket, codeKey: key,
+    ...(guardCostResources.length > 0 ? { guardCostResources } : {}),
   });
   writeFileSync(templatePath, JSON.stringify(t, null, 2));
   return 'ok';

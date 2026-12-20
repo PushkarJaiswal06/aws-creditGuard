@@ -6,6 +6,7 @@ import {
   DurableAuditEntrySchema,
   DurableUndoApprovalRecordSchema,
   FleetRegistrySchema,
+  OperatorSettingsSchema,
   FollowUpQueueSampleSchema,
   FollowUpTelemetrySampleSchema,
   IncidentRevisionRecordSchema,
@@ -26,6 +27,7 @@ import {
   type DurableAuditEntry,
   type DurableUndoApprovalRecord,
   type FleetRegistry,
+  type OperatorSettings,
   type FollowUpQueueSample,
   type FollowUpTelemetrySample,
   type Funding,
@@ -102,6 +104,9 @@ export interface DynamoDbResponseStore {
   getTrustedFleetRegistry?(accountAlias: string, region: string): Promise<FleetRegistry | null>;
   putTrustedActorIdentity(actor: AuthenticatedActor): Promise<void>;
   getTrustedActorIdentity(actorId: string): Promise<AuthenticatedActor | null>;
+  /** Display-only operator console settings (SETTINGS# partition). */
+  putOperatorSettings?(settings: OperatorSettings): Promise<void>;
+  getOperatorSettings?(accountAlias: string, actorId: string): Promise<OperatorSettings | null>;
 
   putPrivateCallbackTokenDigest(executionId: string, taskTokenDigest: string): Promise<void>;
   verifyPrivateCallbackTokenDigest(executionId: string, taskTokenDigest: string): Promise<boolean>;
@@ -358,6 +363,17 @@ export class InMemoryDynamoDbResponseStore implements DynamoDbResponseStore {
 
   public async getTrustedFleetRegistry(accountAlias: string, region: string): Promise<FleetRegistry | null> {
     return this.trustedFleets.get(`${accountAlias}::${region}`) ?? null;
+  }
+
+  private readonly operatorSettings = new Map<string, OperatorSettings>();
+
+  public async putOperatorSettings(settings: OperatorSettings): Promise<void> {
+    const parsed = OperatorSettingsSchema.parse(settings);
+    this.operatorSettings.set(`${parsed.accountAlias}::${parsed.actorId}`, parsed);
+  }
+
+  public async getOperatorSettings(accountAlias: string, actorId: string): Promise<OperatorSettings | null> {
+    return this.operatorSettings.get(`${accountAlias}::${actorId}`) ?? null;
   }
 
   private readonly ec2Views = new Map<string, Ec2InventoryView>();

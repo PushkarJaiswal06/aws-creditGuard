@@ -984,7 +984,12 @@ describe('S02 cloud workers, authenticated approval boundary, real Cedar WASM, l
     const lambdas = Object.values(template.Resources).filter(
       (r) => r.Type === 'AWS::Lambda::Function',
     );
-    expect(lambdas.length).toBe(9);
+    // Nine response workers plus the scoped operator-write worker (Dec 20, hosted console parity),
+    // which has no API Gateway or Lambda::Permission of its own: only the approval role may invoke it.
+    expect(lambdas.length).toBe(10);
+    const handlers = lambdas.map((l) => l.Properties['Handler']).sort();
+    expect(handlers.filter((h) => h === 'index.operatorWriteHandler')).toHaveLength(1);
+    expect(new Set(handlers).size).toBe(10);
 
     const serialized = JSON.stringify(template);
     expect(serialized).toContain('"Type":"AWS::ApiGatewayV2::Api"');

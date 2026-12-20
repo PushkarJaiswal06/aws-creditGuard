@@ -30,7 +30,15 @@ import type { DashboardIncidentDataProvider } from './durable-state-provider.js'
 
 export interface DashboardSettingsPersistence {
   loadOnboarding(scopeKey: string): Promise<Partial<OnboardingProfile> | null> | Partial<OnboardingProfile> | null;
-  saveOnboarding(scopeKey: string, profile: OnboardingProfile): Promise<void> | void;
+  /**
+   * `authorizationHeader` is the operator's own verified bearer token, so a persistence that
+   * writes through the authenticated API (the hosted console) acts as that operator.
+   */
+  saveOnboarding(
+    scopeKey: string,
+    profile: OnboardingProfile,
+    context?: { readonly authorizationHeader?: string },
+  ): Promise<void> | void;
 }
 
 export interface DashboardServerOptions {
@@ -52,11 +60,23 @@ export interface DashboardServerOptions {
   /** FR-26: returns the Guard's own measured operating cost (authenticated read). */
   readonly guardCostProvider?: () => Promise<unknown>;
   /** EC2 inventory views and stop/undo cases from the trusted store (read-only). */
-  readonly ec2Provider?: () => Promise<{ readonly views: readonly unknown[]; readonly cases: readonly unknown[] }>;
+  readonly ec2Provider?: () => Promise<{
+    readonly views: readonly unknown[];
+    readonly cases: readonly unknown[];
+    /** What this install actually watches, so the UI never implies unlimited coverage. */
+    readonly coverage?: {
+      readonly region: string;
+      readonly lambdaTargets: number | null;
+      readonly lambdaCap: number;
+      readonly ec2Instances: number;
+      readonly ec2SweepCap: number;
+    };
+  }>;
   /** FR-02: records a conservative-only workload guardrail edit (planned/protected window, mark protected). */
   readonly intentGuardrailHandler?: (params: {
     readonly claims: VerifiedSessionClaims;
     readonly change: Record<string, unknown>;
+    readonly authorizationHeader?: string;
   }) => Promise<{ readonly accepted: boolean; readonly reason: string; readonly changes: readonly string[] }>;
   readonly simulatorLoopbackOnly?: boolean;
   readonly devDiagnostics?: boolean;
@@ -506,7 +526,12 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
           return;
         }
         const body = await readJsonBody(req);
-        const result = await options.intentGuardrailHandler({ claims: auth.claims, change: body });
+        const guardrailAuth = req.headers['authorization'];
+        const result = await options.intentGuardrailHandler({
+          claims: auth.claims,
+          change: body,
+          ...(typeof guardrailAuth === 'string' ? { authorizationHeader: guardrailAuth } : {}),
+        });
         sendJson(res, cors.headers, result.accepted ? 200 : 422, result);
         return;
       }
@@ -632,10 +657,20 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
           ...updatedOnboarding,
           forecast: nextForecast,
         };
-        sessionStates.set(auth.scopeKey, savedState);
         if (options.settingsPersistence) {
-          await options.settingsPersistence.saveOnboarding(auth.scopeKey, savedState.onboarding);
+          const settingsAuth = req.headers['authorization'];
+          try {
+            await options.settingsPersistence.saveOnboarding(auth.scopeKey, savedState.onboarding, {
+              ...(typeof settingsAuth === 'string' ? { authorizationHeader: settingsAuth } : {}),
+            });
+          } catch (err) {
+            sendJson(res, cors.headers, 502, {
+              error: err instanceof Error ? err.message : 'Settings could not be saved',
+            });
+            return;
+          }
         }
+        sessionStates.set(auth.scopeKey, savedState);
         sendJson(res, cors.headers, 200, savedState.onboarding);
         return;
       }

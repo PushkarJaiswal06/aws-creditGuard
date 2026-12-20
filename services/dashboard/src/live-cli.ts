@@ -81,13 +81,17 @@ export function buildLiveDashboardServerFromEnv(env: NodeJS.ProcessEnv = process
     '';
 
   // FR-26: optional live Guard operating cost over the trailing 24 h, cached 5 min.
+  // The local console reads a stack-resources file; the hosted console gets the same list inline.
   const guardCostResourcesFile = env['CREDIT_GUARD_GUARD_COST_RESOURCES_FILE'];
+  const guardCostResourcesJson = env['CREDIT_GUARD_GUARD_COST_RESOURCES_JSON'];
   let guardCostCache: { atMs: number; report: unknown } | null = null;
-  const guardCostProvider = guardCostResourcesFile
+  const guardCostProvider = guardCostResourcesFile || guardCostResourcesJson
     ? async () => {
         const nowMs = Date.now();
         if (guardCostCache && nowMs - guardCostCache.atMs < 5 * 60_000) return guardCostCache.report;
-        const resources = resourcesFromStack(JSON.parse(readFileSync(guardCostResourcesFile, 'utf8')));
+        const resources = resourcesFromStack(
+          JSON.parse(guardCostResourcesJson ?? readFileSync(guardCostResourcesFile!, 'utf8')),
+        );
         const report = await collectGuardOperatingCost({
           metricsClient: createAwsSdkCloudWatchClient({ region, expectedAwsAccountId }),
           resources,
@@ -104,11 +108,20 @@ export function buildLiveDashboardServerFromEnv(env: NodeJS.ProcessEnv = process
   const maskInstance = (id: string) => (id.length > 10 ? `${id.slice(0, 6)}…${id.slice(-4)}` : id);
   const ec2Provider = isEc2Store(store)
     ? async () => {
-        const [views, cases] = await Promise.all([
+        const [views, cases, fleet] = await Promise.all([
           store.listEc2InventoryViews(accountAlias, region),
           store.listEc2Cases(accountAlias, region),
+          store.getTrustedFleetRegistry ? store.getTrustedFleetRegistry(accountAlias, region).catch(() => null) : null,
         ]);
         return {
+          coverage: {
+            region,
+            // The primary target is always swept; the fleet registry lists the others.
+            lambdaTargets: fleet ? Math.max(fleet.targets.length, 1) : 1,
+            lambdaCap: 20,
+            ec2Instances: views.length,
+            ec2SweepCap: 20,
+          },
           views: views.map(({ instanceId, ...rest }) => ({ ...rest, instanceRef: maskInstance(instanceId) })),
           cases: cases
             .slice(-20)
@@ -135,20 +148,96 @@ export function buildLiveDashboardServerFromEnv(env: NodeJS.ProcessEnv = process
       }
     : undefined;
 
+  // Operator writes (guardrail edits, display settings) go through the JWT-protected API by
+  // default, where a scoped worker re-checks the actor; the console's own AWS role stays
+  // read-only. CREDIT_GUARD_OPERATOR_WRITES=direct keeps the old local-only direct write.
+  const operatorWritesDirect = env['CREDIT_GUARD_OPERATOR_WRITES'] === 'direct';
+  const postOperatorWrite = async (
+    authorizationHeader: string | undefined,
+    body: Record<string, unknown>,
+  ): Promise<{ accepted: boolean; reason: string; changes: readonly string[]; [k: string]: unknown }> => {
+    if (!authorizationHeader) {
+      return { accepted: false, reason: 'Sign in again: the operator token is missing.', changes: [] };
+    }
+    const res = await fetch(apiEndpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: authorizationHeader },
+      body: JSON.stringify(body),
+    });
+    const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const accepted = res.ok && json['accepted'] === true;
+    const reason =
+      typeof json['reason'] === 'string'
+        ? json['reason']
+        : typeof json['error'] === 'string'
+          ? json['error']
+          : accepted
+            ? 'Saved'
+            : `Operator API returned HTTP ${res.status}`;
+    return {
+      ...json,
+      accepted,
+      reason,
+      changes: Array.isArray(json['changes']) ? (json['changes'] as string[]) : [],
+    };
+  };
+  const actorIdFromScope = (scopeKey: string) => scopeKey.slice(scopeKey.indexOf('::') + 2);
+  const settingsPersistence = {
+    async loadOnboarding(scopeKey: string) {
+      if (!store.getOperatorSettings) return null;
+      const saved = await store.getOperatorSettings(accountAlias, actorIdFromScope(scopeKey)).catch(() => null);
+      if (!saved) return null;
+      return {
+        accountMode: saved.accountMode,
+        monthlyBudgetUsd: saved.monthlyBudgetUsd,
+        monitoredRegions: saved.monitoredRegions,
+        ...(saved.notificationContact ? { notificationContact: saved.notificationContact } : {}),
+      };
+    },
+    async saveOnboarding(
+      scopeKey: string,
+      profile: { accountMode: 'free' | 'paid'; monthlyBudgetUsd: number | null; monitoredRegions?: readonly string[]; notificationContact?: string },
+      context?: { readonly authorizationHeader?: string },
+    ) {
+      const settings = {
+        accountMode: profile.accountMode,
+        monthlyBudgetUsd: profile.monthlyBudgetUsd,
+        monitoredRegions: profile.monitoredRegions ?? [region],
+        notificationContact: profile.notificationContact ?? null,
+      };
+      if (operatorWritesDirect) {
+        await store.putOperatorSettings?.({
+          schemaVersion: '1.0.0',
+          accountAlias,
+          actorId: actorIdFromScope(scopeKey),
+          ...settings,
+          monitoredRegions: [...settings.monitoredRegions],
+          updatedAtUtc: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+        });
+        return;
+      }
+      const result = await postOperatorWrite(context?.authorizationHeader, { kind: 'settings', settings });
+      if (!result.accepted) throw new Error(`Settings were not saved: ${result.reason}`);
+    },
+  };
+
   return createDashboardHttpServer({
     ...(guardCostProvider ? { guardCostProvider } : {}),
     ...(ec2Provider ? { ec2Provider } : {}),
-    intentGuardrailHandler: ({ claims, change }) =>
-      writeConservativeIntentChange({
-        store,
-        accountAlias,
-        region,
-        resourceId,
-        change,
-        actorId: claims.subjectId,
-        actorRoles: claims.roles,
-        nowUtc: new Date().toISOString(),
-      }),
+    settingsPersistence,
+    intentGuardrailHandler: ({ claims, change, authorizationHeader }) =>
+      operatorWritesDirect
+        ? writeConservativeIntentChange({
+            store,
+            accountAlias,
+            region,
+            resourceId,
+            change,
+            actorId: claims.subjectId,
+            actorRoles: claims.roles,
+            nowUtc: new Date().toISOString(),
+          })
+        : postOperatorWrite(authorizationHeader, { kind: 'guardrail', change }),
     initialState,
     verifyBrowserToken: createCognitoBrowserTokenVerifier({
       issuer: expectedIssuer,
