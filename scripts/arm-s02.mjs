@@ -5,7 +5,12 @@
 //
 //   node scripts/arm-s02.mjs --account <id> [--profile p]                 # show current arming state (read-only)
 //   node scripts/arm-s02.mjs --account <id> --arm --minutes 45 --confirm-arn <exact allowed ARN>
+//   node scripts/arm-s02.mjs --account <id> --arm --minutes 30 --ec2 --confirm-ec2 opted-in-only
 //   node scripts/arm-s02.mjs --account <id> --disarm
+//
+// --ec2 arms EC2 Stop/Start for the same window. EC2 writes are still limited by IAM to
+// instances tagged credit-guard:opt-in=true (never credit-guard:protected=true), and each one
+// needs an MFA approval of the exact proposal. EC2-only arming leaves Lambda writes disarmed.
 //
 // The executor still requires Cedar allow, an MFA-approved digest-bound proposal,
 // trusted control dryRun=false, and re-reads current state before any write.
@@ -56,7 +61,7 @@ const allowedArn = [...allowedArns][0];
 const show = () =>
   state.forEach((s) =>
     console.log(
-      `${s.logical.padEnd(32)} enabled=${s.env.CREDIT_GUARD_MUTATIONS_ENABLED} armedAt=${s.env.CREDIT_GUARD_MUTATIONS_ARMED_AT_UTC} armedUntil=${s.env.CREDIT_GUARD_MUTATIONS_ARMED_UNTIL_UTC}`,
+      `${s.logical.padEnd(32)} lambda=${s.env.CREDIT_GUARD_MUTATIONS_ENABLED} ec2=${s.env.CREDIT_GUARD_EC2_ARMED ?? 'n/a'} armedAt=${s.env.CREDIT_GUARD_MUTATIONS_ARMED_AT_UTC} armedUntil=${s.env.CREDIT_GUARD_MUTATIONS_ARMED_UNTIL_UTC}`,
     ),
   );
 console.log(`Allowed ARN: ${redact(allowedArn)}`);
@@ -66,16 +71,23 @@ let next = null;
 if (flag('arm')) {
   const minutes = Number(opt('minutes'));
   if (!Number.isInteger(minutes) || minutes < 1 || minutes > 60) throw new Error('--minutes must be an integer 1..60');
-  if (opt('confirm-arn') !== allowedArn) throw new Error('--confirm-arn must exactly equal the allowed ARN');
+  const armLambda = opt('confirm-arn') !== undefined;
+  const armEc2 = flag('ec2');
+  if (!armLambda && !armEc2) throw new Error('Give --confirm-arn <allowed ARN> (Lambda) and/or --ec2 --confirm-ec2 opted-in-only');
+  if (armLambda && opt('confirm-arn') !== allowedArn) throw new Error('--confirm-arn must exactly equal the allowed ARN');
+  if (armEc2 && opt('confirm-ec2') !== 'opted-in-only') throw new Error('--ec2 requires --confirm-ec2 opted-in-only');
+  if (armEc2 && state.some((s) => s.env.CREDIT_GUARD_EC2_ENABLED !== 'true')) throw new Error('EC2 response is not deployed on the writing workers');
   const now = new Date();
   next = {
-    CREDIT_GUARD_MUTATIONS_ENABLED: 'true',
+    CREDIT_GUARD_MUTATIONS_ENABLED: armLambda ? 'true' : 'false',
+    ...(armEc2 ? { CREDIT_GUARD_EC2_ARMED: 'true' } : {}),
     CREDIT_GUARD_MUTATIONS_ARMED_AT_UTC: now.toISOString().replace(/\.\d{3}Z$/, 'Z'),
     CREDIT_GUARD_MUTATIONS_ARMED_UNTIL_UTC: new Date(now.getTime() + minutes * 60_000).toISOString().replace(/\.\d{3}Z$/, 'Z'),
   };
 } else if (flag('disarm')) {
   next = {
     CREDIT_GUARD_MUTATIONS_ENABLED: 'false',
+    ...(state.some((s) => s.env.CREDIT_GUARD_EC2_ARMED !== undefined) ? { CREDIT_GUARD_EC2_ARMED: 'false' } : {}),
     CREDIT_GUARD_MUTATIONS_ARMED_AT_UTC: '1970-01-01T00:00:00Z',
     CREDIT_GUARD_MUTATIONS_ARMED_UNTIL_UTC: '1970-01-01T00:00:00Z',
   };

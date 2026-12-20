@@ -43,6 +43,23 @@ import { sha256Hex } from './audit-ledger.js';
 import { createAwsSdkDynamoDbResponseStore } from './aws-dynamodb-store.js';
 import type { DynamoDbResponseStore } from './dynamodb-store.js';
 import {
+  decideEc2Case,
+  executeEc2Start,
+  executeEc2Stop,
+  runEc2Sweep,
+  type Ec2ExecutionResult,
+  type Ec2ResponseStore,
+  type Ec2SweepOutcome,
+} from './ec2-response.js';
+import {
+  createAwsSdkEc2ActivityReader,
+  createAwsSdkEc2LiveClient,
+  createAwsSdkEc2PriceCatalogReader,
+  type Ec2ActivityReader,
+  type Ec2LiveClient,
+  type Ec2PriceCatalogReader,
+} from './ec2-live.js';
+import {
   computeExpectedProposalDigest,
   computeExpectedUndoDigest,
   consumeSingleUseApproval,
@@ -475,6 +492,8 @@ export interface ApprovalHttpOrApiEvent {
 export interface NormalizedApprovalRequest {
   readonly action: 'approve' | 'decline' | 'undo';
   readonly executionId: string;
+  /** Present only for EC2 stop/undo decisions (body.kind === 'ec2'). */
+  readonly ec2Request?: Record<string, unknown>;
   readonly proposal?: unknown;
   readonly undoRequest?: unknown;
   readonly authorizationHeader?: string;
@@ -533,6 +552,17 @@ export function normalizeApprovalHttpEvent(event: ApprovalHttpOrApiEvent): Norma
   }
 
   const action = (event.action ?? bodyObj['action']) as unknown;
+  if (bodyObj['kind'] === 'ec2' && (action === 'approve' || action === 'decline' || action === 'undo')) {
+    const caseId = typeof bodyObj['caseId'] === 'string' ? bodyObj['caseId'] : '';
+    return {
+      action,
+      executionId: `ec2:${caseId || 'missing'}`,
+      ec2Request: bodyObj,
+      authorizationHeader: event.authorizationHeader,
+      headers: event.headers,
+      requestContext: event.requestContext,
+    };
+  }
   if (action !== 'approve' && action !== 'decline' && action !== 'undo') {
     throw new ContractValidationError(
       'INVALID_CONTRACT',
@@ -865,8 +895,33 @@ export async function authenticateServerSessionActor(params: {
   });
 }
 
+export interface S02Ec2Dependencies {
+  readonly client: Ec2LiveClient;
+  readonly activity: Ec2ActivityReader;
+  readonly prices: Ec2PriceCatalogReader;
+  readonly ec2Armed: boolean;
+  readonly minRunningAgeSeconds?: number;
+  readonly invokeExecutor?: (payload: { readonly ec2Action: 'stop' | 'start'; readonly caseId: string }) => Promise<void>;
+  readonly sleep?: (ms: number) => Promise<void>;
+  readonly pollIntervalMs?: number;
+  readonly maxWaitMs?: number;
+}
+
+export function isEc2Store(store: DynamoDbResponseStore): store is Ec2ResponseStore {
+  const candidate = store as unknown as Partial<Ec2ResponseStore>;
+  return (
+    typeof candidate.putEc2InventoryView === 'function' &&
+    typeof candidate.listEc2InventoryViews === 'function' &&
+    typeof candidate.putEc2CaseIfAbsent === 'function' &&
+    typeof candidate.getEc2Case === 'function' &&
+    typeof candidate.replaceEc2CaseConditionally === 'function' &&
+    typeof candidate.listEc2Cases === 'function'
+  );
+}
+
 export interface S02WorkerDependencies {
   readonly store: DynamoDbResponseStore;
+  readonly ec2?: S02Ec2Dependencies;
   readonly lambdaClient: LambdaConcurrencyControlClient;
   readonly callbackClient: StepFunctionsCallbackClient;
   readonly authConfig: ServerJwtAuthConfig;
@@ -902,6 +957,7 @@ export interface S02WorkerDependencies {
       readonly snsClient: SnsPublishClient;
       readonly topicArn: string;
       readonly approvalApiUrl: string;
+      readonly dashboardBaseUrl?: string;
     };
   };
 }
@@ -983,6 +1039,18 @@ export interface S02WorkerHandlers {
     readonly executionId: string;
     readonly undoRequest: unknown;
   }): Promise<DurableActionResult>;
+
+  /** Read-only EC2 sweep (all instances, or one instance after an EC2 state-change event). */
+  ec2SweepHandler(event?: {
+    readonly instanceId?: string;
+    readonly detectedVia?: 'eventbridge' | 'sweep';
+  }): Promise<{ readonly ec2: readonly Ec2SweepOutcome[]; readonly skipped?: string }>;
+
+  /** Scoped EC2 executor: stop after an approved case, or start for an approved Undo. */
+  ec2ExecuteHandler(event: {
+    readonly ec2Action: 'stop' | 'start';
+    readonly caseId: string;
+  }): Promise<Ec2ExecutionResult>;
 
   scheduledInvestigatorHandler(event?: {
     readonly source?: string;
@@ -1096,6 +1164,83 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
       };
     },
 
+    async ec2SweepHandler(event) {
+      if (!deps.ec2 || !isEc2Store(deps.store)) {
+        return { ec2: [], skipped: 'ec2-not-configured' };
+      }
+      const nowUtc = parseWithBoundary('nowUtc', UtcTimestampSchema, deps.serviceClock());
+      const notification = deps.investigatorConfig?.notification;
+      const outcomes = await runEc2Sweep({
+        store: deps.store,
+        ec2: deps.ec2.client,
+        activity: deps.ec2.activity,
+        prices: deps.ec2.prices,
+        accountAlias: deps.accountAlias,
+        region: deps.region,
+        nowUtc,
+        ...(event?.instanceId ? { onlyInstanceId: event.instanceId } : {}),
+        detectedVia: event?.detectedVia ?? 'sweep',
+        ...(deps.ec2.minRunningAgeSeconds !== undefined
+          ? { minRunningAgeSeconds: deps.ec2.minRunningAgeSeconds }
+          : {}),
+        ...(notification
+          ? {
+              notify: async (record) => {
+                const proposal = record.assessment.proposal!;
+                const base = notification.dashboardBaseUrl ?? 'http://localhost:4174/';
+                const url = `${base}${base.includes('?') ? '&' : '?'}ec2CaseId=${encodeURIComponent(record.caseId)}`;
+                await notification.snsClient.publish({
+                  topicArn: notification.topicArn,
+                  subject: 'Credit Guard: idle EC2 instance awaiting approval',
+                  message: JSON.stringify({
+                    kind: 'ec2-forgotten-instance',
+                    caseId: record.caseId,
+                    region: record.region,
+                    status: record.status,
+                    instance: record.displayName ?? record.resourceId,
+                    instanceType: record.instanceType,
+                    summary: `[${record.region}] ${record.assessment.explanation}`,
+                    estimatedAvoidableUsd: proposal.expectedEffects.estimatedAvoidableCostUsd.displayUsd,
+                    horizonHours: proposal.expectedEffects.horizonHours,
+                    expiresAtUtc: proposal.expiresAtUtc,
+                    authenticatedActionUrl: url,
+                    deliverySemantics: 'standard-sns-at-least-once',
+                  }),
+                });
+              },
+            }
+          : {}),
+      });
+      return { ec2: outcomes };
+    },
+
+    async ec2ExecuteHandler(event) {
+      if (!deps.ec2 || !isEc2Store(deps.store)) {
+        return { caseId: event.caseId, status: 'refused', reason: 'EC2 response path is not configured.' };
+      }
+      const execDeps = {
+        store: deps.store,
+        ec2: deps.ec2.client,
+        accountAlias: deps.accountAlias,
+        region: deps.region,
+        arming: {
+          ec2Armed: deps.ec2.ec2Armed,
+          ...(deps.mutationsArmedAtUtc ? { armedAtUtc: deps.mutationsArmedAtUtc } : {}),
+          ...(deps.mutationsArmedUntilUtc ? { armedUntilUtc: deps.mutationsArmedUntilUtc } : {}),
+        },
+        clock: () => parseWithBoundary('nowUtc', UtcTimestampSchema, deps.serviceClock()),
+        ...(deps.ec2.sleep ? { sleep: deps.ec2.sleep } : {}),
+        ...(deps.ec2.pollIntervalMs !== undefined ? { pollIntervalMs: deps.ec2.pollIntervalMs } : {}),
+        ...(deps.ec2.maxWaitMs !== undefined ? { maxWaitMs: deps.ec2.maxWaitMs } : {}),
+      };
+      if (event.ec2Action !== 'stop' && event.ec2Action !== 'start') {
+        return { caseId: String(event.caseId), status: 'refused', reason: 'Unknown EC2 action.' };
+      }
+      return event.ec2Action === 'stop'
+        ? executeEc2Stop(execDeps, event.caseId)
+        : executeEc2Start(execDeps, event.caseId);
+    },
+
     async approvalEndpointHandler(rawEvent) {
       const nowUtc = parseWithBoundary('nowUtc', UtcTimestampSchema, deps.serviceClock());
       const event = normalizeApprovalHttpEvent(rawEvent);
@@ -1116,6 +1261,25 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
         expectedAwsAccountId: deps.expectedAwsAccountId,
         serviceClock: deps.serviceClock,
       });
+
+      if (event.ec2Request) {
+        if (!deps.ec2 || !isEc2Store(deps.store)) {
+          return { accepted: false, outcome: 'denied-missing-trusted-state', operationKey: null, outboxId: null, callbackDelivered: false };
+        }
+        const ec2 = deps.ec2;
+        return decideEc2Case({
+          store: deps.store,
+          actor,
+          request: event.ec2Request,
+          accountAlias: deps.accountAlias,
+          region: deps.region,
+          nowUtc,
+          invokeExecutor: async (payload) => {
+            if (!ec2.invokeExecutor) throw new Error('EC2 executor invoker is not configured');
+            await ec2.invokeExecutor(payload);
+          },
+        });
+      }
 
       const phase: 'execute' | 'undo' = event.action === 'undo' ? 'undo' : 'execute';
       const privateCallback = await deps.store.getPrivateCallbackRecord(event.executionId, phase);
@@ -1925,8 +2089,42 @@ function buildRuntimeHandlersFromEnv(): S02WorkerHandlers {
     expectedAwsAccountId,
   });
 
+  const ec2Enabled = process.env['CREDIT_GUARD_EC2_ENABLED'] === 'true';
+  const ec2ExecutorFunctions = {
+    stop: process.env['CREDIT_GUARD_EC2_STOP_FUNCTION'] ?? '',
+    start: process.env['CREDIT_GUARD_EC2_START_FUNCTION'] ?? '',
+  };
+  const minAgeRaw = Number(process.env['CREDIT_GUARD_EC2_MIN_RUNNING_AGE_SECONDS'] ?? '');
+  const ec2Deps: S02Ec2Dependencies | undefined = ec2Enabled
+    ? {
+        client: createAwsSdkEc2LiveClient({ region }),
+        activity: createAwsSdkEc2ActivityReader({ region }),
+        prices: createAwsSdkEc2PriceCatalogReader(),
+        ec2Armed: process.env['CREDIT_GUARD_EC2_ARMED'] === 'true',
+        ...(Number.isInteger(minAgeRaw) && minAgeRaw >= 900 ? { minRunningAgeSeconds: minAgeRaw } : {}),
+        ...(ec2ExecutorFunctions.stop && ec2ExecutorFunctions.start
+          ? {
+              invokeExecutor: async (payload: { readonly ec2Action: 'stop' | 'start'; readonly caseId: string }) => {
+                const fn = payload.ec2Action === 'stop' ? ec2ExecutorFunctions.stop : ec2ExecutorFunctions.start;
+                const { LambdaClient, InvokeCommand } = await import('@aws-sdk/client-lambda');
+                const client = new LambdaClient({ region });
+                const res = await client.send(
+                  new InvokeCommand({
+                    FunctionName: fn,
+                    InvocationType: 'Event',
+                    Payload: Buffer.from(JSON.stringify(payload)),
+                  }),
+                );
+                if (res.StatusCode !== 202) throw new Error(`EC2 executor dispatch returned ${String(res.StatusCode)}`);
+              },
+            }
+          : {}),
+      }
+    : undefined;
+
   return createS02WorkerHandlers({
     store,
+    ...(ec2Deps ? { ec2: ec2Deps } : {}),
     lambdaClient,
     callbackClient,
     authConfig: {
@@ -2028,10 +2226,21 @@ export async function consumeAndLockHandler(
 ) {
   return getRuntimeHandlers().consumeAndLockHandler(event);
 }
+function isEc2ExecuteEvent(event: unknown): event is { ec2Action: 'stop' | 'start'; caseId: string } {
+  if (typeof event !== 'object' || event === null) return false;
+  const rec = event as Record<string, unknown>;
+  return (rec['ec2Action'] === 'stop' || rec['ec2Action'] === 'start') && typeof rec['caseId'] === 'string';
+}
+
 export async function executeCapHandler(
-  event: Parameters<S02WorkerHandlers['executeCapHandler']>[0],
+  event: Parameters<S02WorkerHandlers['executeCapHandler']>[0] | { ec2Action: 'stop'; caseId: string },
 ) {
-  return getRuntimeHandlers().executeCapHandler(event);
+  if (isEc2ExecuteEvent(event)) {
+    // The stop worker only stops; Undo must arrive at the undo worker.
+    if (event.ec2Action !== 'stop') throw new Error('ExecuteCap worker only accepts ec2Action=stop');
+    return getRuntimeHandlers().ec2ExecuteHandler(event);
+  }
+  return getRuntimeHandlers().executeCapHandler(event as Parameters<S02WorkerHandlers['executeCapHandler']>[0]);
 }
 export async function recoverAmbiguousHandler(
   event: Parameters<S02WorkerHandlers['recoverAmbiguousHandler']>[0],
@@ -2044,12 +2253,60 @@ export async function verifyFollowUpHandler(
   return getRuntimeHandlers().verifyFollowUpHandler(event);
 }
 export async function executeUndoHandler(
-  event: Parameters<S02WorkerHandlers['executeUndoHandler']>[0],
+  event: Parameters<S02WorkerHandlers['executeUndoHandler']>[0] | { ec2Action: 'start'; caseId: string },
 ) {
-  return getRuntimeHandlers().executeUndoHandler(event);
+  if (isEc2ExecuteEvent(event)) {
+    if (event.ec2Action !== 'start') throw new Error('ExecuteUndo worker only accepts ec2Action=start');
+    return getRuntimeHandlers().ec2ExecuteHandler(event);
+  }
+  return getRuntimeHandlers().executeUndoHandler(event as Parameters<S02WorkerHandlers['executeUndoHandler']>[0]);
 }
-export async function scheduledInvestigatorHandler(
-  event: Parameters<S02WorkerHandlers['scheduledInvestigatorHandler']>[0],
+
+/** EventBridge "EC2 Instance State-change Notification" for a newly running instance. */
+export function ec2StateChangeInstanceId(event: unknown): string | null {
+  if (typeof event !== 'object' || event === null) return null;
+  const rec = event as Record<string, unknown>;
+  if (rec['source'] !== 'aws.ec2' || rec['detail-type'] !== 'EC2 Instance State-change Notification') return null;
+  const detail = rec['detail'] as Record<string, unknown> | undefined;
+  const id = detail?.['instance-id'];
+  return typeof id === 'string' && /^i-[a-f0-9]{8,17}$/.test(id) ? id : null;
+}
+
+export async function routeScheduledInvestigatorEvent(
+  handlers: S02WorkerHandlers,
+  event: Parameters<S02WorkerHandlers['scheduledInvestigatorHandler']>[0] | Record<string, unknown>,
 ) {
-  return getRuntimeHandlers().scheduledInvestigatorHandler(event);
+  const instanceId = ec2StateChangeInstanceId(event);
+  if (instanceId) {
+    return handlers.ec2SweepHandler({ instanceId, detectedVia: 'eventbridge' });
+  }
+  const typed = event as Parameters<S02WorkerHandlers['scheduledInvestigatorHandler']>[0];
+  let lambdaResult: Awaited<ReturnType<S02WorkerHandlers['scheduledInvestigatorHandler']>> | null = null;
+  let lambdaError: unknown = null;
+  try {
+    lambdaResult = await handlers.scheduledInvestigatorHandler(typed);
+  } catch (error) {
+    lambdaError = error;
+  }
+  // Explicit single-Lambda investigations (resourceId given) do not trigger the EC2 sweep.
+  const runEc2 = !typed?.resourceId;
+  let ec2: Awaited<ReturnType<S02WorkerHandlers['ec2SweepHandler']>> | null = null;
+  if (runEc2) {
+    try {
+      ec2 = await handlers.ec2SweepHandler({ detectedVia: 'sweep' });
+    } catch (error) {
+      ec2 = {
+        ec2: [],
+        skipped: `ec2-sweep-error: ${error instanceof Error ? error.message.slice(0, 200) : 'unknown'}`,
+      };
+    }
+  }
+  if (lambdaError) throw lambdaError;
+  return { ...lambdaResult!, ...(ec2 ? { ec2: ec2.ec2, ...(ec2.skipped ? { ec2Skipped: ec2.skipped } : {}) } : {}) };
+}
+
+export async function scheduledInvestigatorHandler(
+  event: Parameters<S02WorkerHandlers['scheduledInvestigatorHandler']>[0] | Record<string, unknown>,
+) {
+  return routeScheduledInvestigatorEvent(getRuntimeHandlers(), event);
 }

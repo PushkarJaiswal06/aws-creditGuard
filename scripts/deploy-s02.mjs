@@ -41,8 +41,12 @@ if (!/^[a-z0-9-]{3,32}$/.test(ALIAS)) throw new Error('--alias must be 3-32 lowe
 const account = opt('account') ?? '';
 const profile = opt('profile') ?? process.env.AWS_PROFILE;
 const apply = flag('apply');
+// EC2 forgotten-instance detection + opted-in Stop/Start (owner decision Dec 20). On by default.
+const EC2 = flag('no-ec2') ? 'false' : 'true';
+const EC2_MIN_AGE = opt('ec2-min-age-seconds') ?? '';
+if (EC2_MIN_AGE && !(/^\d+$/.test(EC2_MIN_AGE) && Number(EC2_MIN_AGE) >= 900)) throw new Error('--ec2-min-age-seconds must be an integer >= 900');
 if (!/^\d{12}$/.test(account)) {
-  console.error('usage: node scripts/deploy-s02.mjs --account <12-digit> [--profile p] [--operator-email e] [--with-workload] [--skip-build] [--apply]');
+  console.error('usage: node scripts/deploy-s02.mjs --account <12-digit> [--profile p] [--operator-email e] [--with-workload] [--skip-build] [--no-ec2] [--ec2-min-age-seconds N] [--apply]');
   process.exit(2);
 }
 const redact = (s) => String(s).replaceAll(account, '<acct>').replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, '<email>');
@@ -183,7 +187,8 @@ await step('Synthesize disarmed response stack', () =>
     '-c', `accountAlias=${ALIAS}`, '-c', `expectedAwsAccountId=${account}`, '-c', `region=${REGION}`,
     '-c', `targetFunctionName=${TARGET}`, '-c', 'bedrockModelId=amazon.nova-micro-v1:0',
     '-c', `operatorEmail=${operatorEmail}`, '-c', 'dashboardBaseUrl=http://localhost:4174/',
-    '-c', 'investigationScheduleEnabled=false'], { CREDIT_GUARD_MANAGED_LOGIN_ENABLED: 'true', CREDIT_GUARD_ACTIONABLE_FUNCTION_NAMES: ACTIONABLE }));
+    '-c', 'investigationScheduleEnabled=false'], { CREDIT_GUARD_MANAGED_LOGIN_ENABLED: 'true', CREDIT_GUARD_ACTIONABLE_FUNCTION_NAMES: ACTIONABLE,
+      CREDIT_GUARD_EC2_RESPONSE_ENABLED: EC2, ...(EC2_MIN_AGE ? { CREDIT_GUARD_EC2_MIN_RUNNING_AGE_SECONDS: EC2_MIN_AGE } : {}) }));
 
 const key = await step('Package content-addressed worker bundle', () => {
   const assets = readdirSync(synthDir).filter((d) => d.startsWith('asset.'));

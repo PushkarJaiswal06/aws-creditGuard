@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { KeyRound, RefreshCw, ShieldCheck } from 'lucide-react';
 import { BottomTabs } from './components/BottomTabs';
+import { Ec2Panel } from './components/Ec2Panel';
 import { GuardrailsDrawer } from './components/GuardrailsDrawer';
 import { HeroStrip } from './components/HeroStrip';
 import { IncidentWorkspace } from './components/IncidentWorkspace';
@@ -269,6 +270,8 @@ export function App() {
             void loadState();
           }}
         />
+
+        <Ec2Panel bearerToken={bearerToken} onOpenSignIn={() => setSignInOpen(true)} />
 
         <BottomTabs state={state} bearerToken={bearerToken} />
       </main>

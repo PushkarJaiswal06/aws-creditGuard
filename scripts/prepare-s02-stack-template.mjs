@@ -29,7 +29,9 @@ for (const resource of Object.values(template.Resources)) {
     if (props.Code?.S3Bucket !== `cdk-hnb659fds-assets-${account}-us-east-1` ||
         typeof props.Code.S3Key !== 'string' ||
         props.Environment?.Variables?.CREDIT_GUARD_MUTATIONS_ENABLED !== 'false' ||
-        props.Environment?.Variables?.CREDIT_GUARD_ALLOWED_MUTATION_ARN !== expectedTargetArn) {
+        props.Environment?.Variables?.CREDIT_GUARD_ALLOWED_MUTATION_ARN !== expectedTargetArn ||
+        (props.Environment?.Variables?.CREDIT_GUARD_EC2_ARMED !== undefined &&
+         props.Environment.Variables.CREDIT_GUARD_EC2_ARMED !== 'false')) {
       throw new Error('Unexpected worker asset or mutation configuration');
     }
     if (props.Handler === 'index.scheduledInvestigatorHandler' &&

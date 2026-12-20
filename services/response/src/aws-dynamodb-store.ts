@@ -14,6 +14,7 @@ import {
   type StepFunctionsExecutionSnapshot, type TargetLockRecord, type WorkloadIntent,
 } from '@credit-guard/contracts';
 import { AwsAccountIdSchema, createSdkScopeExecutor, type StsCallerIdentityClientFactory } from '@credit-guard/collectors';
+import { Ec2CaseRecordSchema, Ec2InventoryViewSchema, type Ec2CaseRecord, type Ec2InventoryView } from './ec2-case-schema.js';
 import { buildTargetKey, ConditionalCheckFailedError, GENESIS_AUDIT_DIGEST, TargetWriteHoldError, type DynamoDbResponseStore, type ExecutionHandoffRecord } from './dynamodb-store.js';
 
 type Key = { pk: string; sk: string };
@@ -26,6 +27,7 @@ const controlKey = (scope: string) => key('CONTROL#' + scope);
 const intentKey = (scope: string) => key('INTENT#' + scope);
 const fleetKey = (accountAlias: string, region: string) => key(`FLEET#${accountAlias}::${region}`);
 const actorKey = (id: string) => key('ACTOR#' + id);
+const ec2Pk = (accountAlias: string, region: string) => `EC2#${accountAlias}::${region}`;
 const policyKey = (id: string) => key('POLICY#' + id);
 const operationKey = (id: string) => key('OP#' + id);
 const approvalKey = (id: string) => key('PROPOSAL#' + id, 'APPROVAL');
@@ -143,6 +145,29 @@ export class AwsDynamoDbResponseStore implements DynamoDbResponseStore {
   }
   getTrustedFleetRegistry(accountAlias: string, region: string) {
     return this.read(fleetKey(accountAlias, region), FleetRegistrySchema);
+  }
+  async putEc2InventoryView(view: Ec2InventoryView) {
+    const parsed = Ec2InventoryViewSchema.parse(view);
+    await this.overwrite(key(ec2Pk(parsed.accountAlias, parsed.region), 'INV#' + parsed.resourceId), parsed);
+  }
+  listEc2InventoryViews(accountAlias: string, region: string) {
+    return this.query(ec2Pk(accountAlias, region), Ec2InventoryViewSchema, 'INV#');
+  }
+  async putEc2CaseIfAbsent(record: Ec2CaseRecord) {
+    const parsed = Ec2CaseRecordSchema.parse(record);
+    await this.tx([this.put(key(ec2Pk(parsed.accountAlias, parsed.region), 'CASE#' + parsed.caseId), parsed, null)]);
+  }
+  getEc2Case(accountAlias: string, region: string, caseId: string) {
+    return this.read(key(ec2Pk(accountAlias, region), 'CASE#' + caseId), Ec2CaseRecordSchema);
+  }
+  async replaceEc2CaseConditionally(previous: Ec2CaseRecord, next: Ec2CaseRecord) {
+    const parsed = Ec2CaseRecordSchema.parse(next);
+    if (parsed.caseId !== previous.caseId || parsed.version !== previous.version + 1) return fail('ec2 case version');
+    await this.tx([this.put(key(ec2Pk(previous.accountAlias, previous.region), 'CASE#' + previous.caseId), parsed, previous)]);
+  }
+  async listEc2Cases(accountAlias: string, region: string) {
+    const rows = await this.query(ec2Pk(accountAlias, region), Ec2CaseRecordSchema, 'CASE#');
+    return rows.sort((a, b) => a.createdAtUtc.localeCompare(b.createdAtUtc));
   }
   async putTrustedStandingPolicy(policy: StandingPolicy) {
     const parsed = StandingPolicySchema.parse(policy);

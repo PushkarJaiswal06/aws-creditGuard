@@ -207,7 +207,13 @@ importers:
       '@aws-sdk/client-dynamodb':
         specifier: 3.1192.0
         version: 3.1192.0
+      '@aws-sdk/client-ec2':
+        specifier: 3.1192.0
+        version: 3.1192.0
       '@aws-sdk/client-lambda':
+        specifier: 3.1192.0
+        version: 3.1192.0
+      '@aws-sdk/client-pricing':
         specifier: 3.1192.0
         version: 3.1192.0
       '@aws-sdk/client-sfn':
@@ -288,6 +294,10 @@ packages:
 
   '@aws-sdk/client-lambda@3.1192.0':
     resolution: {integrity: sha512-oCWhwc8YKe8NRkHE6nJblQ2v9a42XJv+5fvEYl9GyVzr3McirF3i7vLMa7CYfm9AeQR5Xk2zZ5oNpOwSv/k0qw==}
+    engines: {node: '>=20.0.0'}
+
+  '@aws-sdk/client-pricing@3.1192.0':
+    resolution: {integrity: sha512-cdFwr9IX4H1XnuERiEEqtAU/WIZwGcI0hEiDrlqQvocSuv/AUgywwgbTI3zKQx3MNLkWbFL92KnY9NX2eZgKJQ==}
     engines: {node: '>=20.0.0'}
 
   '@aws-sdk/client-sfn@3.1192.0':
@@ -1889,8 +1899,8 @@ snapshots:
 
   '@aws-sdk/client-ec2@3.1192.0':
     dependencies:
-      '@aws-sdk/core': 3.982.1
-      '@aws-sdk/credential-provider-node': 3.973.1
+      '@aws-sdk/core': 3.982.2
+      '@aws-sdk/credential-provider-node': 3.973.2
       '@aws-sdk/middleware-sdk-ec2': 3.972.78
       '@aws-sdk/types': 3.975.2
       '@smithy/core': 3.43.2
@@ -1903,6 +1913,17 @@ snapshots:
     dependencies:
       '@aws-sdk/core': 3.982.1
       '@aws-sdk/credential-provider-node': 3.973.1
+      '@aws-sdk/types': 3.975.2
+      '@smithy/core': 3.43.2
+      '@smithy/fetch-http-handler': 5.8.1
+      '@smithy/node-http-handler': 4.14.2
+      '@smithy/types': 4.21.0
+      tslib: 2.9.1
+
+  '@aws-sdk/client-pricing@3.1192.0':
+    dependencies:
+      '@aws-sdk/core': 3.982.2
+      '@aws-sdk/credential-provider-node': 3.973.2
       '@aws-sdk/types': 3.975.2
       '@smithy/core': 3.43.2
       '@smithy/fetch-http-handler': 5.8.1
@@ -2184,7 +2205,7 @@ snapshots:
 
   '@aws-sdk/middleware-sdk-ec2@3.972.78':
     dependencies:
-      '@aws-sdk/core': 3.982.1
+      '@aws-sdk/core': 3.982.2
       '@aws-sdk/types': 3.975.2
       '@smithy/core': 3.43.2
       '@smithy/signature-v4': 5.7.6

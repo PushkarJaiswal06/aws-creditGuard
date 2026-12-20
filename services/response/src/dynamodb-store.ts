@@ -41,6 +41,12 @@ import {
   type TargetLockRecord,
   type WorkloadIntent,
 } from '@credit-guard/contracts';
+import {
+  Ec2CaseRecordSchema,
+  Ec2InventoryViewSchema,
+  type Ec2CaseRecord,
+  type Ec2InventoryView,
+} from './ec2-case-schema.js';
 
 export const GENESIS_AUDIT_DIGEST = '0'.repeat(64);
 
@@ -352,6 +358,46 @@ export class InMemoryDynamoDbResponseStore implements DynamoDbResponseStore {
 
   public async getTrustedFleetRegistry(accountAlias: string, region: string): Promise<FleetRegistry | null> {
     return this.trustedFleets.get(`${accountAlias}::${region}`) ?? null;
+  }
+
+  private readonly ec2Views = new Map<string, Ec2InventoryView>();
+  private readonly ec2Cases = new Map<string, Ec2CaseRecord>();
+
+  public async putEc2InventoryView(view: Ec2InventoryView): Promise<void> {
+    const parsed = Ec2InventoryViewSchema.parse(view);
+    this.ec2Views.set(`${parsed.accountAlias}::${parsed.region}::${parsed.resourceId}`, parsed);
+  }
+
+  public async listEc2InventoryViews(accountAlias: string, region: string): Promise<readonly Ec2InventoryView[]> {
+    return [...this.ec2Views.values()].filter((v) => v.accountAlias === accountAlias && v.region === region);
+  }
+
+  public async putEc2CaseIfAbsent(record: Ec2CaseRecord): Promise<void> {
+    const parsed = Ec2CaseRecordSchema.parse(record);
+    const k = `${parsed.accountAlias}::${parsed.region}::${parsed.caseId}`;
+    if (this.ec2Cases.has(k)) throw new ConditionalCheckFailedError('putEc2CaseIfAbsent', 'EC2 case already exists');
+    this.ec2Cases.set(k, parsed);
+  }
+
+  public async getEc2Case(accountAlias: string, region: string, caseId: string): Promise<Ec2CaseRecord | null> {
+    return this.ec2Cases.get(`${accountAlias}::${region}::${caseId}`) ?? null;
+  }
+
+  public async replaceEc2CaseConditionally(previous: Ec2CaseRecord, next: Ec2CaseRecord): Promise<void> {
+    const parsed = Ec2CaseRecordSchema.parse(next);
+    const k = `${previous.accountAlias}::${previous.region}::${previous.caseId}`;
+    const current = this.ec2Cases.get(k);
+    if (!current || canonicalJson(current) !== canonicalJson(previous) || parsed.caseId !== previous.caseId ||
+        parsed.version !== previous.version + 1) {
+      throw new ConditionalCheckFailedError('replaceEc2CaseConditionally', 'EC2 case changed concurrently');
+    }
+    this.ec2Cases.set(k, parsed);
+  }
+
+  public async listEc2Cases(accountAlias: string, region: string): Promise<readonly Ec2CaseRecord[]> {
+    return [...this.ec2Cases.values()]
+      .filter((c) => c.accountAlias === accountAlias && c.region === region)
+      .sort((a, b) => a.createdAtUtc.localeCompare(b.createdAtUtc));
   }
   private readonly trustedStandingPolicies = new Map<string, StandingPolicy>();
   private readonly trustedActors = new Map<string, AuthenticatedActor>();

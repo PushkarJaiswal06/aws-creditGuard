@@ -51,6 +51,8 @@ export interface DashboardServerOptions {
   readonly stateProvider?: DashboardIncidentDataProvider;
   /** FR-26: returns the Guard's own measured operating cost (authenticated read). */
   readonly guardCostProvider?: () => Promise<unknown>;
+  /** EC2 inventory views and stop/undo cases from the trusted store (read-only). */
+  readonly ec2Provider?: () => Promise<{ readonly views: readonly unknown[]; readonly cases: readonly unknown[] }>;
   /** FR-02: records a conservative-only workload guardrail edit (planned/protected window, mark protected). */
   readonly intentGuardrailHandler?: (params: {
     readonly claims: VerifiedSessionClaims;
@@ -523,6 +525,24 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
           sendJson(res, cors.headers, 200, { report: await options.guardCostProvider() });
         } catch {
           sendJson(res, cors.headers, 200, { report: null, reason: 'guard-cost-unavailable' });
+        }
+        return;
+      }
+
+      if (method === 'GET' && urlPath === '/api/ec2') {
+        const auth = await authenticateRequest(req);
+        if (!auth.ok) {
+          sendAuthError(res, cors.headers, auth);
+          return;
+        }
+        if (!options.ec2Provider) {
+          sendJson(res, cors.headers, 200, { views: [], cases: [], reason: 'ec2-unavailable' });
+          return;
+        }
+        try {
+          sendJson(res, cors.headers, 200, await options.ec2Provider());
+        } catch {
+          sendJson(res, cors.headers, 200, { views: [], cases: [], reason: 'ec2-read-failed' });
         }
         return;
       }

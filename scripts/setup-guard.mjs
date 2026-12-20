@@ -40,12 +40,16 @@ const account = opt('account') ?? '';
 const email = opt('operator-email');
 const profile = opt('profile') ?? process.env.AWS_PROFILE;
 const optIn = list(opt('opt-in'));
+const optInEc2 = list(opt('opt-in-ec2'));
+const withDemoWorkload = flag('with-demo-workload');
+const DEMO_FN = 'credit-guard-s02-pilot-rehearsal';
+for (const id of optInEc2) if (!/^i-[a-f0-9]{8,17}$/.test(id)) throw new Error(`--opt-in-ec2 ${id} is not an EC2 instance ID`);
 const monitorArg = opt('monitor') ?? 'all';
 const region = 'us-east-1';
 const apply = flag('apply');
 const MAX_TARGETS = 20;
 if (!/^\d{12}$/.test(account)) {
-  console.error('usage: node scripts/setup-guard.mjs --account <12-digit> --operator-email <email> [--opt-in fn1,fn2] [--monitor all|fn,...] [--target-function primary] [--alias a] [--profile p] [--monthly-budget USD] [--enable-schedule] [--apply]');
+  console.error('usage: node scripts/setup-guard.mjs --account <12-digit> --operator-email <email> [--opt-in fn1,fn2] [--monitor all|fn,...] [--target-function primary] [--alias a] [--profile p] [--monthly-budget USD] [--opt-in-ec2 i-a,i-b] [--with-demo-workload] [--no-ec2] [--enable-schedule] [--apply]');
   process.exit(2);
 }
 const redact = (s) => String(s).replaceAll(account, '<acct>').replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, '<email>');
@@ -89,8 +93,33 @@ for (const f of all) {
   const optedIn = !protectedTag && (optIn.includes(f.FunctionName) || tags['credit-guard:opt-in'] === 'true');
   discovered.push({ name: f.FunctionName, arn: f.FunctionArn, arch, protectedTag, optedIn, tagged: tags['credit-guard:opt-in'] === 'true' });
 }
+if (withDemoWorkload && !discovered.some((d) => d.name === DEMO_FN)) {
+  // Credit Guard's own demo workload (Lambda + SQS) is created by deploy-s02 --with-workload.
+  discovered.push({ name: DEMO_FN, arn: `arn:aws:lambda:${region}:${account}:function:${DEMO_FN}`, arch: 'x86_64', protectedTag: false, optedIn: true, tagged: false, pending: true });
+}
 for (const name of optIn) {
   if (!discovered.some((d) => d.name === name)) throw new Error(`--opt-in function ${name} not found (or is a Guard function)`);
+}
+
+// EC2 discovery (read-only): every non-terminated instance is watched; only opted-in ones are actionable.
+const ec2Enabled = !flag('no-ec2');
+const ec2Instances = ec2Enabled
+  ? (aws(['ec2', 'describe-instances', '--filters', 'Name=instance-state-name,Values=pending,running,stopping,stopped'], { allowFail: true }).Reservations ?? [])
+      .flatMap((r) => r.Instances ?? [])
+      .map((i) => {
+        const tags = Object.fromEntries((i.Tags ?? []).map((t) => [t.Key, t.Value]));
+        return {
+          id: i.InstanceId, type: i.InstanceType, state: i.State?.Name, name: tags.Name ?? '',
+          protectedTag: String(tags['credit-guard:protected']).toLowerCase() === 'true',
+          tagged: String(tags['credit-guard:opt-in']).toLowerCase() === 'true',
+          managed: Boolean(tags['aws:autoscaling:groupName']) || i.InstanceLifecycle === 'spot',
+        };
+      })
+  : [];
+for (const id of optInEc2) {
+  const found = ec2Instances.find((i) => i.id === id);
+  if (!found) throw new Error(`--opt-in-ec2 ${id} not found in ${region}`);
+  if (found.protectedTag) throw new Error(`--opt-in-ec2 ${id} carries credit-guard:protected=true; refusing to opt it in`);
 }
 const eligible = discovered.filter((d) => {
   if (d.arch !== 'x86_64') warn(`${d.name}: ${d.arch} is not priced yet; skipped`);
@@ -101,7 +130,7 @@ eligible.sort((a, b) => Number(b.optedIn) - Number(a.optedIn));
 const targets = eligible.slice(0, MAX_TARGETS);
 if (eligible.length > MAX_TARGETS) warn(`${eligible.length - MAX_TARGETS} functions beyond the ${MAX_TARGETS}-target limit are not monitored`);
 const primaryName = opt('target-function') ?? targets.find((t) => t.optedIn)?.name ?? targets[0]?.name;
-if (!primaryName || !targets.some((t) => t.name === primaryName)) throw new Error('No monitorable Lambda function found');
+if (!primaryName || !targets.some((t) => t.name === primaryName)) throw new Error('No monitorable Lambda function found: re-run with --with-demo-workload to install the Credit Guard demo Lambda as the first target');
 const alias = opt('alias') ?? (primaryName === 'credit-guard-s02-pilot-rehearsal' ? 's02-pilot' : 'guard');
 const PRIV = resolve(alias === 's02-pilot' ? 'cdk.out/s02-private' : `cdk.out/private-${alias}`);
 mkdirSync(PRIV, { recursive: true });
@@ -110,6 +139,13 @@ log(`Account verified. Discovered ${all.length} Lambda functions; monitoring ${t
 for (const t of targets) {
   console.log(`    ${t.name.padEnd(48)} ${t.protectedTag ? 'PROTECTED (never acted on)' : t.optedIn ? 'OPT-IN (may be capped after approval)' : 'monitor + alert only'}${t.name === primaryName ? '  [primary]' : ''}`);
 }
+if (ec2Enabled) {
+  log(`Discovered ${ec2Instances.length} EC2 instances (all watched for forgotten/idle cost):`);
+  for (const i of ec2Instances) {
+    const optedIn = i.tagged || optInEc2.includes(i.id);
+    console.log(`    ${(i.name || '(no Name tag)').slice(0, 30).padEnd(32)} ${String(i.type).padEnd(12)} ${String(i.state).padEnd(9)} ${i.protectedTag ? 'PROTECTED (never acted on)' : i.managed ? 'ASG/Spot member (alert only)' : optedIn ? 'OPT-IN (may be stopped after approval)' : 'monitor + alert only'}`);
+  }
+}
 if (!apply) {
   console.log('\nPlan only. Re-run with --apply to deploy the disarmed Guard, learn baselines, invite the operator and write trusted config.');
   process.exit(0);
@@ -117,7 +153,11 @@ if (!apply) {
 if (!email) throw new Error('--operator-email is required with --apply');
 
 // 1. Opt-in tags (the only change setup makes to a workload, and only on request).
-for (const t of targets.filter((x) => x.optedIn && !x.tagged)) {
+for (const id of optInEc2.filter((x) => !ec2Instances.find((i) => i.id === x)?.tagged)) {
+  aws(['ec2', 'create-tags', '--resources', id, '--tags', 'Key=credit-guard:opt-in,Value=true']);
+  log(`Tagged EC2 ${id} credit-guard:opt-in=true`);
+}
+for (const t of targets.filter((x) => x.optedIn && !x.tagged && !x.pending)) {
   aws(['lambda', 'tag-resource', '--resource', t.arn, '--tags', 'credit-guard:opt-in=true']);
   log(`Tagged ${t.name} credit-guard:opt-in=true`);
 }
@@ -129,7 +169,14 @@ node('scripts/deploy-s02.mjs', [
   '--account', account, '--alias', alias, '--target-function', primaryName, '--operator-email', email, '--apply',
   ...(actionable.length ? ['--actionable', actionable.join(',')] : []),
   ...(profile ? ['--profile', profile] : []), ...(flag('skip-build') ? ['--skip-build'] : []),
+  ...(ec2Enabled ? [] : ['--no-ec2']),
+  ...(opt('ec2-min-age-seconds') ? ['--ec2-min-age-seconds', opt('ec2-min-age-seconds')] : []),
+  ...(targets.some((t) => t.pending) ? ['--with-workload'] : []),
 ]);
+for (const t of targets.filter((x) => x.pending)) {
+  aws(['lambda', 'tag-resource', '--resource', t.arn, '--tags', 'credit-guard:opt-in=true']);
+  log(`Tagged demo workload ${t.name} credit-guard:opt-in=true`);
+}
 const outputs = JSON.parse(readFileSync(resolve(PRIV, 'response-outputs.json'), 'utf8'));
 
 // 3. Live facts per target.

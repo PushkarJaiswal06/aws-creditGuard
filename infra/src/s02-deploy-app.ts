@@ -26,6 +26,8 @@ export function buildS02DeployApp(overrides?: {
   readonly dashboardBaseUrl?: string;
   readonly investigationScheduleEnabled?: boolean;
   readonly enableManagedLogin?: boolean;
+  readonly enableEc2Response?: boolean;
+  readonly ec2MinRunningAgeSeconds?: number;
 }): App {
   const app = new App({ analyticsReporting: false });
   const accountAlias =
@@ -84,6 +86,11 @@ export function buildS02DeployApp(overrides?: {
     investigationScheduleEnabled,
     enableManagedLogin: overrides?.enableManagedLogin ??
       (process.env['CREDIT_GUARD_MANAGED_LOGIN_ENABLED'] === 'true'),
+    enableEc2Response: overrides?.enableEc2Response ??
+      (process.env['CREDIT_GUARD_EC2_RESPONSE_ENABLED'] === 'true'),
+    ...((overrides?.ec2MinRunningAgeSeconds ?? process.env['CREDIT_GUARD_EC2_MIN_RUNNING_AGE_SECONDS'])
+      ? { ec2MinRunningAgeSeconds: Number(overrides?.ec2MinRunningAgeSeconds ?? process.env['CREDIT_GUARD_EC2_MIN_RUNNING_AGE_SECONDS']) }
+      : {}),
   });
   return app;
 }

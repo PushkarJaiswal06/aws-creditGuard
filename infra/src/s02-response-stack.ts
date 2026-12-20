@@ -52,7 +52,57 @@ export interface CreditGuardS02ResponseStackProps extends StackProps {
   readonly dashboardBaseUrl?: string;
   readonly investigationScheduleEnabled?: boolean;
   readonly enableManagedLogin?: boolean;
+  /**
+   * EC2 forgotten-instance detection plus Stop/Start-with-undo (owner decision Dec 20).
+   * Stop/Start are allowed only on instances tagged credit-guard:opt-in=true and are
+   * denied on credit-guard:protected=true; every other mutating EC2 action stays denied.
+   */
+  readonly enableEc2Response?: boolean;
+  /** Optional idle-age threshold override for EC2 proposals (seconds, >= 900). */
+  readonly ec2MinRunningAgeSeconds?: number;
 }
+
+/** Mutating EC2 actions the executor can never call, even with EC2 response enabled. */
+export const EXECUTOR_DENIED_EC2_ACTIONS = [
+  'ec2:TerminateInstances',
+  'ec2:RunInstances',
+  'ec2:RebootInstances',
+  'ec2:Modify*',
+  'ec2:Delete*',
+  'ec2:Create*',
+  'ec2:Attach*',
+  'ec2:Detach*',
+  'ec2:Associate*',
+  'ec2:Disassociate*',
+  'ec2:Authorize*',
+  'ec2:Revoke*',
+  'ec2:Replace*',
+  'ec2:Allocate*',
+  'ec2:Release*',
+  'ec2:Request*',
+  'ec2:Purchase*',
+  'ec2:Import*',
+  'ec2:Export*',
+  'ec2:Enable*',
+  'ec2:Disable*',
+  'ec2:Register*',
+  'ec2:Deregister*',
+  'ec2:Reset*',
+  'ec2:Copy*',
+  'ec2:Cancel*',
+  'ec2:Accept*',
+  'ec2:Send*',
+  'ec2:Monitor*',
+  'ec2:Unmonitor*',
+  'ec2:GetPasswordData',
+  'ec2:GetConsole*',
+] as const;
+
+export const EC2_READ_ONLY_DISCOVERY_ACTIONS = [
+  'ec2:DescribeInstances',
+  'ec2:DescribeInstanceAttribute',
+  'ec2:DescribeVolumes',
+] as const;
 
 export const READ_ONLY_INVESTIGATOR_ACTIONS = [
   'lambda:GetFunctionConfiguration',
@@ -580,14 +630,98 @@ export class CreditGuardS02ResponseStack extends Stack {
         conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['CALLBACK#*'] } },
       }),
     );
+    const ec2Enabled = props.enableEc2Response === true;
     this.executorRole.addToPolicy(
       new iam.PolicyStatement({
         sid: 'DenyDestructiveOrIamEscalation',
         effect: iam.Effect.DENY,
-        actions: ['lambda:DeleteFunction', 'ec2:*', 'iam:*', 'rds:DeleteDBInstance'],
+        actions: ec2Enabled
+          ? ['lambda:DeleteFunction', ...EXECUTOR_DENIED_EC2_ACTIONS, 'iam:*', 'rds:DeleteDBInstance']
+          : ['lambda:DeleteFunction', 'ec2:*', 'iam:*', 'rds:DeleteDBInstance'],
         resources: ['*'],
       }),
     );
+    const instanceArnPattern = `arn:aws:ec2:${region}:${props.expectedAwsAccountId}:instance/*`;
+    if (ec2Enabled) {
+      this.executorRole.addToPolicy(
+        new iam.PolicyStatement({
+          sid: 'StopStartOnlyOptedInInstances',
+          effect: iam.Effect.ALLOW,
+          actions: ['ec2:StopInstances', 'ec2:StartInstances'],
+          resources: [instanceArnPattern],
+          conditions: {
+            StringEquals: {
+              'aws:ResourceTag/credit-guard:opt-in': 'true',
+              'aws:RequestedRegion': region,
+            },
+          },
+        }),
+      );
+      this.executorRole.addToPolicy(
+        new iam.PolicyStatement({
+          sid: 'DenyStopStartOnProtectedInstances',
+          effect: iam.Effect.DENY,
+          actions: ['ec2:StopInstances', 'ec2:StartInstances'],
+          resources: ['*'],
+          conditions: {
+            StringEqualsIgnoreCase: { 'aws:ResourceTag/credit-guard:protected': 'true' },
+          },
+        }),
+      );
+      this.executorRole.addToPolicy(
+        new iam.PolicyStatement({
+          sid: 'ExecutorEc2ReadBack',
+          effect: iam.Effect.ALLOW,
+          actions: [...EC2_READ_ONLY_DISCOVERY_ACTIONS],
+          resources: ['*'],
+          conditions: { StringEquals: { 'aws:RequestedRegion': region } },
+        }),
+      );
+      this.executorRole.addToPolicy(
+        new iam.PolicyStatement({
+          sid: 'ExecutorEc2CaseMemory',
+          effect: iam.Effect.ALLOW,
+          actions: ['dynamodb:GetItem', 'dynamodb:Query', 'dynamodb:PutItem', 'dynamodb:ConditionCheckItem'],
+          resources: [this.responseTable.tableArn],
+          conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['EC2#*'] } },
+        }),
+      );
+      this.investigatorRole.addToPolicy(
+        new iam.PolicyStatement({
+          sid: 'InvestigatorEc2ReadOnlyDiscovery',
+          effect: iam.Effect.ALLOW,
+          actions: [...EC2_READ_ONLY_DISCOVERY_ACTIONS],
+          resources: ['*'],
+          conditions: { StringEquals: { 'aws:RequestedRegion': region } },
+        }),
+      );
+      this.investigatorRole.addToPolicy(
+        new iam.PolicyStatement({
+          sid: 'InvestigatorLivePriceListRead',
+          effect: iam.Effect.ALLOW,
+          actions: ['pricing:GetProducts'],
+          resources: ['*'],
+        }),
+      );
+      this.investigatorRole.addToPolicy(
+        new iam.PolicyStatement({
+          sid: 'InvestigatorEc2CaseMemory',
+          effect: iam.Effect.ALLOW,
+          actions: ['dynamodb:GetItem', 'dynamodb:Query', 'dynamodb:PutItem', 'dynamodb:ConditionCheckItem'],
+          resources: [this.responseTable.tableArn],
+          conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['EC2#*'] } },
+        }),
+      );
+      this.approvalCallbackRole.addToPolicy(
+        new iam.PolicyStatement({
+          sid: 'ApprovalEc2CaseMemory',
+          effect: iam.Effect.ALLOW,
+          actions: ['dynamodb:PutItem'],
+          resources: [this.responseTable.tableArn],
+          conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['EC2#*'] } },
+        }),
+      );
+    }
     this.executorRole.addToPolicy(
       new iam.PolicyStatement({
         sid: 'DenyMutatingGuardOwnFunctions',
@@ -815,11 +949,16 @@ export class CreditGuardS02ResponseStack extends Stack {
       this.approvalCallbackRole,
       'Validates consumed single-use approval and target lock preconditions.',
     );
+    const ec2ExecutorEnv: Record<string, string> = ec2Enabled
+      ? { CREDIT_GUARD_EC2_ENABLED: 'true', CREDIT_GUARD_EC2_ARMED: 'false' }
+      : {};
     this.executeCapFunction = makeWorkerFn(
       'ExecuteCapWorker',
       'executeCapHandler',
       this.executorRole,
       'Policy-checked Cedar & scoped Lambda concurrency cap executor (mutations disabled by default).',
+      ec2Enabled ? 180 : 15,
+      ec2ExecutorEnv,
     );
     this.recoverAmbiguousFunction = makeWorkerFn(
       'RecoverAmbiguousWorker',
@@ -842,7 +981,42 @@ export class CreditGuardS02ResponseStack extends Stack {
       'executeUndoHandler',
       this.executorRole,
       'Policy-checked explicit undo restoring exact absent/zero/positive Lambda concurrency.',
+      ec2Enabled ? 180 : 15,
+      ec2ExecutorEnv,
     );
+    if (ec2Enabled) {
+      this.approvalEndpointFunction.addEnvironment('CREDIT_GUARD_EC2_ENABLED', 'true');
+      this.approvalEndpointFunction.addEnvironment('CREDIT_GUARD_EC2_STOP_FUNCTION', this.executeCapFunction.functionName);
+      this.approvalEndpointFunction.addEnvironment('CREDIT_GUARD_EC2_START_FUNCTION', this.executeUndoFunction.functionName);
+      this.approvalCallbackRole.addToPolicy(
+        new iam.PolicyStatement({
+          sid: 'ApprovalDispatchEc2ExecutorOnly',
+          effect: iam.Effect.ALLOW,
+          actions: ['lambda:InvokeFunction'],
+          resources: [this.executeCapFunction.functionArn, this.executeUndoFunction.functionArn],
+        }),
+      );
+      this.scheduledInvestigatorFunction.addEnvironment('CREDIT_GUARD_EC2_ENABLED', 'true');
+      if (props.ec2MinRunningAgeSeconds !== undefined) {
+        if (!Number.isInteger(props.ec2MinRunningAgeSeconds) || props.ec2MinRunningAgeSeconds < 900) {
+          throw new Error('ec2MinRunningAgeSeconds must be an integer of at least 900');
+        }
+        this.scheduledInvestigatorFunction.addEnvironment(
+          'CREDIT_GUARD_EC2_MIN_RUNNING_AGE_SECONDS',
+          String(props.ec2MinRunningAgeSeconds),
+        );
+      }
+      // Seconds-level discovery of newly running instances (read-only single-instance sweep).
+      new events.Rule(this, 'Ec2StateChangeRule', {
+        ruleName: `credit-guard-ec2-state-${accountAlias}`,
+        description: 'EC2 instance entered running: record it in the Credit Guard inventory within seconds.',
+        eventPattern: {
+          source: ['aws.ec2'],
+          detailType: ['EC2 Instance State-change Notification'],
+          detail: { state: ['running'] },
+        },
+      }).addTarget(new targets.LambdaFunction(this.scheduledInvestigatorFunction));
+    }
 
     const stateMachineLogs = new logs.LogGroup(this, 'S02WorkflowLogGroup', {
       logGroupName: `/aws/vendedlogs/states/credit-guard-s02-${accountAlias}`,
@@ -935,6 +1109,7 @@ export function synthCreditGuardS02ResponseTemplate(params: {
   readonly region: string;
   readonly targetFunctionName?: string;
   readonly stackName?: string;
+  readonly enableEc2Response?: boolean;
 }): Record<string, unknown> {
   const app = new App({ analyticsReporting: false });
   const stackName = params.stackName ?? 'CreditGuardS02ResponseStack';
@@ -943,6 +1118,7 @@ export function synthCreditGuardS02ResponseTemplate(params: {
     expectedAwsAccountId: params.expectedAwsAccountId,
     region: params.region,
     targetFunctionName: params.targetFunctionName,
+    ...(params.enableEc2Response ? { enableEc2Response: true } : {}),
   });
   const assembly = app.synth();
   const artifact = assembly.getStackByName(stackName);

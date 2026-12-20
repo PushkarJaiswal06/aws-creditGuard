@@ -9,6 +9,7 @@ import {
   createAwsSdkCognitoAdminUserMfaClient,
   createAwsSdkDynamoDbResponseStore,
   extractCognitoUserPoolIdFromIssuer,
+  isEc2Store,
 } from '@credit-guard/response';
 import { createInitialDashboardState } from './dashboard-model.js';
 import { createDurableDashboardStateProvider } from './durable-state-provider.js';
@@ -100,8 +101,43 @@ export function buildLiveDashboardServerFromEnv(env: NodeJS.ProcessEnv = process
       }
     : undefined;
 
+  const maskInstance = (id: string) => (id.length > 10 ? `${id.slice(0, 6)}…${id.slice(-4)}` : id);
+  const ec2Provider = isEc2Store(store)
+    ? async () => {
+        const [views, cases] = await Promise.all([
+          store.listEc2InventoryViews(accountAlias, region),
+          store.listEc2Cases(accountAlias, region),
+        ]);
+        return {
+          views: views.map(({ instanceId, ...rest }) => ({ ...rest, instanceRef: maskInstance(instanceId) })),
+          cases: cases
+            .slice(-20)
+            .reverse()
+            .map(({ instanceId, assessment, ...rest }) => ({
+              ...rest,
+              instanceRef: maskInstance(instanceId),
+              explanation: assessment.explanation,
+              evidence: assessment.evidence.map((e) => ({ evidenceId: e.evidenceId, kind: e.kind, summary: e.summary })),
+              runningHourlyUsd: assessment.inventoryItem.totalHourlyRunningUsd.displayUsd,
+              residualHourlyUsd: assessment.inventoryItem.residualHourlyStoppedUsd.displayUsd,
+              proposal: assessment.proposal
+                ? {
+                    proposalDigest: assessment.proposal.proposalDigest,
+                    expiresAtUtc: assessment.proposal.expiresAtUtc,
+                    horizonHours: assessment.proposal.expectedEffects.horizonHours,
+                    estimatedAvoidableUsd: assessment.proposal.expectedEffects.estimatedAvoidableCostUsd.displayUsd,
+                    residualChargesNote: assessment.proposal.expectedEffects.residualChargesNote,
+                    undoLimitsNote: assessment.proposal.expectedEffects.undoLimitsNote,
+                  }
+                : null,
+            })),
+        };
+      }
+    : undefined;
+
   return createDashboardHttpServer({
     ...(guardCostProvider ? { guardCostProvider } : {}),
+    ...(ec2Provider ? { ec2Provider } : {}),
     intentGuardrailHandler: ({ claims, change }) =>
       writeConservativeIntentChange({
         store,
