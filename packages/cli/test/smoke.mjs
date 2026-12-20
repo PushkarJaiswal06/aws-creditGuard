@@ -35,7 +35,14 @@ test('installed CLI works outside a checkout with no build tool or AWS connectio
   const template = JSON.parse(readFileSync(join(privateDir,'response-template.json')));
   assert.match(JSON.stringify(template), /mock.lambda-url.us-east-1.on.aws/);
   const workers = Object.values(template.Resources).filter(r=>r.Type==='AWS::Lambda::Function');
-  assert.equal(workers.length,9);
+  const handlers = ['initCallback','approvalEndpoint','retryOutboxDelivery','scheduledInvestigator',
+    'consumeAndLock','executeCap','recoverAmbiguous','verifyFollowUp','executeUndo'];
+  // The console routes writes via the authenticated approval endpoint.
+  const approval = workers.find(w=>w.Properties.Handler==='index.approvalEndpointHandler');
+  if (approval.Properties.Environment.Variables.CREDIT_GUARD_OPERATOR_WRITE_FUNCTION) {
+    handlers.push('operatorWrite');
+  }
+  assert.deepEqual(workers.map(w=>w.Properties.Handler).sort(), handlers.map(h=>'index.'+h+'Handler').sort());
   for (const w of workers) assert.equal(w.Properties.Environment.Variables.CREDIT_GUARD_MUTATIONS_ENABLED, 'false');
   assert.ok(existsSync(join(privateDir,'bootstrap.json')));
   assert.match(call('status'), /ENABLED/);

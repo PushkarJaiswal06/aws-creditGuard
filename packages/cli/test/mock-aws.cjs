@@ -50,6 +50,7 @@ function fixture(args) {
     case 'cloudformation update-stack':
     case 'cloudformation wait': return {};
     case 'cloudformation describe-stack-resources': return {StackResources:[{ResourceType:'AWS::ApiGatewayV2::Api',PhysicalResourceId:'api'}]};
+    case 'cloudformation list-stack-resources': return {StackResourceSummaries:[{ResourceType:'AWS::Lambda::Function',PhysicalResourceId:'mock-investigator'}]};
     case 's3api head-bucket': if (!fs.existsSync(path.join(home,'bucket'))) fail('404'); return {};
     case 's3api create-bucket': fs.writeFileSync(path.join(home,'bucket'),'test'); return {};
     case 's3api put-object': if (!fs.existsSync(val('--body'))) fail('Missing artifact'); return {};
