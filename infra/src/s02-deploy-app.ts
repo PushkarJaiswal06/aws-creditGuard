@@ -20,6 +20,7 @@ export function buildS02DeployApp(overrides?: {
   readonly expectedAwsAccountId?: string;
   readonly region?: string;
   readonly targetFunctionName?: string;
+  readonly actionableFunctionNames?: readonly string[];
   readonly bedrockModelId?: string;
   readonly operatorEmail?: string;
   readonly dashboardBaseUrl?: string;
@@ -71,6 +72,12 @@ export function buildS02DeployApp(overrides?: {
     expectedAwsAccountId,
     region,
     targetFunctionName,
+    actionableFunctionNames:
+      overrides?.actionableFunctionNames ??
+      (process.env['CREDIT_GUARD_ACTIONABLE_FUNCTION_NAMES'] ?? '')
+        .split(',')
+        .map((n) => n.trim())
+        .filter(Boolean),
     ...(bedrockModelId ? { bedrockModelId } : {}),
     ...(operatorEmail ? { operatorEmail } : {}),
     ...(dashboardBaseUrl ? { dashboardBaseUrl } : {}),

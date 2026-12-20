@@ -10,7 +10,11 @@ const targetName = process.env.CREDIT_GUARD_TARGET_FUNCTION_NAME ?? 'credit-guar
 if (!/^[a-z0-9-]{3,32}$/.test(alias) || !/^[A-Za-z0-9-_]{1,64}$/.test(targetName)) {
   throw new Error('Expected a lowercase alias and a valid Lambda function name');
 }
-const expectedTargetArn = `arn:aws:lambda:us-east-1:${account}:function:${targetName}`;
+const actionable = [...new Set([targetName, ...(process.env.CREDIT_GUARD_ACTIONABLE_FUNCTION_NAMES ?? '').split(',').map((n) => n.trim()).filter(Boolean)])];
+if (actionable.some((n) => !/^[A-Za-z0-9-_]{1,64}$/.test(n) || /^CreditGuardS02/i.test(n))) {
+  throw new Error('Actionable functions must be exact names outside the Guard');
+}
+const expectedTargetArn = actionable.map((n) => `arn:aws:lambda:us-east-1:${account}:function:${n}`).join(',');
 if (!/^\d{12}$/.test(account ?? '') || !/^workers-[a-f0-9]{64}\.zip$/.test(key ?? '')) {
   throw new Error('Expected scoped account and content-addressed Lambda asset');
 }

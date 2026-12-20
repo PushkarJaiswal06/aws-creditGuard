@@ -6,10 +6,10 @@ import {
   canonicalJson, AwsRegionSchema, parseWithBoundary, ApprovalOutboxRecordSchema, AuthenticatedActorSchema,
   DurableApprovalRecordSchema, DurableAuditEntrySchema, DurableUndoApprovalRecordSchema,
   FollowUpQueueSampleSchema, FollowUpTelemetrySampleSchema,
-  IncidentRevisionRecordSchema, IncidentWakeLeaseSchema, InvestigationResultRecordSchema, OperationRecordSchema, PrivateCallbackRecordSchema, ResponseControlStateSchema, StandingPolicySchema,
+  FleetRegistrySchema, IncidentRevisionRecordSchema, IncidentWakeLeaseSchema, InvestigationResultRecordSchema, OperationRecordSchema, PrivateCallbackRecordSchema, ResponseControlStateSchema, StandingPolicySchema,
   StepFunctionsExecutionSnapshotSchema, TargetLockRecordSchema, parseFunding, parsePriceCatalog, parseWorkloadIntent, SCHEMA_VERSION_V1,
   type ApprovalOutboxRecord, type DurableApprovalRecord, type DurableAuditEntry, type DurableUndoApprovalRecord,
-  type FollowUpQueueSample, type FollowUpTelemetrySample, type Funding, type IncidentRevisionRecord, type IncidentWakeLease, type InvestigationResultRecord, type OperationRecord, type PriceCatalog,
+  type FleetRegistry, type FollowUpQueueSample, type FollowUpTelemetrySample, type Funding, type IncidentRevisionRecord, type IncidentWakeLease, type InvestigationResultRecord, type OperationRecord, type PriceCatalog,
   type PrivateCallbackRecord, type ResponseControlState, type AuthenticatedActor, type StandingPolicy,
   type StepFunctionsExecutionSnapshot, type TargetLockRecord, type WorkloadIntent,
 } from '@credit-guard/contracts';
@@ -24,6 +24,7 @@ const wireKey = (k: Key): Record<string, AttributeValue> => ({ pk: { S: k.pk }, 
 const target = (state: { accountAlias: string; region: string; resourceId: string }) => buildTargetKey({ ...state, service: 'aws-lambda' });
 const controlKey = (scope: string) => key('CONTROL#' + scope);
 const intentKey = (scope: string) => key('INTENT#' + scope);
+const fleetKey = (accountAlias: string, region: string) => key(`FLEET#${accountAlias}::${region}`);
 const actorKey = (id: string) => key('ACTOR#' + id);
 const policyKey = (id: string) => key('POLICY#' + id);
 const operationKey = (id: string) => key('OP#' + id);
@@ -135,6 +136,13 @@ export class AwsDynamoDbResponseStore implements DynamoDbResponseStore {
   }
   getTrustedWorkloadIntent(accountAlias: string, region: string, resourceId: string) {
     return this.read(intentKey(target({ accountAlias, region, resourceId })), { parse: parseWorkloadIntent });
+  }
+  async putTrustedFleetRegistry(registry: FleetRegistry) {
+    const parsed = FleetRegistrySchema.parse(registry);
+    await this.overwrite(fleetKey(parsed.accountAlias, parsed.region), parsed);
+  }
+  getTrustedFleetRegistry(accountAlias: string, region: string) {
+    return this.read(fleetKey(accountAlias, region), FleetRegistrySchema);
   }
   async putTrustedStandingPolicy(policy: StandingPolicy) {
     const parsed = StandingPolicySchema.parse(policy);

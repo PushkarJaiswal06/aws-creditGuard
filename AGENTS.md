@@ -26,6 +26,10 @@ Build the full product goal across Free and Paid accounts. Maintain a deployable
 - Keep secrets, real account identifiers, raw logs, and sensitive attachments out of tracked files and public evidence. Capture only what the scenario needs.
 - Maintain a cost and test log for AWS runs. Treat the documented event window, AWS access, and human authorization for mutating resources as real dependencies.
 
+## Owner decision (Dec 20)
+
+The owner unfroze scope on Dec 20 for production readiness: multi-resource discovery, EC2 forgotten-instance detection with Stop/Start and undo, and installs on other accounts. Live mutations are pre-authorized only on resources that Credit Guard created or that carry `credit-guard:opt-in=true`; never on `credit-guard:protected=true` resources or the Guard's own infrastructure. Arming stays time-boxed (at most 60 minutes) and every write still needs a per-proposal MFA approval unless a standing policy was explicitly accepted. The rules below remain in force except where this paragraph widens them.
+
 ## Frozen Scope & Live Mutation Rules (Dec 18–20)
 
 - Scope is frozen to S02 live proof (Pause with Undo / SQS disable), live `CALLBACK#*` deny proof, SNS email notifications, evidence/claims ledger, clean-checkout README, hosted `GET /` (after live S02), and demo video. No new adapters for NAT, RDS, Logs, API Gateway, Cost Explorer, or EC2 creator attribution; label S03 as fixture-based.

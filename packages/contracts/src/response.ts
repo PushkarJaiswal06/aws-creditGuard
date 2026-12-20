@@ -267,6 +267,44 @@ export const CedarDecisionSchema = z
 
 export type CedarDecision = z.infer<typeof CedarDecisionSchema>;
 
+/**
+ * Trusted list of Lambda functions the scheduled investigator sweeps each run.
+ * Written by setup from live discovery; each target still needs its own
+ * trusted intent and control record, and only opted-in targets may be acted on.
+ */
+export const FleetRegistrySchema = z
+  .object({
+    schemaVersion: SchemaVersionV1Schema,
+    accountAlias: AccountAliasSchema,
+    region: AwsRegionSchema,
+    targets: z
+      .array(
+        z
+          .object({
+            resourceId: z.string().regex(/^lambda:[A-Za-z0-9-_]{1,64}$/),
+            functionName: z.string().regex(/^[A-Za-z0-9-_]{1,64}$/),
+          })
+          .strict(),
+      )
+      .max(50),
+    updatedAtUtc: UtcTimestampSchema,
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    const seen = new Set<string>();
+    for (const [i, t] of value.targets.entries()) {
+      if (t.resourceId !== `lambda:${t.functionName}`) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['targets', i], message: 'resourceId must match functionName' });
+      }
+      if (seen.has(t.resourceId)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['targets', i], message: 'Duplicate target' });
+      }
+      seen.add(t.resourceId);
+    }
+  });
+
+export type FleetRegistry = z.infer<typeof FleetRegistrySchema>;
+
 export const ResponseControlStateSchema = z
   .object({
     schemaVersion: SchemaVersionV1Schema,

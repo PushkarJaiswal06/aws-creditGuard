@@ -79,6 +79,13 @@ function parseBootstrapConfigDocument(raw: unknown): BootstrapConfigDocument {
     );
   }
 
+  const fleetTargets = Array.isArray(obj['fleetTargets'])
+    ? obj['fleetTargets'].map((t: unknown) => {
+        const r = (t ?? {}) as Record<string, unknown>;
+        return { intent: parseWorkloadIntent(r['intent']), controlState: parseResponseControlState(r['controlState']) };
+      })
+    : undefined;
+
   return {
     tableName,
     region,
@@ -88,6 +95,7 @@ function parseBootstrapConfigDocument(raw: unknown): BootstrapConfigDocument {
     priceCatalog,
     funding,
     ...(actors ? { actors } : {}),
+    ...(fleetTargets ? { fleetTargets } : {}),
   };
 }
 
@@ -109,6 +117,7 @@ export async function runBootstrapCli(options: BootstrapCliOptions): Promise<Boo
       priceCatalog: doc.priceCatalog,
       funding: doc.funding,
       actors: doc.actors,
+      fleetTargets: doc.fleetTargets,
     });
     return {
       mode: 'dry-run',
@@ -159,6 +168,7 @@ export async function runBootstrapCli(options: BootstrapCliOptions): Promise<Boo
     priceCatalog: doc.priceCatalog,
     funding: doc.funding,
     actors: doc.actors,
+    fleetTargets: doc.fleetTargets,
   });
   const readiness = await evaluateLiveReadiness({
     store,

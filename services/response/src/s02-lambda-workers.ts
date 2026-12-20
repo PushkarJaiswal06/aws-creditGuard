@@ -92,7 +92,7 @@ export type CallbackDeliveryStatus =
 export const MAX_MUTATION_ARMING_WINDOW_MS = 60 * 60 * 1000;
 
 /**
- * Enforces the strict single-ARN, max-60-minute mutation arming boundary.
+ * Enforces the exact-ARN allow-list, max-60-minute mutation arming boundary.
  * Fails closed whenever any required field is absent, malformed, mismatched,
  * future-issued, longer than 60 minutes, or expired at execution/undo time.
  */
@@ -106,7 +106,9 @@ export function isMutationArmingWindowValid(params: {
   if (!params.allowedMutationArn || !params.mutationsArmedAtUtc || !params.mutationsArmedUntilUtc) {
     return false;
   }
-  if (params.allowedMutationArn !== params.targetArn) {
+  // Comma-separated allow-list of exact, opted-in target ARNs (no wildcards).
+  const allowed = params.allowedMutationArn.split(',').map((a) => a.trim()).filter(Boolean);
+  if (allowed.some((a) => a.includes('*')) || !allowed.includes(params.targetArn)) {
     return false;
   }
   const armedAtParsed = UtcTimestampSchema.safeParse(params.mutationsArmedAtUtc);
@@ -996,7 +998,19 @@ export interface S02WorkerHandlers {
     readonly settleDelaySeconds?: number;
     readonly forecastHours?: number;
     readonly dryRun?: boolean;
-  }): Promise<ScheduledScopedInvestigationResult>;
+  }): Promise<ScheduledScopedInvestigationResult & { readonly fleet?: readonly FleetTargetOutcome[] }>;
+}
+
+/** At most this many Lambda targets are swept per scheduled run (bounded cost and duration). */
+export const MAX_FLEET_TARGETS_PER_SWEEP = 20;
+
+export interface FleetTargetOutcome {
+  readonly resourceId: string;
+  readonly status: string;
+  readonly incidentId: string | null;
+  readonly proposalId: string | null;
+  readonly deduped: boolean;
+  readonly error: string | null;
 }
 
 /**
@@ -1746,9 +1760,23 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
         startUtc: nowUtc,
         endUtc: new Date(nowMs + forecastMs).toISOString(),
       };
-      const resourceId = event?.resourceId ?? deps.investigatorConfig?.defaultResourceId;
-      const functionName = event?.functionName ?? deps.investigatorConfig?.defaultFunctionName;
-      if (!resourceId || !functionName) {
+      const primaryResourceId = event?.resourceId ?? deps.investigatorConfig?.defaultResourceId;
+      const primaryFunctionName = event?.functionName ?? deps.investigatorConfig?.defaultFunctionName;
+      // Fleet mode: a scheduled sweep (no explicit target) also covers every
+      // target in the trusted fleet registry written by setup.
+      const fleet =
+        !event?.resourceId && deps.store.getTrustedFleetRegistry
+          ? await deps.store.getTrustedFleetRegistry(deps.accountAlias, deps.region)
+          : null;
+      const targets: { resourceId: string; functionName: string }[] = [];
+      if (primaryResourceId && primaryFunctionName) {
+        targets.push({ resourceId: primaryResourceId, functionName: primaryFunctionName });
+      }
+      for (const t of fleet?.targets ?? []) {
+        if (targets.length >= MAX_FLEET_TARGETS_PER_SWEEP) break;
+        if (!targets.some((x) => x.resourceId === t.resourceId)) targets.push(t);
+      }
+      if (targets.length === 0) {
         throw new ContractValidationError(
           'INVALID_CONTRACT',
           'MissingScheduledTargetConfig',
@@ -1756,6 +1784,8 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
           [{ path: 'resourceId', message: 'Target configuration required' }],
         );
       }
+      const telemetry = deps.telemetryClients;
+      const runTarget = async (resourceId: string, functionName: string) => {
       const trustedControls = await deps.store.getTrustedControlState(
         deps.accountAlias,
         deps.region,
@@ -1767,15 +1797,15 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
         : true;
       return runScheduledScopedInvestigation({
         store: deps.store,
-        metricsClient: deps.telemetryClients.metricsClient,
-        lambdaConfigClient: deps.telemetryClients.lambdaConfigClient,
+        metricsClient: telemetry.metricsClient,
+        lambdaConfigClient: telemetry.lambdaConfigClient,
         accountAlias: deps.accountAlias,
         expectedAwsAccountId: deps.expectedAwsAccountId,
         region: deps.region,
         resourceId,
         functionName,
         funding: event?.funding,
-        priceCatalog: event?.priceCatalog ?? deps.telemetryClients.priceCatalog,
+        priceCatalog: event?.priceCatalog ?? telemetry.priceCatalog,
         priceVersion:
           event?.priceVersion ?? deps.investigatorConfig?.defaultPriceVersion ?? 'lambda-rates-v1.0.0',
         queryWindow,
@@ -1789,15 +1819,46 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
         executionStarter: deps.investigatorConfig?.executionStarter,
         stateMachineArn: deps.investigatorConfig?.stateMachineArn,
         notification: deps.investigatorConfig?.notification,
-        ...(deps.telemetryClients.sqsClient && deps.telemetryClients.queueUrlResolver
+        ...(telemetry.sqsClient && telemetry.queueUrlResolver
           ? {
               queueTelemetry: {
-                sqsClient: deps.telemetryClients.sqsClient,
-                queueUrlResolver: deps.telemetryClients.queueUrlResolver,
+                sqsClient: telemetry.sqsClient,
+                queueUrlResolver: telemetry.queueUrlResolver,
               },
             }
           : {}),
       });
+      };
+
+      const outcomes: FleetTargetOutcome[] = [];
+      let primary: ScheduledScopedInvestigationResult | null = null;
+      let primaryError: unknown = null;
+      for (const [index, t] of targets.entries()) {
+        try {
+          const result = await runTarget(t.resourceId, t.functionName);
+          if (index === 0) primary = result;
+          outcomes.push({
+            resourceId: t.resourceId,
+            status: result.revision.status,
+            incidentId: result.revision.incidentId,
+            proposalId: result.revision.proposal?.proposalId ?? null,
+            deduped: result.deduped,
+            error: null,
+          });
+        } catch (err) {
+          if (index === 0) primaryError = err;
+          outcomes.push({
+            resourceId: t.resourceId,
+            status: 'error',
+            incidentId: null,
+            proposalId: null,
+            deduped: false,
+            error: (err instanceof Error ? err.message : String(err)).slice(0, 240),
+          });
+        }
+      }
+      if (!primary) throw primaryError;
+      return fleet ? { ...primary, fleet: outcomes } : primary;
     },
   };
 }

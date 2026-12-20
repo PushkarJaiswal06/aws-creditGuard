@@ -38,6 +38,11 @@ export interface CreditGuardS02ResponseStackProps extends StackProps {
   readonly expectedAwsAccountId: string;
   readonly region: string;
   readonly targetFunctionName?: string;
+  /**
+   * Opted-in Lambda functions the executor may cap (exact names, no wildcards).
+   * Defaults to the single target. Guard functions are always denied.
+   */
+  readonly actionableFunctionNames?: readonly string[];
   readonly jwtIssuer?: string;
   readonly jwtAudience?: string | readonly string[];
   readonly retryScheduleMinutes?: number;
@@ -115,6 +120,21 @@ export class CreditGuardS02ResponseStack extends Stack {
       NonEmptyIdSchema,
       props.targetFunctionName ?? 'winter-fest-rehearsal-clip-processor',
     );
+    const actionableFunctionNames = [...new Set([targetFunctionName, ...(props.actionableFunctionNames ?? [])])];
+    for (const name of actionableFunctionNames) {
+      if (!/^[A-Za-z0-9-_]{1,64}$/.test(name) || /^CreditGuardS02/i.test(name)) {
+        throw new ContractValidationError(
+          'INVALID_CONTRACT',
+          'CreditGuardS02ResponseStackProps',
+          'actionableFunctionNames must be exact Lambda names outside the Guard',
+          [{ path: 'actionableFunctionNames', message: `Rejected ${name}` }],
+        );
+      }
+    }
+    if (actionableFunctionNames.length > 20) {
+      throw new ContractValidationError('INVALID_CONTRACT', 'CreditGuardS02ResponseStackProps',
+        'At most 20 actionable functions', [{ path: 'actionableFunctionNames', message: 'Too many' }]);
+    }
 
     super(scope, id, {
       ...props,
@@ -175,6 +195,7 @@ export class CreditGuardS02ResponseStack extends Stack {
             'dynamodb:LeadingKeys': [
               'CONTROL#*',
               'INTENT#*',
+              'FLEET#*',
               'FUNDING#*',
               'POLICY#*',
               'INCIDENT#*',
@@ -277,7 +298,7 @@ export class CreditGuardS02ResponseStack extends Stack {
         resources: [this.responseTable.tableArn],
         conditions: {
           'ForAllValues:StringLike': {
-            'dynamodb:LeadingKeys': ['CONTROL#*', 'INTENT#*', 'ACTOR#*', 'POLICY#*', 'PRICE#*', 'FUNDING#*', 'INCIDENT#*'],
+            'dynamodb:LeadingKeys': ['CONTROL#*', 'INTENT#*', 'FLEET#*', 'ACTOR#*', 'POLICY#*', 'PRICE#*', 'FUNDING#*', 'INCIDENT#*'],
           },
         },
       }),
@@ -384,6 +405,9 @@ export class CreditGuardS02ResponseStack extends Stack {
         'Read-only Step Functions worker role for ambiguous-write read-back recovery and backlog verification.',
     });
     const scopedLambdaResourceArn = `arn:aws:lambda:${region}:${props.expectedAwsAccountId}:function:${targetFunctionName}`;
+    const actionableLambdaArns = actionableFunctionNames.map(
+      (name) => `arn:aws:lambda:${region}:${props.expectedAwsAccountId}:function:${name}`,
+    );
     this.readOnlyWorkerRole.addToPolicy(
       new iam.PolicyStatement({
         sid: 'ReadTargetLambdaStateAndTelemetry',
@@ -463,7 +487,7 @@ export class CreditGuardS02ResponseStack extends Stack {
         sid: 'ScopedLambdaConcurrencyWriteAndVerify',
         effect: iam.Effect.ALLOW,
         actions: [...SCOPED_EXECUTOR_LAMBDA_WRITE_ACTIONS],
-        resources: [scopedLambdaResourceArn],
+        resources: actionableLambdaArns,
         conditions: {
           StringEquals: {
             'aws:RequestedRegion': region,
@@ -564,6 +588,14 @@ export class CreditGuardS02ResponseStack extends Stack {
         resources: ['*'],
       }),
     );
+    this.executorRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'DenyMutatingGuardOwnFunctions',
+        effect: iam.Effect.DENY,
+        actions: ['lambda:PutFunctionConcurrency', 'lambda:DeleteFunctionConcurrency'],
+        resources: [`arn:aws:lambda:${region}:${props.expectedAwsAccountId}:function:CreditGuardS02*`],
+      }),
+    );
 
     const workerCode = lambda.Code.fromAsset(resolveS02WorkersAssetDir());
     const baseWorkerEnv = {
@@ -572,7 +604,7 @@ export class CreditGuardS02ResponseStack extends Stack {
       CREDIT_GUARD_REGION: region,
       CREDIT_GUARD_RESPONSE_TABLE: this.responseTable.tableName,
       CREDIT_GUARD_MUTATIONS_ENABLED: 'false',
-      CREDIT_GUARD_ALLOWED_MUTATION_ARN: scopedLambdaResourceArn,
+      CREDIT_GUARD_ALLOWED_MUTATION_ARN: actionableLambdaArns.join(','),
       CREDIT_GUARD_MUTATIONS_ARMED_AT_UTC: '1970-01-01T00:00:00Z',
       CREDIT_GUARD_MUTATIONS_ARMED_UNTIL_UTC: '1970-01-01T00:00:00Z',
     };
@@ -755,7 +787,7 @@ export class CreditGuardS02ResponseStack extends Stack {
       'scheduledInvestigatorHandler',
       this.investigatorRole,
       'Scheduled scoped CloudWatch collector, durable incident revision writer, and Strands Bedrock investigator with deterministic fallback.',
-      90,
+      300,
       {
         CREDIT_GUARD_BEDROCK_ENABLED: props.bedrockModelId ? 'true' : 'false',
         CREDIT_GUARD_TARGET_RESOURCE_ID: `lambda:${targetFunctionName}`,

@@ -1,6 +1,8 @@
 import {
   AuthenticatedActorSchema,
   ContractValidationError,
+  FleetRegistrySchema,
+  SCHEMA_VERSION_V1,
   canonicalJson,
   parseFunding,
   parsePriceCatalog,
@@ -21,6 +23,16 @@ export interface LiveConfigurationBootstrapInput {
   readonly priceCatalog: PriceCatalog;
   readonly funding: Funding;
   readonly actors?: readonly AuthenticatedActor[];
+  /**
+   * Additional monitored Lambda targets (intent + control each). When present,
+   * a FLEET# registry listing the primary and these targets is written too.
+   */
+  readonly fleetTargets?: readonly FleetTargetConfig[];
+}
+
+export interface FleetTargetConfig {
+  readonly intent: WorkloadIntent;
+  readonly controlState: ResponseControlState;
 }
 
 export interface LiveConfigurationBootstrapResult {
@@ -29,6 +41,7 @@ export interface LiveConfigurationBootstrapResult {
   readonly resourceId: string;
   readonly priceVersion: string;
   readonly actorCount: number;
+  readonly fleetTargetCount: number;
   readonly dryRunEnforced: boolean;
   readonly verifiedReadBack: true;
 }
@@ -104,7 +117,41 @@ export function validateBootstrapConfiguration(input: Omit<LiveConfigurationBoot
     return parsed;
   });
 
-  return { controlState, intent, priceCatalog, funding, parsedActors };
+  const fleetTargets = (input.fleetTargets ?? []).map((t) => {
+    const fIntent = parseWorkloadIntent(t.intent);
+    const fControl = parseResponseControlState(t.controlState);
+    if (
+      fIntent.accountAlias !== controlState.accountAlias ||
+      fIntent.region !== controlState.region ||
+      fControl.accountAlias !== controlState.accountAlias ||
+      fControl.region !== controlState.region ||
+      fControl.expectedAwsAccountId !== controlState.expectedAwsAccountId ||
+      fControl.resourceId !== fIntent.resourceId ||
+      fIntent.resourceId === intent.resourceId
+    ) {
+      throw new ContractValidationError(
+        'INVALID_CONTRACT',
+        'BootstrapFleetScopeMismatch',
+        `Fleet target '${fIntent.resourceId}' must share the primary account scope and differ from it.`,
+        [{ path: 'fleetTargets', message: 'Fleet target scope mismatch' }],
+      );
+    }
+    return { intent: fIntent, controlState: fControl };
+  });
+  const fleet = input.fleetTargets
+    ? FleetRegistrySchema.parse({
+        schemaVersion: SCHEMA_VERSION_V1,
+        accountAlias: controlState.accountAlias,
+        region: controlState.region,
+        targets: [intent, ...fleetTargets.map((t) => t.intent)].map((i) => ({
+          resourceId: i.resourceId,
+          functionName: i.resourceId.replace(/^lambda:/, ''),
+        })),
+        updatedAtUtc: controlState.updatedAtUtc,
+      })
+    : null;
+
+  return { controlState, intent, priceCatalog, funding, parsedActors, fleetTargets, fleet };
 }
 
 /**
@@ -116,8 +163,11 @@ export function validateBootstrapConfiguration(input: Omit<LiveConfigurationBoot
 export async function bootstrapLiveConfigurationSnapshot(
   input: LiveConfigurationBootstrapInput,
 ): Promise<LiveConfigurationBootstrapResult> {
-  const { controlState, intent, priceCatalog, funding, parsedActors } =
+  const { controlState, intent, priceCatalog, funding, parsedActors, fleetTargets, fleet } =
     validateBootstrapConfiguration(input);
+  if (fleet && !input.store.putTrustedFleetRegistry) {
+    throw new Error('Store does not support fleet registries');
+  }
 
   await input.store.putTrustedPriceCatalog(priceCatalog);
   await input.store.putTrustedFundingSnapshot(funding);
@@ -152,12 +202,29 @@ export async function bootstrapLiveConfigurationSnapshot(
     assertReadBackMatches(`ACTOR#${actor.actorId}`, actor, readActor);
   }
 
+  for (const t of fleetTargets) {
+    await input.store.putTrustedWorkloadIntent(t.intent);
+    await input.store.putTrustedControlState(t.controlState);
+    const [ri, rc] = await Promise.all([
+      input.store.getTrustedWorkloadIntent(t.intent.accountAlias, t.intent.region, t.intent.resourceId),
+      input.store.getTrustedControlState(t.controlState.accountAlias, t.controlState.region, t.controlState.resourceId),
+    ]);
+    assertReadBackMatches(`INTENT#${t.intent.resourceId}`, t.intent, ri);
+    assertReadBackMatches(`CONTROL#${t.controlState.resourceId}`, t.controlState, rc);
+  }
+  if (fleet) {
+    await input.store.putTrustedFleetRegistry!(fleet);
+    const readFleet = await input.store.getTrustedFleetRegistry!(fleet.accountAlias, fleet.region);
+    assertReadBackMatches(`FLEET#${fleet.accountAlias}`, fleet, readFleet);
+  }
+
   return {
     accountAlias: controlState.accountAlias,
     region: controlState.region,
     resourceId: controlState.resourceId,
     priceVersion: priceCatalog.priceVersion,
     actorCount: parsedActors.length,
+    fleetTargetCount: fleet ? fleet.targets.length : 1,
     dryRunEnforced: controlState.dryRun,
     verifiedReadBack: true,
   };
@@ -205,4 +272,5 @@ export interface BootstrapConfigDocument {
   readonly priceCatalog: PriceCatalog;
   readonly funding: Funding;
   readonly actors?: readonly AuthenticatedActor[];
+  readonly fleetTargets?: readonly FleetTargetConfig[];
 }

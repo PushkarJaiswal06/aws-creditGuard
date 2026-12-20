@@ -1,22 +1,28 @@
 #!/usr/bin/env node
-// One command: install Credit Guard into an AWS account and start guarding one
-// Lambda function, in Ask mode with dry-run ON and mutations disarmed.
+// One command: install Credit Guard into an AWS account and start watching its
+// Lambda functions, in Ask mode with dry-run ON and mutations disarmed.
 //
-//   node scripts/setup-guard.mjs --account <12-digit> --target-function <name> \
-//        --operator-email <email> [--alias <name>] [--profile p] \
-//        [--monthly-budget <USD>] [--enable-schedule] [--apply]
+//   node scripts/setup-guard.mjs --account <12-digit> --operator-email <email> \
+//        [--opt-in fn1,fn2] [--monitor fn1,fn2,...|all] [--target-function <primary>] \
+//        [--alias <name>] [--profile p] [--monthly-budget <USD>] [--enable-schedule] [--apply]
 //
-// Without --apply it checks identity and the target and prints the plan.
+// Discovery: every x86 Lambda in us-east-1 is monitored (up to 20), except the
+// Guard's own functions. Functions tagged credit-guard:protected=true are kept
+// as protected (never acted on). Only functions in --opt-in (or already tagged
+// credit-guard:opt-in=true) may ever be capped, and only after a human approves.
+//
+// Without --apply it prints the discovery plan and changes nothing.
 // With --apply it:
-//   1. deploys the disarmed response stack for the target (scripts/deploy-s02.mjs),
-//   2. reads live facts: function config, reserved concurrency, SQS trigger and
+//   1. tags --opt-in functions with credit-guard:opt-in=true,
+//   2. deploys the disarmed response stack (scripts/deploy-s02.mjs) with the
+//      executor scoped to exactly the opted-in functions,
+//   3. reads live facts per function: config, reserved concurrency, SQS trigger and
 //      queue, 7-day CloudWatch usage (learned baseline), Free-plan state,
-//   3. fetches live Lambda rates from the AWS Price List API,
-//   4. invites the operator in Cognito (they set their own password and MFA),
-//      adds approver + undo groups and registers them as a trusted actor,
-//   5. writes the trusted bootstrap (keeping existing actors) and verifies it,
-//   6. optionally enables the 5-minute investigation schedule.
-// It never arms mutations (see scripts/arm-s02.mjs) and never modifies the target.
+//   4. fetches live Lambda rates from the AWS Price List API,
+//   5. invites the operator in Cognito (they set their own password and MFA),
+//   6. writes the trusted bootstrap + FLEET registry (keeping existing actors),
+//   7. optionally enables the 5-minute investigation schedule.
+// It never arms mutations (see scripts/arm-s02.mjs) and never changes a workload.
 // Identifiers are written only to git-ignored cdk.out/ folders.
 
 import { execFileSync } from 'node:child_process';
@@ -29,22 +35,23 @@ const opt = (n) => {
   const i = args.indexOf(`--${n}`);
   return i >= 0 ? args[i + 1] : undefined;
 };
+const list = (v) => (v ?? '').split(',').map((x) => x.trim()).filter(Boolean);
 const account = opt('account') ?? '';
-const target = opt('target-function') ?? '';
 const email = opt('operator-email');
 const profile = opt('profile') ?? process.env.AWS_PROFILE;
-const alias = opt('alias') ?? (target === 'credit-guard-s02-pilot-rehearsal' ? 's02-pilot' : 'guard');
+const optIn = list(opt('opt-in'));
+const monitorArg = opt('monitor') ?? 'all';
 const region = 'us-east-1';
 const apply = flag('apply');
-if (!/^\d{12}$/.test(account) || !target) {
-  console.error('usage: node scripts/setup-guard.mjs --account <12-digit> --target-function <name> --operator-email <email> [--alias a] [--profile p] [--monthly-budget USD] [--enable-schedule] [--apply]');
+const MAX_TARGETS = 20;
+if (!/^\d{12}$/.test(account)) {
+  console.error('usage: node scripts/setup-guard.mjs --account <12-digit> --operator-email <email> [--opt-in fn1,fn2] [--monitor all|fn,...] [--target-function primary] [--alias a] [--profile p] [--monthly-budget USD] [--enable-schedule] [--apply]');
   process.exit(2);
 }
-const PRIV = resolve(alias === 's02-pilot' ? 'cdk.out/s02-private' : `cdk.out/private-${alias}`);
-mkdirSync(PRIV, { recursive: true });
 const redact = (s) => String(s).replaceAll(account, '<acct>').replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, '<email>');
 const t0 = Date.now();
 const log = (m) => console.log(`==> ${redact(m)}`);
+const warn = (m) => console.log(`  ! ${redact(m)}`);
 
 function aws(cmd, { allowFail = false } = {}) {
   try {
@@ -66,76 +73,116 @@ function node(script, argv, env = {}) {
   });
 }
 
-// 0. Identity and target checks (read-only).
+// 0. Identity and discovery (read-only).
 const id = aws(['sts', 'get-caller-identity']);
 if (id.Account !== account) throw new Error('Caller account does not match --account');
-const cfg = aws(['lambda', 'get-function-configuration', '--function-name', target], { allowFail: true });
-if (cfg.__error) throw new Error(`Target Lambda ${target} not found in ${region}`);
-log(`Account verified; target ${target} is ${cfg.State}, ${cfg.MemorySize} MB, ${cfg.Architectures?.[0]}`);
+const all = (aws(['lambda', 'list-functions']).Functions ?? [])
+  .filter((f) => !/^CreditGuardS02/i.test(f.FunctionName))
+  .sort((a, b) => a.FunctionName.localeCompare(b.FunctionName));
+const wanted = monitorArg === 'all' ? null : new Set(list(monitorArg));
+const discovered = [];
+for (const f of all) {
+  if (wanted && !wanted.has(f.FunctionName) && !optIn.includes(f.FunctionName)) continue;
+  const tags = aws(['lambda', 'list-tags', '--resource', f.FunctionArn], { allowFail: true }).Tags ?? {};
+  const arch = f.Architectures?.[0] ?? 'x86_64';
+  const protectedTag = tags['credit-guard:protected'] === 'true';
+  const optedIn = !protectedTag && (optIn.includes(f.FunctionName) || tags['credit-guard:opt-in'] === 'true');
+  discovered.push({ name: f.FunctionName, arn: f.FunctionArn, arch, protectedTag, optedIn, tagged: tags['credit-guard:opt-in'] === 'true' });
+}
+for (const name of optIn) {
+  if (!discovered.some((d) => d.name === name)) throw new Error(`--opt-in function ${name} not found (or is a Guard function)`);
+}
+const eligible = discovered.filter((d) => {
+  if (d.arch !== 'x86_64') warn(`${d.name}: ${d.arch} is not priced yet; skipped`);
+  return d.arch === 'x86_64';
+});
+// Opted-in targets first so they are never cut by the cap.
+eligible.sort((a, b) => Number(b.optedIn) - Number(a.optedIn));
+const targets = eligible.slice(0, MAX_TARGETS);
+if (eligible.length > MAX_TARGETS) warn(`${eligible.length - MAX_TARGETS} functions beyond the ${MAX_TARGETS}-target limit are not monitored`);
+const primaryName = opt('target-function') ?? targets.find((t) => t.optedIn)?.name ?? targets[0]?.name;
+if (!primaryName || !targets.some((t) => t.name === primaryName)) throw new Error('No monitorable Lambda function found');
+const alias = opt('alias') ?? (primaryName === 'credit-guard-s02-pilot-rehearsal' ? 's02-pilot' : 'guard');
+const PRIV = resolve(alias === 's02-pilot' ? 'cdk.out/s02-private' : `cdk.out/private-${alias}`);
+mkdirSync(PRIV, { recursive: true });
+
+log(`Account verified. Discovered ${all.length} Lambda functions; monitoring ${targets.length}:`);
+for (const t of targets) {
+  console.log(`    ${t.name.padEnd(48)} ${t.protectedTag ? 'PROTECTED (never acted on)' : t.optedIn ? 'OPT-IN (may be capped after approval)' : 'monitor + alert only'}${t.name === primaryName ? '  [primary]' : ''}`);
+}
 if (!apply) {
-  console.log('\nPlan only. Re-run with --apply to deploy the disarmed Guard, learn the baseline, invite the operator and write trusted config.');
+  console.log('\nPlan only. Re-run with --apply to deploy the disarmed Guard, learn baselines, invite the operator and write trusted config.');
   process.exit(0);
 }
 if (!email) throw new Error('--operator-email is required with --apply');
 
-// 1. Deploy the disarmed stack.
-log('Deploying the disarmed Credit Guard stack');
+// 1. Opt-in tags (the only change setup makes to a workload, and only on request).
+for (const t of targets.filter((x) => x.optedIn && !x.tagged)) {
+  aws(['lambda', 'tag-resource', '--resource', t.arn, '--tags', 'credit-guard:opt-in=true']);
+  log(`Tagged ${t.name} credit-guard:opt-in=true`);
+}
+
+// 2. Deploy the disarmed stack, executor scoped to exactly the opted-in functions.
+const actionable = targets.filter((t) => t.optedIn).map((t) => t.name);
+log(`Deploying the disarmed Credit Guard stack (actionable: ${actionable.join(', ') || 'none'})`);
 node('scripts/deploy-s02.mjs', [
-  '--account', account, '--alias', alias, '--target-function', target, '--operator-email', email, '--apply',
+  '--account', account, '--alias', alias, '--target-function', primaryName, '--operator-email', email, '--apply',
+  ...(actionable.length ? ['--actionable', actionable.join(',')] : []),
   ...(profile ? ['--profile', profile] : []), ...(flag('skip-build') ? ['--skip-build'] : []),
 ]);
 const outputs = JSON.parse(readFileSync(resolve(PRIV, 'response-outputs.json'), 'utf8'));
 
-// 2. Live facts.
-log('Reading live facts about the target');
-const observedAtUtc = new Date().toISOString();
-const live = aws(['lambda', 'get-function-configuration', '--function-name', target]);
-const conc = aws(['lambda', 'get-function-concurrency', '--function-name', target]);
-const mappings = aws(['lambda', 'list-event-source-mappings', '--function-name', target]).EventSourceMappings ?? [];
-const sqsMapping = mappings.find((m) => String(m.EventSourceArn).startsWith('arn:aws:sqs:'));
-let queue = null;
-if (sqsMapping) {
-  const queueName = sqsMapping.EventSourceArn.split(':').pop();
-  const queueUrl = aws(['sqs', 'get-queue-url', '--queue-name', queueName]).QueueUrl;
-  const attrs = aws(['sqs', 'get-queue-attributes', '--queue-url', queueUrl, '--attribute-names',
-    'ApproximateNumberOfMessages', 'ApproximateNumberOfMessagesNotVisible']).Attributes;
-  const visible = Number(attrs.ApproximateNumberOfMessages);
-  const inFlight = Number(attrs.ApproximateNumberOfMessagesNotVisible);
-  let oldestAgeSeconds = null;
-  if (visible + inFlight > 0) {
-    const age = aws(['cloudwatch', 'get-metric-statistics', '--namespace', 'AWS/SQS', '--metric-name', 'ApproximateAgeOfOldestMessage',
-      '--dimensions', `Name=QueueName,Value=${queueName}`, '--start-time', new Date(Date.now() - 600_000).toISOString(),
-      '--end-time', observedAtUtc, '--period', '60', '--statistics', 'Maximum']).Datapoints ?? [];
-    const latest = age.sort((a, b) => Date.parse(b.Timestamp) - Date.parse(a.Timestamp))[0];
-    oldestAgeSeconds = latest ? latest.Maximum : null;
-  }
-  queue = { queueName, visible, inFlight, oldestAgeSeconds, observedAtUtc };
-}
-const hours = 168;
-const sumMetric = (metric) => {
-  const r = aws(['cloudwatch', 'get-metric-statistics', '--namespace', 'AWS/Lambda', '--metric-name', metric,
-    '--dimensions', `Name=FunctionName,Value=${target}`, '--start-time', new Date(Date.now() - hours * 3_600_000).toISOString(),
-    '--end-time', observedAtUtc, '--period', '86400', '--statistics', 'Sum'], { allowFail: true });
-  // No datapoints over a complete read means no usage; a failed read stays unknown.
-  return r.__error ? null : (r.Datapoints ?? []).reduce((acc, d) => acc + d.Sum, 0);
-};
+// 3. Live facts per target.
 const plan = aws(['freetier', 'get-account-plan-state'], { allowFail: true });
 const freePlan = !plan.__error && plan.accountPlanType === 'FREE' && plan.accountPlanRemainingCredits?.unit === 'USD'
   ? { remainingCreditsUsd: String(plan.accountPlanRemainingCredits.amount), expiresAtUtc: new Date(plan.accountPlanExpirationDate).toISOString() }
   : null;
-const facts = {
-  account, region, observedAtUtc,
-  configuration: live,
-  reservedConcurrency: conc.ReservedConcurrentExecutions ?? null,
-  queue,
-  eventSourceTypes: mappings.map((m) => String(m.EventSourceArn).split(':')[2]),
-  baselineWindow: { hours, invocations: sumMetric('Invocations'), durationMs: sumMetric('Duration') },
-  freePlan,
-};
-writeFileSync(resolve(PRIV, 'setup-facts.json'), JSON.stringify(facts, null, 2));
-log(`Baseline over ${hours} h: ${facts.baselineWindow.invocations} invocations; trigger ${queue ? 'SQS ' + queue.queueName : 'other'}; plan ${freePlan ? 'Free' : 'Paid/unknown'}`);
+log(`Account plan: ${freePlan ? `Free (USD ${freePlan.remainingCreditsUsd} credits)` : 'Paid (budget from --monthly-budget)'}`);
 
-// 3. Live Lambda rates (x86, first tier) from the Price List API.
+function gatherFacts(name) {
+  const observedAtUtc = new Date().toISOString();
+  const live = aws(['lambda', 'get-function-configuration', '--function-name', name]);
+  const conc = aws(['lambda', 'get-function-concurrency', '--function-name', name]);
+  const mappings = aws(['lambda', 'list-event-source-mappings', '--function-name', name]).EventSourceMappings ?? [];
+  const sqsMapping = mappings.find((m) => String(m.EventSourceArn).startsWith('arn:aws:sqs:'));
+  let queue = null;
+  if (sqsMapping) {
+    const queueName = sqsMapping.EventSourceArn.split(':').pop();
+    const queueUrl = aws(['sqs', 'get-queue-url', '--queue-name', queueName]).QueueUrl;
+    const attrs = aws(['sqs', 'get-queue-attributes', '--queue-url', queueUrl, '--attribute-names',
+      'ApproximateNumberOfMessages', 'ApproximateNumberOfMessagesNotVisible']).Attributes;
+    const visible = Number(attrs.ApproximateNumberOfMessages);
+    const inFlight = Number(attrs.ApproximateNumberOfMessagesNotVisible);
+    let oldestAgeSeconds = null;
+    if (visible + inFlight > 0) {
+      const age = aws(['cloudwatch', 'get-metric-statistics', '--namespace', 'AWS/SQS', '--metric-name', 'ApproximateAgeOfOldestMessage',
+        '--dimensions', `Name=QueueName,Value=${queueName}`, '--start-time', new Date(Date.now() - 600_000).toISOString(),
+        '--end-time', observedAtUtc, '--period', '60', '--statistics', 'Maximum']).Datapoints ?? [];
+      const latest = age.sort((a, b) => Date.parse(b.Timestamp) - Date.parse(a.Timestamp))[0];
+      oldestAgeSeconds = latest ? latest.Maximum : null;
+    }
+    queue = { queueName, visible, inFlight, oldestAgeSeconds, observedAtUtc };
+  }
+  const hours = 168;
+  const sumMetric = (metric) => {
+    const r = aws(['cloudwatch', 'get-metric-statistics', '--namespace', 'AWS/Lambda', '--metric-name', metric,
+      '--dimensions', `Name=FunctionName,Value=${name}`, '--start-time', new Date(Date.now() - hours * 3_600_000).toISOString(),
+      '--end-time', observedAtUtc, '--period', '86400', '--statistics', 'Sum'], { allowFail: true });
+    // No datapoints over a complete read means no usage; a failed read stays unknown.
+    return r.__error ? null : (r.Datapoints ?? []).reduce((acc, d) => acc + d.Sum, 0);
+  };
+  return {
+    account, region, observedAtUtc,
+    configuration: live,
+    reservedConcurrency: conc.ReservedConcurrentExecutions ?? null,
+    queue,
+    eventSourceTypes: mappings.map((m) => String(m.EventSourceArn).split(':')[2]),
+    baselineWindow: { hours, invocations: sumMetric('Invocations'), durationMs: sumMetric('Duration') },
+    freePlan,
+  };
+}
+
+// 4. Live Lambda rates (x86, first tier) from the Price List API.
 log('Fetching live Lambda rates');
 for (const usage of ['Request', 'Lambda-GB-Second']) {
   const r = aws(['pricing', 'get-products', '--service-code', 'AWSLambda', '--filters',
@@ -150,7 +197,7 @@ for (const usage of ['Request', 'Lambda-GB-Second']) {
 node('scripts/prepare-s02-live-rates.mjs', [], { CREDIT_GUARD_PRIVATE_DIR: PRIV });
 const priceCatalog = JSON.parse(readFileSync(resolve(PRIV, 'lambda-price-catalog.json'), 'utf8'));
 
-// 4. Operator invite and trusted actor.
+// 5. Operator invite and trusted actor.
 log('Inviting the operator in Cognito');
 const pool = outputs.OperatorUserPoolId;
 let user = aws(['cognito-idp', 'admin-get-user', '--user-pool-id', pool, '--username', email], { allowFail: true });
@@ -175,31 +222,47 @@ const newActor = {
   mfaVerified: true,
 };
 
-// 5. Trusted bootstrap, preserving existing actors.
-log('Writing trusted configuration (Ask mode, dry-run ON)');
+// 6. Trusted bootstrap + fleet, preserving existing actors.
+log('Learning baselines and writing trusted configuration (Ask mode, dry-run ON)');
 const { buildSetupBootstrapDocument } = await import('../services/response/dist/index.js');
 const bootstrapPath = resolve(PRIV, 'bootstrap.json');
 const existingActors = existsSync(bootstrapPath) ? (JSON.parse(readFileSync(bootstrapPath, 'utf8')).actors ?? []) : [];
-const doc = buildSetupBootstrapDocument(facts, {
+const common = {
   accountAlias: alias,
   tableName: outputs.ResponseTableName,
   priceCatalog,
   monthlyBudgetUsd: opt('monthly-budget') ? Number(opt('monthly-budget')) : null,
   existingActors,
-  newActor,
   updatedBy: 'setup-guard',
-});
-writeFileSync(bootstrapPath, JSON.stringify(doc, null, 2) + '\n');
+};
+const protectionOf = (t) => (t.protectedTag ? 'protected' : t.optedIn ? 'opted-in' : 'unmanaged');
+const primary = targets.find((t) => t.name === primaryName);
+const doc = buildSetupBootstrapDocument(gatherFacts(primaryName), { ...common, newActor, protectionStatus: protectionOf(primary) });
+const fleetTargets = [];
+const summary = [{ name: primaryName, protection: protectionOf(primary), baselinePerHour: doc.intent.baseline.expectedRequestsPerHour }];
+for (const t of targets.filter((x) => x.name !== primaryName)) {
+  try {
+    const d = buildSetupBootstrapDocument(gatherFacts(t.name), { ...common, protectionStatus: protectionOf(t) });
+    fleetTargets.push({ intent: d.intent, controlState: d.controlState });
+    summary.push({ name: t.name, protection: protectionOf(t), baselinePerHour: d.intent.baseline.expectedRequestsPerHour });
+  } catch (err) {
+    warn(`${t.name}: not monitored (${err instanceof Error ? err.message : err})`);
+  }
+}
+const fullDoc = { ...doc, fleetTargets };
+writeFileSync(bootstrapPath, JSON.stringify(fullDoc, null, 2) + '\n');
+writeFileSync(resolve(PRIV, 'setup-fleet.json'), JSON.stringify(summary, null, 2));
 node('services/response/dist/bootstrap-cli.js', ['--config', bootstrapPath, '--dry-run']);
 node('services/response/dist/bootstrap-cli.js', ['--config', bootstrapPath]);
 node('services/response/dist/bootstrap-cli.js', ['--config', bootstrapPath, '--verify-only']);
 
-// 6. Optional schedule.
+// 7. Optional schedule.
 if (flag('enable-schedule')) {
   aws(['events', 'enable-rule', '--name', `credit-guard-scheduled-investigator-${alias}`]);
   log('Scheduled investigation enabled (every 5 minutes)');
 }
 
-writeFileSync(resolve(PRIV, 'setup-run.json'), JSON.stringify({ atUtc: new Date().toISOString(), totalMs: Date.now() - t0 }, null, 2));
-console.log(`\nCredit Guard is installed and watching ${target} in Ask mode with dry-run ON (${((Date.now() - t0) / 1000).toFixed(0)} s).`);
+writeFileSync(resolve(PRIV, 'setup-run.json'), JSON.stringify({ atUtc: new Date().toISOString(), totalMs: Date.now() - t0, targets: summary.length }, null, 2));
+console.log(`\nCredit Guard is installed and watching ${summary.length} Lambda function(s) in Ask mode with dry-run ON (${((Date.now() - t0) / 1000).toFixed(0)} s):`);
+for (const s of summary) console.log(`    ${s.name.padEnd(48)} ${s.protection.padEnd(10)} baseline ${s.baselinePerHour} req/h`);
 console.log(`Sign in: ${outputs.OperatorLoginDomainUrl ?? 'see stack outputs'}. Mutations stay disarmed until you run scripts/arm-s02.mjs.`);

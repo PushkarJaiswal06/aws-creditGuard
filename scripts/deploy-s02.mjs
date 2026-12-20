@@ -31,6 +31,8 @@ const ALIAS = opt('alias') ?? 's02-pilot';
 const REGION = 'us-east-1';
 const TARGET = opt('target-function') ?? 'credit-guard-s02-pilot-rehearsal';
 const PILOT = TARGET === 'credit-guard-s02-pilot-rehearsal';
+// Opted-in functions the executor may cap (exact names; always includes TARGET).
+const ACTIONABLE = [...new Set([TARGET, ...(opt('actionable') ?? '').split(',').map((n) => n.trim()).filter(Boolean)])].join(',');
 const RESPONSE_STACK = `CreditGuardS02ResponseStack-${ALIAS}`;
 const WORKLOAD_STACK = 'CreditGuardS02PilotWorkload';
 // Private, git-ignored working files; the pilot keeps its historical folder.
@@ -181,7 +183,7 @@ await step('Synthesize disarmed response stack', () =>
     '-c', `accountAlias=${ALIAS}`, '-c', `expectedAwsAccountId=${account}`, '-c', `region=${REGION}`,
     '-c', `targetFunctionName=${TARGET}`, '-c', 'bedrockModelId=amazon.nova-micro-v1:0',
     '-c', `operatorEmail=${operatorEmail}`, '-c', 'dashboardBaseUrl=http://localhost:4174/',
-    '-c', 'investigationScheduleEnabled=false'], { CREDIT_GUARD_MANAGED_LOGIN_ENABLED: 'true' }));
+    '-c', 'investigationScheduleEnabled=false'], { CREDIT_GUARD_MANAGED_LOGIN_ENABLED: 'true', CREDIT_GUARD_ACTIONABLE_FUNCTION_NAMES: ACTIONABLE }));
 
 const key = await step('Package content-addressed worker bundle', () => {
   const assets = readdirSync(synthDir).filter((d) => d.startsWith('asset.'));
@@ -210,6 +212,7 @@ await step('Prepare and validate disarmed template', () => {
   run('node', ['scripts/prepare-s02-stack-template.mjs'], {
     CREDIT_GUARD_EXPECTED_ACCOUNT_ID: account, CREDIT_GUARD_S02_ASSET_KEY: key,
     CREDIT_GUARD_ACCOUNT_ALIAS: ALIAS, CREDIT_GUARD_TARGET_FUNCTION_NAME: TARGET,
+    CREDIT_GUARD_ACTIONABLE_FUNCTION_NAMES: ACTIONABLE,
     CREDIT_GUARD_PRIVATE_DIR: PRIV,
     CREDIT_GUARD_S02_MANUAL_STAGE: 'true', CREDIT_GUARD_S02_MANUAL_SUBSCRIPTION: 'true',
   });

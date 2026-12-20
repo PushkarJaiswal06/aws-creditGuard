@@ -64,6 +64,11 @@ export interface SetupConfigOptions {
   readonly existingActors?: readonly unknown[];
   readonly newActor?: AuthenticatedActor | null;
   readonly updatedBy: string;
+  /**
+   * opted-in: actions allowed after approval; unmanaged: monitor and alert only;
+   * protected: never acted on. Defaults to opted-in for the primary target.
+   */
+  readonly protectionStatus?: 'opted-in' | 'unmanaged' | 'protected';
 }
 
 const lambdaRate = (catalog: ReturnType<typeof parsePriceCatalog>, meter: string): number => {
@@ -121,6 +126,7 @@ export function buildSetupBootstrapDocument(facts: LiveTargetFacts, options: Set
     lambdaRate(catalog, 'lambda-requests') + lambdaRate(catalog, 'lambda-duration') * (c.MemorySize / 1024) * 0.5;
   const floor = Math.max(perInvocation, Number(baseline.expectedHourlyCostUsd) * 0.25).toFixed(10);
   const triggerType = deriveTriggerType(facts);
+  const protectionStatus = options.protectionStatus ?? 'opted-in';
 
   const intent = parseWorkloadIntent({
     schemaVersion: SCHEMA_VERSION_V1,
@@ -129,10 +135,10 @@ export function buildSetupBootstrapDocument(facts: LiveTargetFacts, options: Set
     region: facts.region,
     resourceId,
     service: 'aws-lambda',
-    protectionStatus: 'opted-in',
+    protectionStatus,
     protectedWindows: [],
     plannedWorkWindows: [],
-    optedInActions: ['set-lambda-concurrency-cap'],
+    optedInActions: protectionStatus === 'opted-in' ? ['set-lambda-concurrency-cap'] : [],
     triggerType,
     currentConfig: {
       reservedConcurrentExecutions: facts.reservedConcurrency,
@@ -165,7 +171,7 @@ export function buildSetupBootstrapDocument(facts: LiveTargetFacts, options: Set
     expectedAwsAccountId: facts.account,
     region: facts.region,
     resourceId,
-    protectionStatus: 'opted-in',
+    protectionStatus,
     globalPause: false,
     dryRun: true,
     emergencyBrakeEnabled: false,

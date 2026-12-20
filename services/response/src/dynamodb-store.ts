@@ -5,6 +5,7 @@ import {
   DurableApprovalRecordSchema,
   DurableAuditEntrySchema,
   DurableUndoApprovalRecordSchema,
+  FleetRegistrySchema,
   FollowUpQueueSampleSchema,
   FollowUpTelemetrySampleSchema,
   IncidentRevisionRecordSchema,
@@ -24,6 +25,7 @@ import {
   type DurableApprovalRecord,
   type DurableAuditEntry,
   type DurableUndoApprovalRecord,
+  type FleetRegistry,
   type FollowUpQueueSample,
   type FollowUpTelemetrySample,
   type Funding,
@@ -89,6 +91,9 @@ export interface DynamoDbResponseStore {
   ): Promise<WorkloadIntent | null>;
   putTrustedStandingPolicy(policy: StandingPolicy): Promise<void>;
   getTrustedStandingPolicy(standingPolicyId: string): Promise<StandingPolicy | null>;
+  /** Trusted fleet of Lambda targets swept by the scheduled investigator. */
+  putTrustedFleetRegistry?(registry: FleetRegistry): Promise<void>;
+  getTrustedFleetRegistry?(accountAlias: string, region: string): Promise<FleetRegistry | null>;
   putTrustedActorIdentity(actor: AuthenticatedActor): Promise<void>;
   getTrustedActorIdentity(actorId: string): Promise<AuthenticatedActor | null>;
 
@@ -338,6 +343,16 @@ export interface ExecutionHandoffRecord {
 export class InMemoryDynamoDbResponseStore implements DynamoDbResponseStore {
   private readonly trustedControls = new Map<string, ResponseControlState>();
   private readonly trustedIntents = new Map<string, WorkloadIntent>();
+  private readonly trustedFleets = new Map<string, FleetRegistry>();
+
+  public async putTrustedFleetRegistry(registry: FleetRegistry): Promise<void> {
+    const parsed = FleetRegistrySchema.parse(registry);
+    this.trustedFleets.set(`${parsed.accountAlias}::${parsed.region}`, parsed);
+  }
+
+  public async getTrustedFleetRegistry(accountAlias: string, region: string): Promise<FleetRegistry | null> {
+    return this.trustedFleets.get(`${accountAlias}::${region}`) ?? null;
+  }
   private readonly trustedStandingPolicies = new Map<string, StandingPolicy>();
   private readonly trustedActors = new Map<string, AuthenticatedActor>();
   private readonly callbackTokenVault = new Map<string, string>();
