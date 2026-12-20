@@ -13,6 +13,7 @@ import { buildS02ApprovalStateMachineDefinition } from '@credit-guard/response';
 import {
   App,
   CfnOutput,
+  Names,
   Duration,
   RemovalPolicy,
   Stack,
@@ -117,6 +118,8 @@ export const SCOPED_EXECUTOR_LAMBDA_WRITE_ACTIONS = [
   'lambda:DeleteFunctionConcurrency',
   'lambda:GetFunctionConfiguration',
   'lambda:GetFunctionConcurrency',
+  // Fresh A01 tag gate: the executor re-reads credit-guard:protected / opt-in before every write.
+  'lambda:ListTags',
 ] as const;
 
 export function resolveS02WorkersAssetDir(): string {
@@ -739,6 +742,17 @@ export class CreditGuardS02ResponseStack extends Stack {
         resources: [`arn:aws:lambda:${region}:${props.expectedAwsAccountId}:function:CreditGuardS02*`],
       }),
     );
+    // Belt and braces for the app-level tag gate: IAM itself refuses writes to a function the
+    // owner tagged credit-guard:protected=true, even if it is on the actionable list.
+    this.executorRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'DenyMutatingProtectedTaggedFunctions',
+        effect: iam.Effect.DENY,
+        actions: ['lambda:PutFunctionConcurrency', 'lambda:DeleteFunctionConcurrency'],
+        resources: ['*'],
+        conditions: { StringEqualsIgnoreCase: { 'aws:ResourceTag/credit-guard:protected': 'true' } },
+      }),
+    );
 
     const workerCode = lambda.Code.fromAsset(resolveS02WorkersAssetDir());
     const baseWorkerEnv = {
@@ -1017,15 +1031,28 @@ export class CreditGuardS02ResponseStack extends Stack {
         );
       }
       // Seconds-level inventory updates when an instance starts or stops (read-only single-instance sweep).
-      new events.Rule(this, 'Ec2StateChangeRule', {
-        ruleName: `credit-guard-ec2-state-${accountAlias}`,
+      const ec2StateRuleName = `credit-guard-ec2-state-${accountAlias}`;
+      const ec2StateRule = new events.Rule(this, 'Ec2StateChangeRule', {
+        ruleName: ec2StateRuleName,
         description: 'EC2 instance entered running or stopped: refresh the Credit Guard inventory within seconds.',
         eventPattern: {
           source: ['aws.ec2'],
           detailType: ['EC2 Instance State-change Notification'],
           detail: { state: ['running', 'stopped'] },
         },
-      }).addTarget(new targets.LambdaFunction(this.scheduledInvestigatorFunction));
+      });
+      ec2StateRule.addTarget(new targets.LambdaFunction(this.scheduledInvestigatorFunction));
+      // Live Dec 20: CloudFormation failed to resolve GetAtt Arn on this rule ("Provided Arn is not
+      // in correct format") whenever the worker code changed, rolling the update back. Pin the invoke
+      // permission's SourceArn to the same ARN built from the rule name so no GetAtt is needed.
+      // aws-events-targets places the permission under the rule, keyed by the handler's unique id.
+      const ec2StatePermission = ec2StateRule.node.tryFindChild(
+        `AllowEventRule${Names.nodeUniqueId(this.scheduledInvestigatorFunction.node)}`,
+      );
+      if (!(ec2StatePermission instanceof lambda.CfnPermission)) {
+        throw new Error('EC2 state rule invoke permission not found; cannot pin its SourceArn');
+      }
+      ec2StatePermission.sourceArn = `arn:aws:events:${region}:${props.expectedAwsAccountId}:rule/${ec2StateRuleName}`;
     }
 
     const stateMachineLogs = new logs.LogGroup(this, 'S02WorkflowLogGroup', {

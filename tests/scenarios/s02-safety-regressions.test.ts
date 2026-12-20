@@ -450,6 +450,9 @@ describe('S02 Codex safety regressions (FR-14/15/16/18/19/22 · A02-A09)', () =>
         if (name.startsWith('GetFunctionConcurrencyCommand')) {
           return { ReservedConcurrentExecutions: remoteConcurrency };
         }
+        if (name.startsWith('ListTagsCommand')) {
+          return { Tags: {} };
+        }
         if (name.startsWith('PutFunctionConcurrencyCommand')) {
           putCount += 1;
           remoteConcurrency = cmd.input?.['ReservedConcurrentExecutions'] as number;

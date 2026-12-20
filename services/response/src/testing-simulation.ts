@@ -30,6 +30,8 @@ export class SimulatedAwsLambdaTarget implements LambdaConcurrencyControlClient 
   private configVersion: string;
   private nextWriteFault: FakeLambdaWriteFault | null = null;
   private failNextReadBack = false;
+  private liveTags: Record<string, string> = {};
+  private failTagRead = false;
   public readonly callHistory: FakeLambdaCallRecord[] = [];
 
   public constructor(params: {
@@ -50,6 +52,25 @@ export class SimulatedAwsLambdaTarget implements LambdaConcurrencyControlClient 
 
   public injectFailNextReadBack(fail: boolean): void {
     this.failNextReadBack = fail;
+  }
+
+  /** Simulates an owner retagging the function after setup (e.g. credit-guard:protected=true). */
+  public setLiveTags(tags: Readonly<Record<string, string>>): void {
+    this.liveTags = { ...tags };
+  }
+
+  public injectTagReadFailure(fail: boolean): void {
+    this.failTagRead = fail;
+  }
+
+  public async getProtectionTags(input: { readonly functionName: string }): Promise<Readonly<Record<string, string>>> {
+    this.assertFunctionName(input.functionName);
+    if (this.failTagRead) {
+      const err = new Error('Simulated ListTags AccessDenied');
+      err.name = 'AccessDeniedException';
+      throw err;
+    }
+    return { ...this.liveTags };
   }
 
   public simulateOperatorConcurrencyChange(

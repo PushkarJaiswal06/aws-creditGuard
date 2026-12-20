@@ -42,7 +42,7 @@ import {
   TargetWriteHoldError,
   type DynamoDbResponseStore,
 } from './dynamodb-store.js';
-import type { LambdaConcurrencyControlClient } from './lambda-concurrency-client.js';
+import { checkLiveTagProtection, type LambdaConcurrencyControlClient } from './lambda-concurrency-client.js';
 
 function actorCanAct(actor: AuthenticatedActor | null, now: string, accountAlias: string, accountId: string, undo = false): actor is AuthenticatedActor {
   if (!actor || !actor.mfaVerified || actor.accountAlias !== accountAlias || actor.expectedAwsAccountId !== accountId) return false;
@@ -925,13 +925,17 @@ export async function executeAuthorizedProposal(
 
     const inProtectedWindow = isInstantInProtectedWindow(trustedNowUtc, intent);
     const optedIn = intent.optedInActions.includes(proposal.action);
+    // A01 fresh tag gate: live tags can only narrow what setup recorded.
+    const liveTagGate = await checkLiveTagProtection(params.lambdaClient, proposal.resourceId);
+    const liveTagRefusal = liveTagGate.kind === 'clear' ? null : liveTagGate.detail;
     const isProtectedTarget =
       intent.protectionStatus === 'protected' ||
       intent.protectionStatus === 'guard-infrastructure' ||
       intent.protectionStatus === 'unmanaged' ||
       controlState.protectionStatus !== 'opted-in' ||
       inProtectedWindow ||
-      !optedIn;
+      !optedIn ||
+      liveTagRefusal !== null;
 
     activeCedarDecision = evaluateCedarPolicy({
       policySet: controlState.cedarPolicySet,
@@ -947,7 +951,8 @@ export async function executeAuthorizedProposal(
       dryRun: controlState.dryRun || proposal.dryRun,
       globalPause: controlState.globalPause,
       emergencyBrakeEnabled: controlState.emergencyBrakeEnabled,
-      protectionStatus: isProtectedTarget ? intent.protectionStatus : 'opted-in',
+      protectionStatus:
+        liveTagRefusal !== null ? 'protected' : isProtectedTarget ? intent.protectionStatus : 'opted-in',
       inProtectedWindow,
       optedIn,
       requestedConcurrency: proposal.parameters.reservedConcurrentExecutions,
@@ -959,7 +964,9 @@ export async function executeAuthorizedProposal(
       await releaseLockSafely();
       return denyWithoutMutation(
         'denied-protected',
-        'Denied (A01): fresh pre-write check detected protected target or active protected window.',
+        liveTagRefusal !== null
+          ? `Denied (A01): fresh pre-write check found ${liveTagRefusal}; zero AWS writes issued.`
+          : 'Denied (A01): fresh pre-write check detected protected target or active protected window.',
         liveBefore,
         activeCedarDecision,
       );
@@ -2283,13 +2290,16 @@ export async function executeVerifiedUndo(
 
     const inProtectedWindow = isInstantInProtectedWindow(trustedNowUtc, intent);
     const optedIn = intent.optedInActions.includes('set-lambda-concurrency-cap');
+    const liveTagGate = await checkLiveTagProtection(params.lambdaClient, undoReq.resourceId);
+    const liveTagRefusal = liveTagGate.kind === 'clear' ? null : liveTagGate.detail;
     const isProtected =
       intent.protectionStatus === 'protected' ||
       intent.protectionStatus === 'guard-infrastructure' ||
       intent.protectionStatus === 'unmanaged' ||
       controlState.protectionStatus !== 'opted-in' ||
       inProtectedWindow ||
-      !optedIn;
+      !optedIn ||
+      liveTagRefusal !== null;
 
     undoCedarDecision = evaluateCedarPolicy({
       policySet: controlState.cedarPolicySet,
@@ -2302,7 +2312,7 @@ export async function executeVerifiedUndo(
       dryRun: controlState.dryRun || undoReq.dryRun,
       globalPause: controlState.globalPause,
       emergencyBrakeEnabled: controlState.emergencyBrakeEnabled,
-      protectionStatus: isProtected ? intent.protectionStatus : 'opted-in',
+      protectionStatus: liveTagRefusal !== null ? 'protected' : isProtected ? intent.protectionStatus : 'opted-in',
       inProtectedWindow,
       optedIn,
       requestedConcurrency: restoreTargetConfig.reservedConcurrentExecutions,
@@ -2315,7 +2325,9 @@ export async function executeVerifiedUndo(
         'denied-protected',
         freshLive,
         undoCedarDecision,
-        'Undo denied (A01): target became protected or entered protected window.',
+        liveTagRefusal !== null
+          ? `Undo denied (A01): fresh pre-write check found ${liveTagRefusal}. The Guard will not write to it; restore the previous concurrency manually if needed.`
+          : 'Undo denied (A01): target became protected or entered protected window.',
       );
     }
 

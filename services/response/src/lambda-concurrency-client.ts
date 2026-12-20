@@ -3,6 +3,7 @@ import {
   GetFunctionConcurrencyCommand,
   GetFunctionConfigurationCommand,
   LambdaClient,
+  ListTagsCommand,
   PutFunctionConcurrencyCommand,
 } from '@aws-sdk/client-lambda';
 import {
@@ -33,6 +34,42 @@ export interface LambdaConcurrencyControlClient {
     readonly functionName: string;
     readonly updatedAtUtc: string;
   }): Promise<LambdaConcurrencySnapshot>;
+  /** Live resource tags, read just before every write so a tag added after setup is honored. */
+  getProtectionTags(input: { readonly functionName: string }): Promise<Readonly<Record<string, string>>>;
+}
+
+export const PROTECTED_TAG_KEY = 'credit-guard:protected';
+export const OPT_IN_TAG_KEY = 'credit-guard:opt-in';
+
+export type LiveTagProtection =
+  | { readonly kind: 'clear' }
+  | { readonly kind: 'protected' | 'opted-out' | 'unreadable'; readonly detail: string };
+
+/**
+ * Fresh tag gate (A01). The trusted intent says the target was actionable at setup; live tags can
+ * only narrow that. `credit-guard:protected=true` or an explicit `credit-guard:opt-in=false` refuses
+ * the write, and a tag read that fails also refuses (fail closed).
+ */
+export async function checkLiveTagProtection(
+  client: Pick<LambdaConcurrencyControlClient, 'getProtectionTags'>,
+  functionName: string,
+): Promise<LiveTagProtection> {
+  let tags: Readonly<Record<string, string>>;
+  try {
+    tags = await client.getProtectionTags({ functionName });
+  } catch (error) {
+    return {
+      kind: 'unreadable',
+      detail: `live tags could not be read (${error instanceof Error ? error.name : 'error'}); failing closed`,
+    };
+  }
+  if (String(tags[PROTECTED_TAG_KEY] ?? '').trim().toLowerCase() === 'true') {
+    return { kind: 'protected', detail: `live tag ${PROTECTED_TAG_KEY}=true` };
+  }
+  if (String(tags[OPT_IN_TAG_KEY] ?? '').trim().toLowerCase() === 'false') {
+    return { kind: 'opted-out', detail: `live tag ${OPT_IN_TAG_KEY}=false` };
+  }
+  return { kind: 'clear' };
 }
 
 export function resolveAwsLambdaFunctionName(functionNameOrResourceId: string): string {
@@ -178,6 +215,15 @@ export function createAwsSdkLambdaConcurrencyControlClient(params: {
   }
 
   return {
+    async getProtectionTags(input): Promise<Readonly<Record<string, string>>> {
+      return executeReadScoped(async () => {
+        const validatedName = resolveAwsLambdaFunctionName(input.functionName);
+        const resource = `arn:aws:lambda:${region}:${expectedAwsAccountId}:function:${validatedName}`;
+        const res = await readSdkClient.send(new ListTagsCommand({ Resource: resource }));
+        return { ...(res.Tags ?? {}) };
+      });
+    },
+
     async getConcurrencyState(input): Promise<LambdaConcurrencySnapshot> {
       return executeReadScoped(() =>
         readVerifiedState(readSdkClient, input.functionName, input.observedAtUtc),

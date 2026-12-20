@@ -61,4 +61,13 @@ describe('EC2 response IAM (owner decision Dec 20: opted-in Stop/Start only)', (
     expect(serialized).toContain('credit-guard-ec2-state-ec2-pilot');
     expect(serialized).toContain('"CREDIT_GUARD_EC2_ARMED":"false"');
   });
+  it('pins the EC2 state rule invoke permission to a literal rule ARN (no GetAtt; live rollback Dec 20)', () => {
+    const template = synthCreditGuardS02ResponseTemplate({ ...scope, enableEc2Response: true });
+    const resources = (template['Resources'] ?? {}) as Record<string, { Type?: string; Properties?: Record<string, unknown> }>;
+    const perms = Object.values(resources).filter(
+      (r) => r.Type === 'AWS::Lambda::Permission' && r.Properties?.['Principal'] === 'events.amazonaws.com',
+    );
+    const ec2Perm = perms.find((r) => JSON.stringify(r.Properties?.['SourceArn']).includes('credit-guard-ec2-state-ec2-pilot'));
+    expect(ec2Perm?.Properties?.['SourceArn']).toBe('arn:aws:events:us-east-1:111122223333:rule/credit-guard-ec2-state-ec2-pilot');
+  });
 });
