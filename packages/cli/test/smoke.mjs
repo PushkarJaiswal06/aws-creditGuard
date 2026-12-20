@@ -21,6 +21,9 @@ const call = (args, status = 0, extra = {}) => {
 const apply = ' --apply --confirm 111122223333';
 test('installed CLI works outside a checkout with no build tool or AWS connection', () => {
   assert.match(call('--help'), /setup/);
+  assert.match(call('iam --account 111122223333 --with-demo-workload --out policies'), /CreditGuard-guard-Boundary/);
+  assert.ok(existsSync(join(home,'policies','CreditGuard-guard-Deploy.json')));
+  assert.match(call('iam --account 123',1), /12 digits/);
   assert.match(call('setup --alias s02-pilot',1), /reserved/);
   assert.match(call('status',1,{CG_ROOT:'true'}), /non-root/);
   assert.match(call('discover --apply',1), /Read-only/);
@@ -53,5 +56,25 @@ test('installed CLI works outside a checkout with no build tool or AWS connectio
   assert.match(call('uninstall' + apply), /Removed AWS/);
   assert.match(call('status'), /absent/);
   assert.match(call('setup --email test@example.org --with-demo-workload --no-schedule --monthly-budget 20' + apply,0,{CG_PAID:'1'}), /schedule: DISABLED/);
+  assert.match(call('uninstall' + apply), /Removed AWS/);
+  assert.match(call('setup --scoped-iam --with-demo-workload --email test@example.org' + apply), /Dashboard:/);
+  const verifyRoles = file => {
+    const resources = Object.values(JSON.parse(readFileSync(join(privateDir,file))).Resources);
+    const roles = resources.filter(r=>r.Type==='AWS::IAM::Role');
+    assert.ok(roles.length);
+    for (const {Properties:p} of roles) {
+      assert.equal(p.PermissionsBoundary,'arn:aws:iam::111122223333:policy/CreditGuard-guard-Boundary');
+      assert.equal(p.Path,'/credit-guard/guard/');
+    }
+    return resources;
+  };
+  verifyRoles('bounded-workload.json');
+  verifyRoles('console-template.json');
+  const bounded = verifyRoles('response-template.json');
+  assert.ok(bounded.some(r=>r.Type==='AWS::ApiGatewayV2::Stage'));
+  assert.equal(bounded.find(r=>r.Type==='AWS::Cognito::UserPool').Properties.UserPoolTags.CreditGuardInstall,'guard');
+  assert.equal(bounded.filter(r=>r.Type==='AWS::Lambda::Function' && r.Properties.FunctionName.startsWith('CreditGuardS02-guard_')).length,10);
+  assert.match(call('upgrade' + apply), /Dashboard:/);
+  verifyRoles('response-template.json');
   assert.match(call('uninstall' + apply), /Removed AWS/);
 });

@@ -35,7 +35,7 @@ jobs:
       - run: pnpm build
       - run: pnpm typecheck
       - run: pnpm test
-      - run: node --test scripts/s02-preflight.test.mjs packages/cli/test/ci-release.test.mjs
+      - run: node --test scripts/s02-preflight.test.mjs packages/cli/test/ci-release.test.mjs packages/cli/test/iam.test.mjs
       - run: pnpm synth:infra > "$RUNNER_TEMP/infra.txt"
       - name: Install the npm archive and test with mock AWS
         id: pack

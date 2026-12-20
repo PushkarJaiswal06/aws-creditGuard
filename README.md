@@ -75,6 +75,8 @@ node infra/dist/s02-deploy-app.js        # S02 deploy app
 
 ## Install on your AWS account
 
+For a new team account, [generate scoped deployment permissions](packages/cli/README.md#scoped-installation) first. Use `setup --scoped-iam` with those policies. This mode blocks Lambda pause and EC2 stop/start even if armed.
+
 Use Node 22+, npm and AWS CLI v2 with your own authenticated deployment profile in us-east-1. Replace **team** with your profile name. This command previews the proposed install and asks before creating billable AWS resources.
 
 ~~~sh

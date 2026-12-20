@@ -15,7 +15,7 @@ function file(name) {
   return path;
 }
 const copy = name => copyFileSync(join(repo, name), file(name));
-for (const name of ['cli.mjs', 'README.md']) copyFileSync(join(here, name), file(name));
+for (const name of ['cli.mjs', 'iam.mjs', 'README.md']) copyFileSync(join(here, name), file(name));
 chmodSync(file('cli.mjs'), 0o755);
 copyFileSync(join(here, 'release.json'), file('package.json'));
 copy('infra/s02-pilot-workload.json');
@@ -71,10 +71,19 @@ for (const name of ['setup-guard', 'deploy-console', 'deploy-s02']) {
     change(/console\.log\(\x60\\nNext:.*$/m, '');
     change('!/^CreditGuardS02/i.test', '!/^(CreditGuardS02|credit-guard-console-)/i.test');
   } else if (name === 'deploy-console') {
+    change('JSON.stringify(t, null, 2)', "JSON.stringify(process.env.CREDIT_GUARD_SCOPED_IAM === 'true' ? restrictTemplate(t, account, alias) : t, null, 2)");
     change(/await step\('Bundle console Lambda'[^]*?\n\}\);/, '');
     change("resolve('services/dashboard/dist/lambda-console')", "asset('services/dashboard/dist/lambda-console')");
     change(/console\.log\(\x60Next: node scripts\/deploy-s02.*$/m, '');
   } else {
+    change('const body = readFileSync(templatePath);', `if (process.env.CREDIT_GUARD_SCOPED_IAM === 'true') {
+    const bounded = restrictTemplate(JSON.parse(readFileSync(templatePath, 'utf8')), account, ALIAS);
+    if (name === WORKLOAD_STACK) templatePath = join(PRIV, 'bounded-workload.json');
+    writeFileSync(templatePath, JSON.stringify(bounded));
+  }
+  const body = readFileSync(templatePath);`);
+    change("CREDIT_GUARD_S02_MANUAL_STAGE: 'true'", "CREDIT_GUARD_S02_MANUAL_STAGE: process.env.CREDIT_GUARD_SCOPED_IAM === 'true' ? 'false' : 'true'");
+    change("await step('Ensure $default API stage'", "if (process.env.CREDIT_GUARD_SCOPED_IAM !== 'true') await step('Ensure $default API stage'");
     change("resolve('infra/s02-pilot-workload.json')", "asset('infra/s02-pilot-workload.json')");
     change("mkdtempSync(join(tmpdir(), 'cg-synth-'))", "mkdtempSync(join(PRIV, 'cg-synth-'))");
     change(/if \(!flag\('skip-build'\)\).*?\n/, '');
@@ -98,7 +107,8 @@ for (const name of ['setup-guard', 'deploy-console', 'deploy-s02']) {
 }`);
     change(/console\.log\('Next: apply trusted bootstrap.*$/m, '');
   }
-  body = body.trimEnd();
+  body = body.trimEnd().replace(/^#!.*\n/, '');
+  if (name !== 'setup-guard') body = "import { restrictTemplate } from '../iam.mjs';\n" + body;
   writeFileSync(file(path), "import { fileURLToPath } from 'node:url';\nconst asset = name => fileURLToPath(new URL('../' + name, import.meta.url));\n" + body.replace(/^#!.*\n/, '') + '\n');
 }
 console.log(out);

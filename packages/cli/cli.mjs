@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { createInterface } from 'node:readline/promises';
+import { generate, scope } from './iam.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const version = JSON.parse(readFileSync(join(root, 'package.json'))).version;
@@ -13,6 +14,8 @@ const region = 'us-east-1';
 const help = [
   'Credit Guard ' + version + ' | ' + region,
   'credit-guard setup | discover | status | dashboard | upgrade | uninstall',
+  'credit-guard iam --account 12_DIGITS [--with-demo-workload] [--alias guard] [--out DIR]',
+  '  --scoped-iam         setup with the generated monitoring-only role boundary',
   '  --profile NAME       AWS CLI v2 profile (defaults to AWS_PROFILE or default)',
   '  --alias NAME         installation name (default guard)',
   '  --email ADDRESS      Cognito operator and SNS delivery address for setup',
@@ -51,12 +54,19 @@ async function main() {
     allowPositionals: true, options: {
       profile: string, alias: string, email: string, 'monthly-budget': string,
       'no-schedule': bool, 'no-ec2': bool, 'with-demo-workload': bool,
-      apply: bool, confirm: string, help: bool, version: bool,
+      apply: bool, confirm: string, help: bool, version: bool, account: string, out: string, 'scoped-iam': bool,
     },
   });
   const [cmd] = positionals;
   if (opt.version) return console.log(version);
   if (!cmd || opt.help || cmd === 'help') return console.log(help);
+  if (cmd === 'iam') {
+    check(positionals.length === 1 && Object.keys(opt).every(k => ['alias','account','out','with-demo-workload'].includes(k)), 'iam only generates local files. Use --account, --alias, --out and --with-demo-workload.');
+    const alias = opt.alias ?? 'guard';
+    scope(opt.account, alias);
+    return generate(opt.account,alias,!!opt['with-demo-workload'],opt.out ?? join(homedir(),'.credit-guard','iam',alias));
+  }
+  check(!('account' in opt || 'out' in opt) && (!opt['scoped-iam'] || cmd === 'setup'), 'Use --account and --out only with iam, and --scoped-iam only with setup.');
   check(positionals.length === 1 && ['setup','discover','status','dashboard','upgrade','uninstall'].includes(cmd), 'Unknown command. See --help.');
   const installing = cmd === 'setup' || cmd === 'discover';
   const readOnly = ['discover','status','dashboard'].includes(cmd);
@@ -89,7 +99,7 @@ async function main() {
     }
   }
   const { Account: account, Arn: arn } = aws(['sts','get-caller-identity']);
-  check(/^\d{12}$/.test(account) && arn?.split(':')[4] === account && !arn.endsWith(':root'), 'Use an authenticated, non-root deployment profile.');
+  check(/^\d{12}$/.test(account) && arn?.split(':')[4] === account && !arn.endsWith(':root'), 'Use an authenticated, non-root deployment profile. Run credit-guard iam --account 12_DIGITS to prepare scoped policies offline.');
   if (opt.confirm) check(opt.confirm === account && opt.apply, 'Expected --apply and --confirm with the active AWS account.');
   console.log('Credit Guard • ' + alias + ' • ' + region + ' • account ending ' + account.slice(-4));
   const base = join(homedir(), '.credit-guard', account, region);
@@ -147,6 +157,12 @@ async function main() {
     if (cmd === 'discover') return;
   }
   const state = existsSync(receipt) ? read(receipt) : null;
+  const scoped = installing ? !!opt['scoped-iam'] : state?.scoped === true;
+  if (scoped) {
+    scope(account,alias);
+    env.CREDIT_GUARD_SCOPED_IAM = 'true';
+    console.log('Scoped IAM: the runtime boundary denies Lambda concurrency changes and EC2 Stop/Start.');
+  }
   const demo = installing ? Boolean(opt['with-demo-workload']) : state?.demo;
   const names = [consoleName, response, ...(demo ? [workload] : [])];
   const stacks = names.map(stack);
@@ -161,7 +177,7 @@ async function main() {
     console.log('Creates IAM roles, response stack, private assets, hosted HTTPS console, MFA invitation and SNS subscription.'
       + (demo ? ' Includes dedicated demo queue and function.' : '') + ' AWS charges may apply. Ask mode, remediation disarmed.');
     if (!await authorize('install')) return;
-    writeFileSync(receipt, JSON.stringify({ account, alias, demo, ids: {}, phase: 'setup' }), {mode:0o600,flag:'wx'});
+    writeFileSync(receipt, JSON.stringify({ account, alias, demo, scoped, ids: {}, phase: 'setup' }), {mode:0o600,flag:'wx'});
     run('scripts/setup-guard.mjs', [...setup, '--apply']);
   } else {
     check(state?.account === account && state.alias === alias, 'No matching CLI installation record on this computer.');
