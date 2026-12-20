@@ -2,7 +2,17 @@
 
 Goal: prove that Credit Guard installs on an account we did not build it in, with one command, and starts watching in real time. You run everything with **your own** AWS credentials on **your own** laptop. Do not share keys, account IDs or emails in chat or in the repo: send only the report at the bottom.
 
-Time budget: about 30 minutes of your time. The install target is **under 15 minutes** from clone to signed-in console.
+Time budget: about 30 minutes of your time. The install target is **under 15 minutes** from command to signed-in console.
+
+## Recommended npm install
+
+Use Node 22+, npm, AWS CLI v2 and your own non-root profile with deployment permissions. No checkout, Git or pnpm required. Record the version from --help and pin that version in place of next if you repeat the trial. Replace team with your profile. Paid users must add --monthly-budget with their monthly USD amount.
+
+~~~sh
+npx --yes @pushkar06/credit-guard@next setup --profile team --with-demo-workload
+~~~
+
+Confirm only after reviewing the account, costs and resources. Confirm SNS, accept the Cognito invitation, enroll MFA and sign in at the printed hosted URL. Verify status with **npx --yes @pushkar06/credit-guard@next status --profile team**. Check that scheduled evidence refreshes. Keep the installation state on this machine. If removing the isolated trial, review **npx --yes @pushkar06/credit-guard@next uninstall --profile team** before confirming deletion of its stacks and history. Report command-to-console time in section 5. Label untested burst detection as pending. The commands in sections 1–4 are for a separate source install only.
 
 ## 1. Before you start (5 min)
 

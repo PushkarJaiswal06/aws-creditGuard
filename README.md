@@ -38,7 +38,7 @@ Requires Node 22 and pnpm 10. Everything below uses fixture prices and synthetic
 pnpm install --frozen-lockfile
 pnpm build
 pnpm typecheck
-pnpm test                                  # 41 files, 210 tests
+pnpm test
 node --test scripts/s02-preflight.test.mjs # 13 tests
 ```
 
@@ -75,7 +75,15 @@ node infra/dist/s02-deploy-app.js        # S02 deploy app
 
 ## Install on your AWS account
 
-**Testing the standalone CLI?** If you have the reviewed release candidate tarball, follow the [no-checkout installation guide](docs/release/cli.md). It installs the agent and hosted console together with Node 22, npm and AWS CLI v2. The npm package is unpublished and the second-account test is pending. The source-based path follows below.
+Use Node 22+, npm and AWS CLI v2 with your own authenticated deployment profile in us-east-1. Replace **team** with your profile name. This command previews the proposed install and asks before creating billable AWS resources.
+
+~~~sh
+npx --yes @pushkar06/credit-guard@next setup --profile team --with-demo-workload
+~~~
+
+For Paid accounts add **--monthly-budget 50** with your actual USD budget. Omit **--with-demo-workload** if you already have an eligible target. The [published CLI](https://www.npmjs.com/package/@pushkar06/credit-guard) includes the hosted dashboard. A second-account install is still pending verification. See the [teammate checklist](docs/planning/teammate-install-checklist.md) and [release workflow](packages/cli/PUBLISHING.md).
+
+### Alternative installation from source
 
 One command installs Credit Guard into an AWS account in `us-east-1` and starts watching it in Ask mode with dry-run on and every write disarmed. Run it with your own credentials. Nothing is shared with anyone else.
 

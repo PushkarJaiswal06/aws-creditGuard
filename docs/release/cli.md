@@ -1,6 +1,6 @@
 # Credit Guard CLI release candidate
 
-The CLI installs the response stack and hosted console in a separate account in us-east-1. This is an unpublished npm tarball. The registry name is provisional. Do not use the live pilot account for a release test. Never share a profile, state directory or keys.
+The CLI installs the response stack and hosted console in a separate account in us-east-1. The public package is @pushkar06/credit-guard. Use @next for the newest validated main build. See [publishing](../../packages/cli/PUBLISHING.md) and [setup](../../README.md#install-on-your-aws-account). The following manual tarball procedure is for offline release review. Do not use the live pilot account for a release test. Never share a profile, state directory or keys.
 
 ## Teammate test · FR-01 and P6
 

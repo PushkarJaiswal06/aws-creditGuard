@@ -1,5 +1,11 @@
 # Workstream handoffs
 
+## R27 · Codex takeover after Claude limit
+
+Dec 20 · R27 · Hosted parity and S02 safety. Claude deployed both stacks and the ten-handler script correction reached main in 6d62dc1. Codex updated the existing response stack only (106 s). All ten AWS worker digests match the tested ZIP, Lambda and EC2 writes disarmed, bootstrap ready, dry-run true, five-minute schedule enabled, SNS confirmed. Hosted shell 200, unsigned incidents and approval API 401, foreign origin 403. No workload action, new stack or test burst. Incremental cost unmeasured, within the existing USD 5 authorization scope. Build, typecheck, 43 files / 232 tests, 15 Node preflight and release tests, and offline synth passed. The live tag gate now requires opt-in for Undo too. Removal while paused requires manual review. See [hosted parity](hosted-parity.md) and [recording run sheet](demo-script.md).
+
+No pending nine-worker change. npm next.3.1 started via npx before the Undo patch. Verify the newer main build on npm before teammate testing. Next, owner MFA checks in hosted-parity.md, P6 second account and recording. Check the existing EC2 timer before creating anything. Earlier ownership and timings below are historical.
+
 ## Parallel work · December 20 · 16:40 IST · Claude and Codex
 
 The owner split the remaining work. Both agents share this working tree, so file ownership is strict.
