@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { PRICE_CATALOG_V1 } from '@credit-guard/estimator';
+import { DEFAULT_POLICY_VERSION, PRICE_CATALOG_V1 } from '@credit-guard/estimator';
 import { buildSetupBootstrapDocument, validateBootstrapConfiguration, type LiveTargetFacts } from '@credit-guard/response';
 
 // FR-01/FR-02 one-command setup: live facts -> trusted bootstrap, Ask mode + dry-run.
@@ -44,6 +44,12 @@ describe('One-command setup bootstrap document', () => {
     expect(doc.controlState.dryRun).toBe(true);
     expect(doc.funding.accountMode).toBe('free');
     expect(doc.intent.resourceId).toBe('lambda:clip-processor');
+  });
+
+  it('writes the policy version that proposals and approvals carry (live regression, Dec 20)', () => {
+    // A mismatch made the executor refuse a real MFA approval with denied-digest-mismatch (A04).
+    const doc = buildSetupBootstrapDocument(facts(), options);
+    expect(doc.controlState.policyVersion).toBe(DEFAULT_POLICY_VERSION);
   });
 
   it('uses a manual monthly budget for Paid accounts and refuses without one', () => {

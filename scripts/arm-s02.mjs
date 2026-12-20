@@ -3,7 +3,7 @@
 // 60 minutes, by setting the kill-switch environment on the two writing workers
 // (ExecuteCapWorker, ExecuteUndoWorker). Owner's typed authorization required.
 //
-//   node scripts/arm-s02.mjs --account <id> [--profile p]                 # show current arming state (read-only)
+//   node scripts/arm-s02.mjs --account <id> [--alias a] [--profile p]     # show current arming state (read-only)
 //   node scripts/arm-s02.mjs --account <id> --arm --minutes 45 --confirm-arn <exact allowed ARN>
 //   node scripts/arm-s02.mjs --account <id> --arm --minutes 30 --ec2 --confirm-ec2 opted-in-only
 //   node scripts/arm-s02.mjs --account <id> --disarm
@@ -44,7 +44,11 @@ const aws = (cmd) =>
 const id = aws(['sts', 'get-caller-identity']);
 if (id.Account !== account) throw new Error('Caller account does not match --account');
 
-const resources = JSON.parse(readFileSync(resolve('cdk.out/s02-private/response-resources.json'), 'utf8'));
+// Installs other than the pilot keep their private files under cdk.out/private-<alias>.
+const alias = opt('alias') ?? 's02-pilot';
+if (!/^[a-z0-9-]{3,32}$/.test(alias)) throw new Error('--alias must be 3-32 lowercase letters, digits or hyphens');
+const PRIV = resolve(alias === 's02-pilot' ? 'cdk.out/s02-private' : `cdk.out/private-${alias}`);
+const resources = JSON.parse(readFileSync(resolve(PRIV, 'response-resources.json'), 'utf8'));
 const workers = resources.filter(
   (r) => r.ResourceType === 'AWS::Lambda::Function' && /^(ExecuteCapWorker|ExecuteUndoWorker)/.test(r.LogicalResourceId),
 );
@@ -103,6 +107,6 @@ for (const s of state) {
 console.log(flag('arm') ? '\nARMED (read back):' : '\nDISARMED (read back):');
 show();
 writeFileSync(
-  resolve('cdk.out/s02-private/arming-log.json'),
+  resolve(PRIV, 'arming-log.json'),
   JSON.stringify({ atUtc: new Date().toISOString(), action: flag('arm') ? 'arm' : 'disarm', ...next }, null, 2),
 );

@@ -8,6 +8,7 @@ import {
   type AuthenticatedActor,
   type Funding,
 } from '@credit-guard/contracts';
+import { DEFAULT_POLICY_VERSION } from '@credit-guard/estimator';
 import { buildDefaultCedarPolicySet } from './cedar-policy.js';
 import type { BootstrapConfigDocument } from './config-bootstrap.js';
 
@@ -164,7 +165,9 @@ export function buildSetupBootstrapDocument(facts: LiveTargetFacts, options: Set
     updatedAtUtc: observedAtUtc,
   });
 
-  const policyVersion = 'setup-ask-v1';
+  // Must equal the version the detector stamps on proposals (and so on approvals):
+  // the executor refuses an approval whose policyVersion differs from the trusted control.
+  const policyVersion = DEFAULT_POLICY_VERSION;
   const controlState = parseResponseControlState({
     schemaVersion: SCHEMA_VERSION_V1,
     accountAlias: options.accountAlias,

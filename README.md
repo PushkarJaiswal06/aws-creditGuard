@@ -73,9 +73,36 @@ node infra/dist/synth-cli.js --s02       # S02 response stack
 node infra/dist/s02-deploy-app.js        # S02 deploy app
 ```
 
-## Deploying to AWS
+## Install on your AWS account
 
-Install on any AWS account (us-east-1, one x86 Lambda) with one command: `node scripts/setup-guard.mjs --account <12-digit> --target-function <lambda> --operator-email <email> --apply` (add `--monthly-budget <USD>` on Paid accounts). It deploys the Guard disarmed, learns the Lambda's 7-day baseline from CloudWatch, reads live prices and Free-plan credits, emails the operator a Cognito invite (they set their own password and MFA), and writes verified trusted config in Ask mode with dry-run on. Tested end to end on the pilot account only (114 s).
+One command installs Credit Guard into an AWS account in `us-east-1` and starts watching it in Ask mode with dry-run on and every write disarmed. Run it with your own credentials. Nothing is shared with anyone else.
+
+**You need:** Node 22, pnpm 10, AWS CLI v2, an email address for the operator, and credentials allowed to create CloudFormation stacks, IAM roles, Lambda, DynamoDB, Step Functions, API Gateway, Cognito, SNS, EventBridge and S3 (an administrator profile is simplest for the install; the Guard's own runtime roles are least-privilege). Bedrock access to `amazon.nova-micro-v1:0` is optional: without it the investigator uses its deterministic fallback.
+
+```sh
+git clone https://github.com/PushkarJaiswal06/aws-creditGuard.git && cd aws-creditGuard
+pnpm install --frozen-lockfile && pnpm build
+
+# 1. Plan (read-only): shows every Lambda and EC2 instance it will watch and the account mode.
+node scripts/setup-guard.mjs --account <12-digit-id> --operator-email <you@example.com> \
+     --with-demo-workload --enable-schedule --profile <your-profile>
+
+# 2. Install (about 4-5 minutes): add --apply to the same command.
+node scripts/setup-guard.mjs --account <12-digit-id> --operator-email <you@example.com> \
+     --with-demo-workload --enable-schedule --profile <your-profile> --apply
+
+# 3. Open the console on http://localhost:4174 (Cognito sign-in with password + TOTP MFA).
+node scripts/start-live-dashboard.mjs --profile <your-profile>
+```
+
+- **Account mode** is read from the Free Tier API. Free-plan accounts track credit runway automatically. On a Paid account add `--monthly-budget <USD>`; setup refuses to continue without it.
+- **What it watches:** every x86 Lambda in the region (up to 20) and every EC2 instance. `--with-demo-workload` adds Credit Guard's own demo Lambda + SQS queue so you can trigger a spike safely.
+- **What it may act on:** only resources you opt in. `--opt-in fn1,fn2` and `--opt-in-ec2 i-...` tag them `credit-guard:opt-in=true`. Anything tagged `credit-guard:protected=true`, ASG/Spot members and the Guard's own resources are never acted on.
+- **After install:** confirm the SNS subscription email (incident alerts), then sign in with the temporary password from the Cognito invite and set up TOTP.
+- **Arming a live action** is a separate, time-boxed step (at most 60 minutes): `node scripts/arm-s02.mjs --account <id> --arm --minutes 30 --ec2 --confirm-ec2 opted-in-only` for EC2 Stop/Start, or `--confirm-arn <exact Lambda ARN>` for a Lambda pause. Each action still needs your MFA approval of the exact proposal in the console. `--disarm` ends it early.
+- **Remove it:** `node scripts/uninstall-guard.mjs --account <id> --include-demo-workload --apply` deletes the stacks and the private bucket. Your own workloads are not changed. Use `--alias <name>` with `arm-s02`, `start-live-dashboard` and `uninstall-guard` if setup printed a non-default alias.
+
+## Deploying the pilot
 
 Live deployment is a gated, human-authorized step. One command deploys the pilot disarmed (no CDK bootstrap needed): `node scripts/deploy-s02.mjs --account <12-digit> --profile <profile>` prints the plan, and adding `--apply` builds, publishes a content-addressed worker bundle to a private bucket, creates or updates the stack with mutations off and the schedule disabled, adds the API stage and email subscription, and checks bootstrap readiness (about two minutes). `node services/response/dist/guard-cost-cli.js` measures the Guard's own cost over a window. Follow the [S02 live pilot runbook](docs/planning/s02-live-pilot-runbook.md) and the [preflight guide](docs/planning/s02-preflight.md): read-only preflight, deploy disarmed with the schedule disabled, bootstrap configuration with `pnpm bootstrap:s02 --dry-run` then `--verify-only`, arm one ARN for one bounded run, verify, undo, disarm and tear down with `scripts/teardown.ps1`. Keep account IDs, emails, ARNs and raw logs out of tracked files.
 
