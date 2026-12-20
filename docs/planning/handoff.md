@@ -4,7 +4,7 @@
 
 - **What changed.** ce3f721: R29 boundary fix applied (opt-in-only Lambda concurrency and EC2 Stop/Start, protected and Guard denies), `iam --apply/--remove` (one command creates the bounded deployer and a local profile; root allowed only for this), `demo status|burst|live|safe` in the npm CLI, `bootstrap-cli --set-dry-run on|off`. 3299a28: alert-only Bedrock token-spend detector (`services/response/src/bedrock-spend.ts`), `/api/bedrock`, `BedrockPanel.tsx`, `scripts/send-bedrock-burst.mjs`, `tests/scenarios/bedrock-spend.test.ts`.
 - **Live.** Response stack and console redeployed 14:27–14:31 UTC (disarmed, dry-run on, schedule enabled). Bedrock burst 14:33 UTC → alert 14:37:43 UTC (65.53×). iamtest IAM apply/simulate/remove on our account, zero leftovers. Evidence: evidence-log R30, ledger B1–B3, C1–C3.
-- **Where to start.** Teammate: [teammate-install-checklist.md](teammate-install-checklist.md) (npm only, pin `0.1.0-next.9.1` or a later `@next` that includes 3299a28 for Bedrock). Recording: [demo-script.md](demo-script.md).
+- **Where to start.** Teammate: [teammate-install-checklist.md](teammate-install-checklist.md) (npm only, pin `0.1.0-next.10.1` (published 14:38 UTC from 3299a28, includes Bedrock)). Recording: [demo-script.md](demo-script.md).
 - **Commands run.** `pnpm build`, `typecheck`, `test` (45 files, 247 tests), CLI/preflight node tests 19/19, `synth:infra`, deploy-s02 and deploy-console with the admin profile.
 - **Open.** P6 teammate run; our pilot Lambda is protected until 22:27 IST (two INTENT windows), so the armed Lambda pause on our account waits until then; Bedrock is alert-only by design (no action catalog entry); NAT, RDS, Logs and API Gateway stay local-only.
 
