@@ -23,6 +23,7 @@ const path = resolve(directory, `assembly/CreditGuardS02ResponseStack-${alias}.t
 const template = JSON.parse(readFileSync(path, 'utf8'));
 const bucket = `credit-guard-${alias}-${account}`;
 let functions = 0;
+const handlers = [];
 for (const resource of Object.values(template.Resources)) {
   if (resource.Type === 'AWS::Lambda::Function') {
     const props = resource.Properties;
@@ -39,6 +40,7 @@ for (const resource of Object.values(template.Resources)) {
       throw new Error('Scheduled investigator target mismatch');
     }
     props.Code = { S3Bucket: bucket, S3Key: key };
+    handlers.push(props.Handler);
     functions++;
   }
   if (resource.Type === 'AWS::Events::Rule' &&
@@ -47,7 +49,15 @@ for (const resource of Object.values(template.Resources)) {
     throw new Error('Scheduled investigation must start disabled');
   }
 }
-if (functions !== 9) throw new Error('Unexpected worker count');
+// Exact worker inventory: every handler once, nothing extra. The operator-write
+// worker serves hosted guardrail and settings writes behind the JWT + MFA route.
+const expectedHandlers = ['initCallback', 'approvalEndpoint', 'retryOutboxDelivery', 'scheduledInvestigator',
+  'consumeAndLock', 'executeCap', 'recoverAmbiguous', 'verifyFollowUp', 'executeUndo', 'operatorWrite']
+  .map((h) => `index.${h}Handler`).sort();
+if (functions !== expectedHandlers.length ||
+    JSON.stringify([...handlers].sort()) !== JSON.stringify(expectedHandlers)) {
+  throw new Error('Unexpected worker count');
+}
 if (process.env.CREDIT_GUARD_S02_MANUAL_STAGE === 'true') {
   // CloudFormation's API Gateway V2 stage provider adds system tags and can
   // require an undocumented TagResource IAM action on the stage collection.
