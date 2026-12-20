@@ -108,3 +108,14 @@
 - New, uncommitted for owner review: `scripts/deploy-s02.mjs` (FR-01, ~120 s disarmed redeploy), `services/response/src/guard-operating-cost.ts` + `guard-cost-cli.ts` + dashboard tab (FR-26, live), `services/response/src/intent-guardrails.ts` + `/api/intent-guardrails` + drawer controls (FR-02/17, conservative-only), HeroStrip horizon text fix.
 - Evidence: claims-ledger rows I3, R11a, R11b, R14, R15, A4, A7, A8; evidence-log R22. 31 files / 160 tests pass.
 - Next (needs owner at 10:00 IST): fresh burst; owner clicks Approve on the dry-run proposal to show the Cedar refusal; owner's typed go-ahead to arm one ARN for <= 60 min for live Pause -> verify -> Undo -> verify -> disarm; live guardrail write demo; video; teardown (both stacks, manual stage + email subscription, private bucket, probe logs; admin removes the two temporary deployer policies).
+
+---
+
+## 7. Production agent checkpoint (Dec 20, ~15:30 IST)
+
+- Owner unfroze scope on Dec 20 (see AGENTS.md "Owner decision"): fleet discovery, EC2 forgotten-instance Stop/Start with Undo, installs on other accounts. Admin profile used only on Credit Guard stacks and Credit Guard–tagged test resources.
+- Live and verified (claims ledger E1–E5, P1, P5, R12, D11; evidence log R23, R24): idle EC2 stop/undo with MFA; scheduled Lambda spike detection in 4 m 15 s; live Lambda pause to 0 and exact undo; live Free-plan credit read on every sweep.
+- Bugs found only live and fixed with tests: rolling window never proposed a spike from idle (aligned 5-minute bucket); setup wrote `setup-ask-v1` so the executor refused real approvals (A04); dashboard never enabled Undo because cloud workers do not advance the execution snapshot (derive from approval + operation records); EC2 cooldown reset by Undo's new LaunchTime; redeploys switched the schedule off.
+- Current live state: both stacks deployed, mutations disarmed (read back), trusted control dry-run ON, 5-minute schedule ENABLED, EC2 state rule ENABLED, demo t3.micro running (terminate at teardown). Dashboard: `node scripts/start-live-dashboard.mjs --profile credit-guard-deployer`.
+- Teammate path: README "Install on your AWS account" (`setup-guard.mjs`, `start-live-dashboard.mjs`, `arm-s02.mjs --alias`, `uninstall-guard.mjs`). Not yet run on a second account (P6).
+- Known gaps: cloud workers still do not update the execution snapshot (dashboard derives around it); one-open-proposal gate holds until expiry after a decline; Phase 5 informational detectors (NAT, Logs, API Gateway) not built; Paid-plan path not exercised live.

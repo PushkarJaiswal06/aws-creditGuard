@@ -4,17 +4,17 @@ Credit Guard is a self-hosted AWS cost guard for Free-plan builders, Paid-plan d
 
 It was built for AWS Winter Hacks 2026. The demo story follows a campus winter-fest tech lead whose overnight rehearsal clip processor starts burning through the credits reserved for tomorrow's livestream.
 
-> **Status.** Every claim in this README carries an evidence status in the [claims ledger](docs/planning/claims-ledger.md). In short: EC2 lifecycle ingestion and pricing have run live on AWS. On the live, disarmed S02 pilot, a real Lambda spike was detected, the Strands investigator ran on Bedrock under its own role, a dry-run pause proposal opened, the SNS email arrived in under a minute, and the approval workflow waited for the MFA operator. The Guard's own running cost is measured live. The full act, verify and undo loop runs locally against fixtures; the live Pause and Undo run is next.
+> **Status.** Every claim in this README carries an evidence status in the [claims ledger](docs/planning/claims-ledger.md). Verified live in the pilot account on December 20, 2026: the 5-minute schedule detected a real Lambda spike 4 min 15 s after it started and emailed a pause proposal; an MFA operator approved it; the executor re-checked Cedar, set reserved concurrency to 0, verified it by read-back, and Undo restored the exact prior state (unset) in 5 s. An idle opted-in EC2 instance was flagged at 31 minutes, stopped after MFA approval (verified in 28 s) and started again by Undo (verified in 11 s). Teammate installs on a second account and the Paid-plan path have not run live yet.
 
 ## What it does
 
-1. **Observe.** Read-only collectors ingest EC2 lifecycle events from EventBridge and Lambda usage from CloudWatch, and read Free-plan credit balance and expiry.
+1. **Observe.** Every 5 minutes, read-only sweeps cover every Lambda (up to 20) and every EC2 instance in the region; EC2 start/stop events arrive within seconds through EventBridge. The Free-plan credit balance is re-read on every sweep.
 2. **Estimate.** A versioned price catalog turns usage into hourly burn. The forecaster tracks Free-plan runway, Paid-plan budget exposure and promotional-credit grants separately, and labels coverage gaps instead of guessing.
 3. **Detect and investigate.** Deterministic detectors flag spikes and forgotten resources. A Strands agent with read-only tools writes the explanation, with a deterministic fallback when the model is unavailable or returns unsupported claims.
-4. **Propose and approve.** The proposal (for example, pause a Lambda by setting reserved concurrency to 0, or cap it at 2) is bound to an exact target and digest. A Cognito MFA operator approves it in the dashboard or from an SNS email link. Cedar policy is evaluated again before every write.
+4. **Propose and approve.** The proposal (pause a Lambda by setting reserved concurrency to 0 or cap it, or stop an idle EC2 instance) is bound to an exact target and digest. A Cognito MFA operator approves it in the dashboard or from an SNS email link. Cedar policy is evaluated again before every write.
 5. **Act, verify and undo.** A Step Functions workflow makes one effective change, reads it back, checks telemetry, and can restore the exact prior state (absent, zero or a positive value).
 
-Safety defaults: Ask mode and dry-run are on, mutations are disabled, protected workloads and the Guard's own resources are refused, and arming mutations allows exactly one Lambda ARN and expires after 60 minutes. See [action safety](docs/action-safety.md).
+Safety defaults: Ask mode and dry-run are on, mutations are disabled, protected workloads and the Guard's own resources are refused, and arming is time-boxed (at most 60 minutes) to exact opted-in Lambda ARNs or to EC2 instances tagged `credit-guard:opt-in=true`. Every action still needs an MFA approval of the exact proposal. See [action safety](docs/action-safety.md).
 
 ## Repository layout
 
@@ -38,7 +38,7 @@ Requires Node 22 and pnpm 10. Everything below uses fixture prices and synthetic
 pnpm install --frozen-lockfile
 pnpm build
 pnpm typecheck
-pnpm test                                  # 27 files, 147 tests
+pnpm test                                  # 39 files, 196 tests
 node --test scripts/s02-preflight.test.mjs # 13 tests
 ```
 
