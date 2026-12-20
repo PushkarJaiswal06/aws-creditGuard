@@ -326,10 +326,16 @@ export async function runEc2Sweep(options: Ec2SweepOptions): Promise<readonly Ec
       const active = incidentCases.find((c) =>
         (EC2_CASE_ACTIVE_STATUSES as readonly string[]).includes(c.status),
       );
-      const cooldownMs = (options.cooldownSeconds ?? 6 * 3600) * 1000;
-      const recent = incidentCases.some(
-        (c) => Date.parse(nowUtc) - Date.parse(c.createdAtUtc) < cooldownMs,
-      );
+      // Respect the operator: after Decline or Undo, stay quiet for the long cooldown.
+      // After an expiry or a refusal (e.g. dry-run), re-propose after a short pause.
+      const longCooldownMs = (options.cooldownSeconds ?? 6 * 3600) * 1000;
+      const shortCooldownMs = 15 * 60 * 1000;
+      const recent = incidentCases.some((c) => {
+        const ageMs = Date.parse(nowUtc) - Date.parse(c.updatedAtUtc);
+        return c.status === 'declined' || c.status === 'restored-verified'
+          ? ageMs < longCooldownMs
+          : ageMs < shortCooldownMs;
+      });
       let caseId: string | null = active?.caseId ?? null;
       let created = false;
       if (assessment?.proposal && assessment.status === 'awaiting-approval' && !active && !recent) {

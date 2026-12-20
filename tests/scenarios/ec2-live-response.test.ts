@@ -352,3 +352,53 @@ describe('EC2 forgotten-instance live path (R14-live, A-EC2)', () => {
     expect(calls).toEqual(['lambda']);
   });
 });
+
+describe('EC2 live Price List reader', () => {
+  it('reads SDK LazyJsonString entries and skips Multi-AZ EBS and non-shared compute rows', async () => {
+    const { createAwsSdkEc2PriceCatalogReader } = await import('@credit-guard/response');
+    const product = (usagetype: string, usd: string) =>
+      // The SDK wraps each entry in a String-like object, not a primitive string.
+      new String(
+        JSON.stringify({
+          product: { sku: `SKU-${usagetype}`, attributes: { usagetype } },
+          terms: { OnDemand: { t: { effectiveDate: '2026-12-01T00:00:00Z', priceDimensions: { d: { pricePerUnit: { USD: usd }, beginRange: '0' } } } } },
+        }),
+      );
+    const fake = {
+      async send(cmd: { input: { ServiceCode: string; Filters: Array<{ Field: string; Value: string }> } }) {
+        const f = Object.fromEntries(cmd.input.Filters.map((x) => [x.Field, x.Value]));
+        if (f['productFamily'] === 'Storage') {
+          return { PriceList: [product('EBS:VolumeUsage.MULTI_AZ_1.gp3', '0.1600000000'), product('EBS:VolumeUsage.gp3', '0.0800000000')] };
+        }
+        return { PriceList: [product('HostBoxUsage:t3.micro', '0.0000000000'), product('BoxUsage:t3.micro', '0.0104000000')] };
+      },
+    };
+    const reader = createAwsSdkEc2PriceCatalogReader({ client: fake as never });
+    const catalog = await reader.read({
+      region: 'us-east-1',
+      computeKeys: [{ instanceType: 't3.micro', operatingSystem: 'Linux', tenancy: 'shared' }],
+      volumeTypes: ['gp3'],
+      includePublicIpv4: false,
+      nowUtc: NOW,
+    });
+    const rates = Object.fromEntries(catalog!.rates.map((r) => [r.meter, r.ratePerUnitUsd]));
+    expect(rates).toEqual({ 'ec2-compute': '0.0104', 'ebs-storage': '0.08' });
+    expect(catalog!.rates.every((r) => r.source === 'aws-price-list-api')).toBe(true);
+  });
+});
+
+describe('EC2 re-proposal cooldown', () => {
+  it('re-proposes 15 minutes after a refusal but stays quiet for hours after a decline', async () => {
+    const ec2 = new FakeEc2([instance()]);
+    const { store, record } = await openCase(ec2);
+    const digest = record.assessment.proposal!.proposalDigest;
+    await decideEc2Case({ store, actor: actor(), accountAlias: alias, region, nowUtc: LATER, invokeExecutor: async () => {}, request: { kind: 'ec2', action: 'approve', caseId: record.caseId, proposalDigest: digest } });
+    await executeEc2Stop({ store, ec2, accountAlias: alias, region, arming: disarmed, clock: () => LATER }, record.caseId);
+    expect((await sweepOnce(store, ec2, [], '2026-12-20T10:15:00Z'))[0]!.created).toBe(false);
+    const again = await sweepOnce(store, ec2, [], '2026-12-20T10:21:00Z');
+    expect(again[0]!.created).toBe(true);
+
+    await decideEc2Case({ store, actor: actor(), accountAlias: alias, region, nowUtc: '2026-12-20T10:22:00Z', invokeExecutor: async () => {}, request: { kind: 'ec2', action: 'decline', caseId: again[0]!.caseId!, proposalDigest: (await store.getEc2Case(alias, region, again[0]!.caseId!))!.assessment.proposal!.proposalDigest } });
+    expect((await sweepOnce(store, ec2, [], '2026-12-20T12:00:00Z'))[0]!.created).toBe(false);
+  });
+});

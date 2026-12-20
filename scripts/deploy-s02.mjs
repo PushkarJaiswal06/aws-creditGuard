@@ -132,7 +132,17 @@ function outputs(name) {
 function deployTemplate(name, templatePath, tags) {
   const status = stackStatus(name);
   const verb = status === 'ABSENT' ? 'create-stack' : 'update-stack';
-  const r = aws(['cloudformation', verb, '--stack-name', name, '--template-body', `file://${templatePath}`,
+  const body = readFileSync(templatePath);
+  let templateArg = ['--template-body', `file://${templatePath}`];
+  if (body.length > 51200) {
+    // Inline bodies are limited to 51,200 bytes: stage larger templates in the private Guard
+    // bucket, content-addressed, and let CloudFormation read them with the caller's credentials.
+    const digest = createHash('sha256').update(body).digest('hex');
+    const key = `templates/${name}-${digest}.json`;
+    aws(['s3api', 'put-object', '--bucket', bucket, '--key', key, '--body', templatePath, '--content-type', 'application/json']);
+    templateArg = ['--template-url', `https://${bucket}.s3.${REGION}.amazonaws.com/${key}`];
+  }
+  const r = aws(['cloudformation', verb, '--stack-name', name, ...templateArg,
     '--capabilities', 'CAPABILITY_IAM', '--tags', ...tags], { allowFail: true });
   if (r.__error) {
     if (r.__error.includes('No updates are to be performed')) return 'no changes';

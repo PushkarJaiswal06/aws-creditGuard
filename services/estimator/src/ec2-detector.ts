@@ -1272,8 +1272,8 @@ export function evaluateEc2CreationIncident(
       proposalDigest,
     };
 
-    explanation = `Rehearsal EC2 instance (${inventoryItem.instanceSpecs.instanceType}) ran past its declared window ($${inventoryItem.totalHourlyRunningUsd.displayUsd}/hr). Stopping avoids $${proposal.expectedEffects.estimatedAvoidableCostUsd.displayUsd} compute over ${horizonHours}h while $${proposal.expectedEffects.stoppedResidualHorizonCostUsd.displayUsd} in EBS/IPv4 residual charges continue.`;
-    proposalDecisionReason = `Dry-run Ask proposal ${proposal.proposalId} recommends stopping opted-in EBS-backed rehearsal instance after its declared window: saves $${proposal.expectedEffects.estimatedAvoidableCostUsd.displayUsd} over ${horizonHours}h ($${inventoryItem.residualHourlyStoppedUsd.displayUsd}/hr residual continues).`;
+    explanation = `Idle EC2 instance (${inventoryItem.instanceSpecs.instanceType}, ${Math.floor(runningAgeSeconds / 60)} min running, ${parsedActivity.averageCpuPercent}% CPU) costs $${inventoryItem.totalHourlyRunningUsd.displayUsd}/hr. Stopping avoids $${proposal.expectedEffects.estimatedAvoidableCostUsd.displayUsd} compute over ${horizonHours}h while $${proposal.expectedEffects.stoppedResidualHorizonCostUsd.displayUsd} in EBS/IPv4 residual charges continue.`;
+    proposalDecisionReason = `Dry-run Ask proposal ${proposal.proposalId} recommends stopping the idle opted-in EBS-backed instance: saves $${proposal.expectedEffects.estimatedAvoidableCostUsd.displayUsd} over ${horizonHours}h ($${inventoryItem.residualHourlyStoppedUsd.displayUsd}/hr residual continues).`;
   }
 
   const severity =

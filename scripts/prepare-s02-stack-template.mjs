@@ -75,7 +75,8 @@ if (process.env.CREDIT_GUARD_S02_MANUAL_SUBSCRIPTION === 'true') {
 delete template.Parameters?.BootstrapVersion;
 delete template.Rules?.CheckBootstrapVersion;
 const body = JSON.stringify(template);
-if (Buffer.byteLength(body) > 51200) throw new Error('Stack template exceeds inline CloudFormation limit');
+// Above 51,200 bytes deploy-s02 uploads the template to the private Guard bucket (1 MB limit).
+if (Buffer.byteLength(body) > 1_000_000) throw new Error('Stack template exceeds the CloudFormation template URL limit');
 if (body.includes('cdk-hnb659fds') || body.includes('BootstrapVersion')) throw new Error('Unresolved bootstrap reference');
 writeFileSync(resolve(directory, 'response-template.json'), body);
 console.log(`Prepared disarmed response template with ${functions} workers`);

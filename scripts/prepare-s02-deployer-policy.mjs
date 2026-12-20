@@ -25,7 +25,7 @@ const permissions = [
   allow(['lambda:TagResource','lambda:UntagResource','lambda:ListTags'], arn('lambda','event-source-mapping:*')),
   allow(['sqs:CreateQueue','sqs:DeleteQueue','sqs:GetQueueAttributes','sqs:GetQueueUrl','sqs:SetQueueAttributes','sqs:TagQueue','sqs:UntagQueue','sqs:ListQueueTags','sqs:SendMessage'], arn('sqs','credit-guard-s02-pilot-rehearsal')),
   allow(['dynamodb:CreateTable','dynamodb:DeleteTable','dynamodb:DescribeTable','dynamodb:UpdateTable','dynamodb:UpdateContinuousBackups','dynamodb:DescribeContinuousBackups','dynamodb:UpdateTimeToLive','dynamodb:DescribeTimeToLive','dynamodb:TagResource','dynamodb:UntagResource','dynamodb:ListTagsOfResource','dynamodb:GetItem','dynamodb:PutItem','dynamodb:UpdateItem','dynamodb:DeleteItem','dynamodb:ConditionCheckItem','dynamodb:Query'], [arn('dynamodb','table/credit-guard-response-s02-pilot'),arn('dynamodb','table/credit-guard-response-s02-pilot/index/*')]),
-  allow(['events:PutRule','events:DeleteRule','events:DescribeRule','events:PutTargets','events:RemoveTargets','events:ListTargetsByRule','events:EnableRule','events:DisableRule','events:TagResource','events:UntagResource','events:ListTagsForResource'], [arn('events','rule/credit-guard-outbox-retry-s02-pilot'),arn('events','rule/credit-guard-scheduled-investigator-s02-pilot')]),
+  allow(['events:PutRule','events:DeleteRule','events:DescribeRule','events:PutTargets','events:RemoveTargets','events:ListTargetsByRule','events:EnableRule','events:DisableRule','events:TagResource','events:UntagResource','events:ListTagsForResource'], [arn('events','rule/credit-guard-outbox-retry-s02-pilot'),arn('events','rule/credit-guard-scheduled-investigator-s02-pilot'),arn('events','rule/credit-guard-ec2-state-s02-pilot')]),
   allow(['states:CreateStateMachine','states:DeleteStateMachine','states:UpdateStateMachine','states:DescribeStateMachine','states:TagResource','states:UntagResource','states:ListTagsForResource','states:ListExecutions','states:StartExecution'], arn('states','stateMachine:credit-guard-s02-response-s02-pilot')),
   allow(['states:DescribeExecution','states:GetExecutionHistory','states:StopExecution'], arn('states','execution:credit-guard-s02-response-s02-pilot:*')),
   allow(['logs:CreateLogGroup','logs:DeleteLogGroup','logs:PutRetentionPolicy','logs:DeleteRetentionPolicy','logs:TagResource','logs:UntagResource','logs:ListTagsForResource','logs:DescribeLogStreams','logs:GetLogEvents','logs:FilterLogEvents'], [arn('logs','log-group:/aws/lambda/credit-guard-s02-pilot-rehearsal*'),arn('logs','log-group:/aws/lambda/CreditGuardS02*'),arn('logs','log-group:/aws/vendedlogs/states/credit-guard*'),arn('logs','log-group:/aws/stepfunctions/credit-guard*'),arn('logs','log-group:CreditGuardS02*')]),
@@ -36,6 +36,9 @@ const permissions = [
   allow(['sns:GetSubscriptionAttributes','sns:Unsubscribe'], arn('sns','credit-guard-*s02-pilot*:*')),
   allow(['s3:CreateBucket','s3:DeleteBucket','s3:GetBucketLocation','s3:ListBucket','s3:PutBucketPublicAccessBlock','s3:GetBucketPublicAccessBlock','s3:PutBucketTagging','s3:GetBucketTagging'], bucket),
   allow(['s3:PutObject','s3:GetObject','s3:DeleteObject'], `${bucket}/*`),
+  // EC2 discovery for setup-guard and opt-in tagging of chosen instances only.
+  allow(['ec2:DescribeInstances','ec2:DescribeInstanceAttribute','ec2:DescribeVolumes','pricing:GetProducts'], '*'),
+  allow('ec2:CreateTags', arn('ec2','instance/*'), { StringEquals: { 'aws:RequestTag/credit-guard:opt-in': 'true' }, 'ForAllValues:StringEquals': { 'aws:TagKeys': ['credit-guard:opt-in'] } }),
 ];
 // Split into two managed policies to keep each within IAM's policy size limit.
 const split = 13;

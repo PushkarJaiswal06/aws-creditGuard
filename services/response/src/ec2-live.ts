@@ -321,10 +321,12 @@ export function createAwsSdkEc2ActivityReader(params: {
 
 const PRICING_TENANCY = { shared: 'Shared', dedicated: 'Dedicated', host: 'Host' } as const;
 
-function firstOnDemandUsd(priceListItem: string): { usd: string; sku: string; effective: string } | null {
+function firstOnDemandUsd(
+  priceListItem: string,
+): { usd: string; sku: string; effective: string; usagetype: string } | null {
   try {
     const parsed = JSON.parse(priceListItem) as {
-      product?: { sku?: string };
+      product?: { sku?: string; attributes?: { usagetype?: string } };
       terms?: {
         OnDemand?: Record<
           string,
@@ -344,6 +346,7 @@ function firstOnDemandUsd(priceListItem: string): { usd: string; sku: string; ef
             usd: usd.replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, ''),
             sku: String(parsed.product?.sku ?? 'unknown'),
             effective: String(term.effectiveDate ?? ''),
+            usagetype: String(parsed.product?.attributes?.usagetype ?? ''),
           };
         }
       }
@@ -367,17 +370,20 @@ export function createAwsSdkEc2PriceCatalogReader(params?: {
   async function getOne(
     serviceCode: string,
     filters: Record<string, string>,
+    acceptUsageType: (usagetype: string) => boolean = () => true,
   ): Promise<{ usd: string; sku: string; effective: string } | null> {
     const res = await pricing.send(
       new GetProductsCommand({
         ServiceCode: serviceCode,
         Filters: Object.entries(filters).map(([Field, Value]) => ({ Type: 'TERM_MATCH', Field, Value })),
-        MaxResults: 10,
+        MaxResults: 20,
       }),
     );
     for (const item of res.PriceList ?? []) {
-      const found = firstOnDemandUsd(typeof item === 'string' ? item : JSON.stringify(item));
-      if (found && Number(found.usd) > 0) return found;
+      // SDK v3 returns LazyJsonString wrappers whose string form is the product JSON.
+      const raw = typeof item === 'string' ? item : String(item);
+      const found = firstOnDemandUsd(raw.startsWith('{') ? raw : JSON.stringify(item));
+      if (found && Number(found.usd) > 0 && acceptUsageType(found.usagetype)) return found;
     }
     return null;
   }
@@ -405,7 +411,7 @@ export function createAwsSdkEc2PriceCatalogReader(params?: {
           preInstalledSw: 'NA',
           capacitystatus: 'Used',
           licenseModel: 'No License required',
-        });
+        }, (u) => u.includes('BoxUsage:') && !u.includes('HostBoxUsage') && !u.includes('DedicatedUsage'));
         if (!found) continue;
         rates.push({
           schemaVersion: SCHEMA_VERSION_V1,
@@ -430,11 +436,11 @@ export function createAwsSdkEc2PriceCatalogReader(params?: {
       }
       for (const volumeType of new Set(volumeTypes)) {
         if (volumeType === 'unknown') continue;
-        const found = await getOne('AmazonEC2', {
-          regionCode: region,
-          productFamily: 'Storage',
-          volumeApiName: volumeType,
-        });
+        const found = await getOne(
+          'AmazonEC2',
+          { regionCode: region, productFamily: 'Storage', volumeApiName: volumeType },
+          (u) => u.endsWith(`EBS:VolumeUsage.${volumeType}`) || (volumeType === 'standard' && u.endsWith('EBS:VolumeUsage')),
+        );
         if (!found) continue;
         rates.push({
           schemaVersion: SCHEMA_VERSION_V1,
