@@ -94,6 +94,17 @@ Last reviewed December 20, 2026 (about 14:50 IST) against `main` at `8a702be`. R
 | P9 | Pilot spend stays under the USD 5 cap | Verified live | MEASURED | Free Tier API, Dec 20 10:30 UTC: USD 180 credits earned (100 sign-up + 4 × 20 activities), USD 179.995 left, so about USD 0.0045 billed since the account opened. Billing lags up to ~24 h; today's EC2 (~2.5 instance-hours) and Guard usage add an estimated < USD 0.05. Cost Explorer is not enabled on this Free-plan account |
 | P10 | Hosted operator console over HTTPS | Deployed, owner confirmed MFA sign-in | MEASURED | See [hosted parity](hosted-parity.md) for independent authentication checks, the operator worker, and pending persistence and hosted action evidence. |
 
+## AI spend (Bedrock) and npm CLI (Dec 20, R30)
+
+| # | Claim | Status | Nature | Evidence |
+|---|---|---|---|---|
+| B1 | Every 5-minute sweep reads per-model Bedrock token counts from CloudWatch and flags a spike against the 24 h baseline | Verified live | MEASURED | R30: 80-call Nova Micro burst at 14:33 UTC, alert stored 14:37:43 UTC, 34,184 tokens (exactly the burst), 65.53× baseline |
+| B2 | Bedrock cost per hour is estimated from a versioned on-demand price table | Verified locally and live | MODELED | Table `bedrock-on-demand-us-east-1-v2026-12` (Nova, Claude Haiku/Sonnet); list price before credits; unknown models flagged on tokens only, never priced |
+| B3 | Bedrock detection is alert-only: one email per model per hour, no proposal, no write to Bedrock | Verified locally and live | MEASURED | Conditional alert put (dedupe test), investigator IAM limited to `cloudwatch:ListMetrics` and `BEDROCK#` rows (template test), one alert row live |
+| C1 | `credit-guard iam --apply` creates a bounded deployer user and local profile in one command, and `iam --remove` deletes it | Verified live (our account) | MEASURED | R30 `iamtest` apply, 11-case IAM simulation, remove with zero leftovers |
+| C2 | The scoped runtime boundary allows Lambda concurrency and EC2 Stop/Start only on `credit-guard:opt-in=true` resources, never protected ones or the Guard | Verified live (IAM simulator) | MEASURED | R30 boundary simulation: allowed / implicitDeny / explicitDeny as intended |
+| C3 | `credit-guard demo burst`, `live`, `safe` and `status` runs the full demo from npm without a repo checkout | Verified locally (mock AWS smoke) | MEASURED | `packages/cli/test/smoke.mjs` on the packed archive in CI; live run on the teammate account is P6 |
+
 ## Account and submission
 
 | # | Claim | Status | Nature | Evidence |

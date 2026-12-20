@@ -34,7 +34,7 @@ Track evidence by account mode, service and region. [R06–R08](evidence-log.md)
 | EXT-02 | Model grant expiry, service eligibility and cash overage for a Paid account in S05 | Detection | Partial replay R10 · grant expiry, eligibility and duplicate-lot regression pass. Live funding open |
 | EXT-03 | Coverage view identifies missing prices, stale partitions and unknown inputs, with evidence links | Experience | Partial replay R06 · CLI gaps and evidence. Dashboard open |
 | EXT-04 | Replay previous forecast with frozen inputs and show how later billed values explain drift | Platform | Partial replay R10 · immutable input revisions; billing reconciliation and frozen replay persistence open |
-| EXT-05 | Cover Bedrock, NAT/egress, RDS, API throttles and logs with explicit action eligibility per configuration | Detection / Response | Partial local R15 · `evaluateExtendedServiceIncident` covers Bedrock, VPC/NAT, Logs, RDS, and API Gateway Ask/dry-run eligibility locally |
+| EXT-05 | Cover Bedrock, NAT/egress, RDS, API throttles and logs with explicit action eligibility per configuration | Detection / Response | Partial live R30 · Bedrock token spend: live alert-only detector (per-model CloudWatch tokens, MODELED price, 24 h baseline; live spike 65.53× at 14:37 UTC Dec 20) with console panel and email. NAT, RDS, Logs and API Gateway remain local-only (Partial local R15 · `evaluateExtendedServiceIncident` covers Bedrock, VPC/NAT, Logs, RDS, and API Gateway Ask/dry-run eligibility locally) |
 | EXT-06 | Add regional collectors and optional chat notifications. Prove regional isolation and authenticated approval flow | Platform / Experience | Partial local R06 · region checks only. Multi-region operation and chat open |
 
 ## Evidence entry

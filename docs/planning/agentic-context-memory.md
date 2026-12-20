@@ -136,3 +136,6 @@ Dec 20 · R28 · [Hosted review](hosted-parity.md#r28-hosted-review). Owner scre
 
 ## R29 teammate IAM handoff
 Start at packages/cli/README.md. Generate with iam --account ACCOUNT --with-demo-workload. Admin creates three managed policies and attaches only Deploy and Services plus AWS SignInLocalDevelopmentAccess to the dedicated login user. Fresh setup needs --scoped-iam and matching demo and alias options. All stack roles are bounded, including on upgrade. This install cannot pause Lambda or stop/start EC2. No change to existing pilot. node --test packages/cli/test/iam.test.mjs and node packages/cli/test/smoke.mjs STAGE passed. Next verify in an isolated account, recording only the failing action and redacted resource on denial.
+
+## R30 CLI complete and Bedrock spend detector (Dec 20, ~20:20 IST)
+Commits ce3f721 (npm CLI: `iam --apply/--remove`, `demo status|burst|live|safe`, opt-in-only boundary) and 3299a28 (alert-only Bedrock token-spend sweep, `/api/bedrock`, console panel, burst script). Both deployed to s02-pilot, disarmed, dry-run on, schedule enabled. Live Bedrock alert 14:37:43 UTC at 65.53× baseline. Teammate path is npm-only per teammate-install-checklist.md. Evidence: evidence-log R30, claims ledger B1–B3 and C1–C3.

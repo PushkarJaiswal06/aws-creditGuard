@@ -13,10 +13,13 @@ Record at 1080p. Mask before export: the AWS account ID (console header and ARNs
 | 1:05–1:18 | Click **Approve** on the dry-run proposal → refusal message; mention protected tag | Safety first. In dry-run the executor refuses after Cedar policy evaluation, and nothing changes. Tag anything `credit-guard:protected` and the Guard will never write to it: checked live before every write, and denied in IAM too. |
 | 1:18–1:55 | Armed run: Approve with MFA → "executed-verified" → AWS Lambda console shows reserved concurrency 0 → after follow-up, **Request Undo** → console shows unset | For a real action I arm exactly one function for 30 minutes. One MFA-approved, digest-bound action: concurrency set to zero and read back from AWS. Step Functions waits for settled metrics, then Undo restores the exact previous value. |
 | 1:55–2:22 | EC2: idle t3.micro incident (CPU, age, live price, residual EBS note) → Approve → EC2 console "stopped" → Undo → "running" | It also finds forgotten EC2 instances. This one sat idle for 30 minutes at USD 0.0104 an hour. Approve stops it, with the EBS storage charge that remains stated up front, and Undo starts it again, each step verified by read-back. |
-| 2:22–2:38 | Audit log tab, Guard running cost tab | Review the action and Undo in the audit trail. The Guard estimates its own operating cost from available usage metrics. Check the measurement window before comparing it with your budget. |
-| 2:38–2:50 | Architecture slide (EventBridge, CloudWatch, Strands + Bedrock, Step Functions, DynamoDB, Cedar, Cognito MFA, SNS) | Self-hosted in your account, least-privilege roles, disarmed by default, and every write needs your approval. Built for AWS Winter Hacks 2026. |
+| 2:22–2:34 | AI spend panel (Bedrock): red "Spike" row for Nova Micro, × baseline, then the "Bedrock token spend spike" email | AI agents can burn credits too. Every sweep reads Bedrock token counts per model, prices them from a versioned table, and compares the last 15 minutes with the day before. This is alert-only: it emails you once an hour and never touches Bedrock. |
+| 2:34–2:42 | Audit log tab, Guard running cost tab | Review the action and Undo in the audit trail. The Guard estimates its own operating cost from available usage metrics. |
+| 2:42–2:52 | Architecture slide (EventBridge, CloudWatch, Strands + Bedrock, Step Functions, DynamoDB, Cedar, Cognito MFA, SNS) | Self-hosted in your account, least-privilege roles, disarmed by default, and every write needs your approval. Built for AWS Winter Hacks 2026. |
 
-Keep claims honest: detection takes about 4–10 minutes (settled five-minute buckets). Coverage is `us-east-1`, up to 20 Lambda functions and 20 EC2 instances per sweep. EC2 uses a deterministic explanation (no LLM step). Lambda uses Strands + Step Functions.
+Keep claims honest: detection takes about 4–10 minutes (settled five-minute buckets). Coverage is `us-east-1`, up to 20 Lambda functions and 20 EC2 instances per sweep. EC2 uses a deterministic explanation (no LLM step). Lambda uses Strands + Step Functions. Bedrock token spend is alert-only, priced at on-demand list price (MODELED, before credits), and needs a settled 15-minute window (about 5–15 minutes after the calls).
+
+Our pilot Lambda has two protected windows recorded on its intent until 16:57 UTC (22:27 IST), so a Lambda Pause on our account is refused until then. That refusal is a valid "protected" beat; record the armed Lambda Pause after 22:27 IST, on the teammate's account, or use the R24 fallback.
 
 ## Hosted recording run sheet (Dec 20, IST)
 
@@ -30,7 +33,8 @@ Use the [hosted checks](hosted-parity.md) before recording. Keep identities and 
 | 21:15 | Capture the dry-run refusal. Only after operator authorization, disable dry-run for the action window. Arm EC2 alone for at most 30 minutes. Capture approved Stop, read-back, Undo and running state. Disarm. |
 | After the proposal gate clears | Wait at least 30 minutes from the previous proposal. Send a second authorized burst. Arm only the exact opted-in rehearsal Lambda for 30 minutes. Capture MFA approval, concurrency zero, verification, Undo and the original setting. |
 | Immediately after or on any failure | Disarm both paths, restore dry-run and verify. If Undo is refused, preserve the evidence and inspect actual AWS state before manual recovery. Check the audit trail, telemetry window and costs. |
-| Close | Show npx --yes @pushkar06/credit-guard@next setup --profile team --with-demo-workload. Record actual timing. Never claim a second account was tested without its report. |
+| Any time after 20:05 | Bedrock beat: `node scripts/send-bedrock-burst.mjs --profile <admin> --calls 80` (about $0.005). Open the console with `?panel=bedrock` after the alert email arrives (5–15 min). First live run: R30 in the evidence log. |
+| Close | Show the npm path: `npx --yes @pushkar06/credit-guard@next iam --apply --with-demo-workload --profile team`, then `setup --profile credit-guard-guard --scoped-iam --with-demo-workload`, then `demo burst`, `demo live --minutes 30` and `demo safe` ([teammate checklist](teammate-install-checklist.md)). Record actual timing. Never claim a second account was tested without its report. |
 
 ## Fallback if a live step fails during recording
 
