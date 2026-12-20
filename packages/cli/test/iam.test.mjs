@@ -34,10 +34,29 @@ test('role grants are bounded, service restricted and cannot edit users or manag
   for (const st of [...runtime,...install]) {
     for (const a of st.Action) assert.doesNotMatch(a, /\*|^iam:.*(User|PermissionsBoundary|PolicyVersion)|^iam:CreatePolicy/);
   }
+  // Owner rule (Dec 20): workload writes only on credit-guard:opt-in=true, never protected, never the Guard.
   for (const action of ['ec2:StopInstances','ec2:StartInstances','lambda:PutFunctionConcurrency','lambda:DeleteFunctionConcurrency']) {
-    assert.ok(runtime.some(s => s.Effect === 'Deny' && s.Action.includes(action) && s.Resource === '*' && !s.Condition));
+    const allows = runtime.filter(s => s.Effect === 'Allow' && s.Action.includes(action));
+    assert.equal(allows.length, 1);
+    assert.deepEqual(allows[0].Condition, { StringEquals: { 'aws:ResourceTag/credit-guard:opt-in': 'true' } });
+    assert.ok(runtime.some(s => s.Effect === 'Deny' && s.Action.includes(action) && s.Resource === '*'
+      && s.Condition?.StringEquals?.['aws:ResourceTag/credit-guard:protected'] === 'true'));
     assert.ok(!install.some(s => s.Action.includes(action)));
   }
+  const guardDeny = runtime.find(s => s.Effect === 'Deny' && Array.isArray(s.Resource));
+  assert.deepEqual(guardDeny.Action, ['lambda:PutFunctionConcurrency','lambda:DeleteFunctionConcurrency']);
+  assert.ok(guardDeny.Resource.every(r => /function:(CreditGuardS02-guard_\*|credit-guard-console-guard)$/.test(r)));
+  assert.equal(guardDeny.Condition, undefined);
+});
+
+test('demo commands may only arm the two writing workers and feed the demo queue', () => {
+  const update = install.filter(s => s.Action.includes('lambda:UpdateFunctionConfiguration') && !s.Condition);
+  assert.equal(update.length, 1);
+  assert.deepEqual(update[0].Resource, ['executeCap','executeUndo'].map(h => 'arn:aws:lambda:us-east-1:'+account+':function:CreditGuardS02-guard_'+h));
+  const send = install.filter(s => s.Action.some(a => a.startsWith('sqs:Send')));
+  assert.deepEqual(send.map(s => s.Resource), ['arn:aws:sqs:us-east-1:'+account+':credit-guard-s02-pilot-rehearsal']);
+  const noDemo = ['Deploy','Services'].flatMap(k => policies(account, 'guard', false)['CreditGuard-guard-'+k].Statement);
+  assert.ok(!noDemo.some(s => s.Action.some(a => a.startsWith('sqs:Send'))));
 });
 
 test('refuse to replace an existing boundary or silently leave roles unbounded', () => {

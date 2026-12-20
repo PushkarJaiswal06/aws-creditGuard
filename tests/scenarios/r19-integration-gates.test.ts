@@ -511,6 +511,21 @@ describe('R19 integration review gates', () => {
       const after = await runBootstrapCli({ configPath: cfgPath, verifyOnly: true, storeFactory: () => store });
       expect(after.ready).toBe(true);
       expect(after.missing).toEqual([]);
+
+      // R30 demo commands: --set-dry-run flips only the control flag and keeps console guardrails.
+      const scope = [WINTER_FEST_ACCOUNT, WINTER_FEST_REGION, 'lambda:winter-fest-rehearsal-clip-processor'] as const;
+      const intent = await store.getTrustedWorkloadIntent(...scope);
+      const guarded = { ...intent!, protectedWindows: [{ startUtc: '2026-12-18T23:00:00.000Z', endUtc: '2026-12-19T01:00:00.000Z' }] };
+      await store.putTrustedWorkloadIntent(guarded);
+      const off = await runBootstrapCli({ configPath: cfgPath, setDryRun: false, storeFactory: () => store });
+      expect(off).toMatchObject({ mode: 'control-updated', dryRunEnforced: false, ready: true });
+      expect((await store.getTrustedControlState(...scope))?.dryRun).toBe(false);
+      expect((await store.getTrustedWorkloadIntent(...scope))?.protectedWindows).toEqual(guarded.protectedWindows);
+      const on = await runBootstrapCli({ configPath: cfgPath, setDryRun: true, storeFactory: () => store });
+      expect(on.dryRunEnforced).toBe(true);
+      expect((await store.getTrustedControlState(...scope))?.dryRun).toBe(true);
+      await expect(runBootstrapCli({ configPath: cfgPath, setDryRun: true, storeFactory: () => new InMemoryDynamoDbResponseStore() }))
+        .rejects.toThrow(/No trusted control state/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

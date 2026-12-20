@@ -74,7 +74,7 @@ export function policies(account,alias,demo) {
     allow('lambda','GetFunctionConfiguration GetFunctionConcurrency ListTags',fn('*')),
     allow('lambda','InvokeFunction',fn(worker+'*')),
     allow('ec2','DescribeInstances DescribeVolumes DescribeInstanceAttribute','*',regional),
-    allow('cloudwatch','GetMetricData GetMetricStatistics','*',regional),
+    allow('cloudwatch','GetMetricData GetMetricStatistics ListMetrics','*',regional),
     allow('pricing','GetProducts','*',regional),
     allow('freetier','GetAccountPlanState','*'),
     allow('cognito-idp','AdminGetUser',pool,tagged),
@@ -85,8 +85,12 @@ export function policies(account,alias,demo) {
     allow('states','GetExecutionHistory DescribeExecution',arn('states','execution:'+machine+':*')),
     allow('states','SendTaskSuccess SendTaskFailure','*',regional),
     allow('bedrock','InvokeModel InvokeModelWithResponseStream','arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-micro-v1:0'),
-    // Even an armed worker cannot change workloads under the install boundary.
-    {Effect:'Deny',Action:['ec2:StopInstances','ec2:StartInstances','lambda:PutFunctionConcurrency','lambda:DeleteFunctionConcurrency'],Resource:'*'}
+    // Remediation ceiling: only resources the owner opted in by tag. The stack's executor
+    // policy, Cedar, dry-run, time-boxed arming and per-proposal MFA still apply on top.
+    allow('lambda','PutFunctionConcurrency DeleteFunctionConcurrency',fn('*'),{'aws:ResourceTag/credit-guard:opt-in':'true'}),
+    allow('ec2','StopInstances StartInstances',arn('ec2','instance/*'),{'aws:ResourceTag/credit-guard:opt-in':'true'}),
+    {Effect:'Deny',Action:['ec2:StopInstances','ec2:StartInstances','lambda:PutFunctionConcurrency','lambda:DeleteFunctionConcurrency'],Resource:'*',Condition:{StringEquals:{'aws:ResourceTag/credit-guard:protected':'true'}}},
+    {Effect:'Deny',Action:['lambda:PutFunctionConcurrency','lambda:DeleteFunctionConcurrency'],Resource:[fn(worker+'*'),fn(consoleFn)]}
   ];
   const deploy = [
     ...read,
@@ -104,6 +108,9 @@ export function policies(account,alias,demo) {
     allow('events','EnableRule DisableRule DescribeRule',arn('events','rule/credit-guard-scheduled-investigator-'+alias)),
     allow('sns','Subscribe ListSubscriptionsByTopic',topic),
     allow('cognito-idp','AdminGetUser AdminCreateUser AdminAddUserToGroup',pool,tagged),
+    // demo live|safe: arm or disarm only the two writing workers (direct, not via CloudFormation).
+    allow('lambda','UpdateFunctionConfiguration',[fn(worker+'executeCap'),fn(worker+'executeUndo')]),
+    ...(demo?[allow('sqs','SendMessage SendMessageBatch',queue)]:[]),
     ...(demo?[allow('lambda','TagResource',fn(rehearsal),{'aws:RequestTag/credit-guard:opt-in':'true'},{'ForAllValues:StringEquals':{'aws:TagKeys':['credit-guard:opt-in']}})]:[])
   ];
   const services = [
@@ -140,5 +147,51 @@ export function generate(account,alias,demo,dir){
   }
   console.log('Saved in '+dir+'. Create all three as IAM customer managed policies with the exact filenames minus .json.');
   console.log('Attach only Deploy, Services and AWS SignInLocalDevelopmentAccess to a dedicated deployment user. Never attach Boundary to the user.');
-  console.log('Use setup --scoped-iam'+(demo?' --with-demo-workload':'')+' --alias '+alias+'. The boundary blocks EC2 Stop/Start and Lambda concurrency changes. Remove deployment grants after verification.');
+  console.log('Use setup --scoped-iam'+(demo?' --with-demo-workload':'')+' --alias '+alias+'. Writes stay disarmed; once armed, only credit-guard:opt-in=true resources can be paused or stopped, never protected ones. Remove deployment grants after verification.');
+}
+
+// iam --apply / --remove. Runs with a root or admin profile, once, on the owner's machine.
+// The access key goes only into the local AWS profile; it is never printed or saved elsewhere.
+export async function provision({ aws, configure, account, alias, demo, remove, log = console.log }) {
+  const { name } = scope(account, alias);
+  const user = 'credit-guard-deployer-' + alias;
+  const profile = 'credit-guard-' + alias;
+  const arnOf = n => 'arn:aws:iam::' + account + ':policy/' + n;
+  const docs = policies(account, alias, demo);
+  const attached = [name + '-Deploy', name + '-Services'];
+  if (remove) {
+    if (aws(['iam','get-user','--user-name',user], /NoSuchEntity/)) {
+      for (const k of aws(['iam','list-access-keys','--user-name',user]).AccessKeyMetadata ?? [])
+        aws(['iam','delete-access-key','--user-name',user,'--access-key-id',k.AccessKeyId]);
+      for (const n of attached) aws(['iam','detach-user-policy','--user-name',user,'--policy-arn',arnOf(n)], /NoSuchEntity/);
+      aws(['iam','delete-user','--user-name',user]);
+      log('Deleted user ' + user + ' and its access keys.');
+    }
+    for (const n of Object.keys(docs)) {
+      const versions = aws(['iam','list-policy-versions','--policy-arn',arnOf(n)], /NoSuchEntity/);
+      if (!versions) continue;
+      for (const v of (versions.Versions ?? []).filter(v => !v.IsDefaultVersion))
+        aws(['iam','delete-policy-version','--policy-arn',arnOf(n),'--version-id',v.VersionId]);
+      aws(['iam','delete-policy','--policy-arn',arnOf(n)]);
+      log('Deleted policy ' + n + '.');
+    }
+    log('Local AWS profile ' + profile + ' now holds a deleted key; remove it from ~/.aws/credentials when convenient.');
+    return { user, profile };
+  }
+  if (aws(['iam','get-user','--user-name',user], /NoSuchEntity/)) throw Error('User ' + user + ' already exists. Run iam --remove first, or use a different --alias.');
+  for (const n of Object.keys(docs))
+    if (aws(['iam','get-policy','--policy-arn',arnOf(n)], /NoSuchEntity/)) throw Error('Policy ' + n + ' already exists. Run iam --remove first, or use a different --alias.');
+  const tags = ['Key=CreditGuardInstall,Value=' + alias];
+  for (const [n, doc] of Object.entries(docs)) {
+    aws(['iam','create-policy','--policy-name',n,'--policy-document',JSON.stringify(doc),'--description','Credit Guard ' + alias + ' (generated)','--tags',...tags]);
+    log('Created policy ' + n + '.');
+  }
+  aws(['iam','create-user','--user-name',user,'--tags',...tags]);
+  for (const n of attached) aws(['iam','attach-user-policy','--user-name',user,'--policy-arn',arnOf(n)]);
+  log('Created user ' + user + ' with ' + attached.join(' and ') + ' (the Boundary is never attached to the user).');
+  const key = aws(['iam','create-access-key','--user-name',user]).AccessKey;
+  if (!key?.AccessKeyId || !key?.SecretAccessKey) throw Error('Access key creation returned no key.');
+  await configure(profile, key);
+  log('Saved the access key only to local AWS profile ' + profile + '.');
+  return { user, profile };
 }

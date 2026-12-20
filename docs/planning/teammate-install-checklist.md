@@ -4,15 +4,27 @@ Goal: prove that Credit Guard installs on an account we did not build it in, wit
 
 Time budget: about 30 minutes of your time. The install target is **under 15 minutes** from command to signed-in console.
 
-## Recommended npm install
+## Recommended: npm only, about 30 minutes (Dec 20 R30)
 
-Use Node 22+, npm, AWS CLI v2 and your own non-root profile with deployment permissions. No checkout, Git or pnpm required. Record the version from --help and pin that version in place of next if you repeat the trial. Replace team with your profile. Paid users must add --monthly-budget with their monthly USD amount.
+Needs Node 22+, AWS CLI v2 and an authenticator app. No checkout, Git or pnpm. Everything runs in `us-east-1` with **your** credentials on **your** laptop; keys never leave it.
 
-~~~sh
-npx --yes @pushkar06/credit-guard@next setup --profile team --with-demo-workload
-~~~
+| Step | Command (PowerShell or bash) | What it does |
+| --- | --- | --- |
+| 1. Sign in once as root or an admin | `aws login --profile team --region us-east-1` | Uses your existing account login |
+| 2. Create the deployer | `npx --yes @pushkar06/credit-guard@next iam --apply --with-demo-workload --profile team` | Creates 3 policies and user `credit-guard-deployer-guard`; saves its key only to local profile `credit-guard-guard`. Type `create ####` (last 4 of your account) to confirm |
+| 3. Install | `npx --yes @pushkar06/credit-guard@next setup --profile credit-guard-guard --scoped-iam --with-demo-workload` | Preview, then type `install ####`. Enter your email when asked |
+| 4. Finish sign-up | Confirm the SNS email; open the Cognito invite; set up MFA; open the printed Dashboard URL | Console shows your demo Lambda, credits and coverage |
+| 5. Make a spike | `npx --yes @pushkar06/credit-guard@next demo burst --profile credit-guard-guard` | 60 messages to the demo queue over ~4 min. Incident + email in ~4–10 min |
+| 6. Safety check | In the console, click **Approve** | Refused: dry-run is on. Nothing changes |
+| 7. Go live (≤60 min) | `npx --yes @pushkar06/credit-guard@next demo live --minutes 30 --profile credit-guard-guard` | Dry-run off and the demo Lambda armed, read back. Type `arm ####` |
+| 8. Act | Approve the proposal (MFA) → Lambda console shows reserved concurrency 0 → **Request Undo** | Pause verified by read-back; Undo restores the original setting |
+| 9. Back to safe | `npx --yes @pushkar06/credit-guard@next demo safe --profile credit-guard-guard` | Disarmed and dry-run on, read back |
+| Check any time | `npx --yes @pushkar06/credit-guard@next demo status --profile credit-guard-guard` | Read-only |
+| After submission | `… uninstall --profile credit-guard-guard`, then `… iam --remove --profile team` | Removes stacks, then the user, keys and policies |
 
-Confirm only after reviewing the account, costs and resources. Confirm SNS, accept the Cognito invitation, enroll MFA and sign in at the printed hosted URL. Verify status with **npx --yes @pushkar06/credit-guard@next status --profile team**. Check that scheduled evidence refreshes. Keep the installation state on this machine. If removing the isolated trial, review **npx --yes @pushkar06/credit-guard@next uninstall --profile team** before confirming deletion of its stacks and history. Report command-to-console time in section 5. Label untested burst detection as pending. The commands in sections 1–4 are for a separate source install only.
+The generated boundary lets Credit Guard's own roles change only resources tagged `credit-guard:opt-in=true` (the demo Lambda), never `credit-guard:protected=true` resources or the Guard itself. Every action still needs your MFA approval, a Cedar allow and a fresh live check.
+
+If step 7 reports a Lambda concurrency limit, your account's regional limit is too low to reserve concurrency; record it and stop there (steps 1–6 still prove the second-account install).
 
 ## 1. Before you start (5 min)
 

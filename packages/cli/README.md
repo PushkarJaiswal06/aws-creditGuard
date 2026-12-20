@@ -1,6 +1,23 @@
 # Credit Guard CLI
 
-## Scoped installation
+## Fastest path: two commands, then a live demo
+
+Run with Node 22+ and AWS CLI v2 in us-east-1. Step 1 is the only command that accepts a root or admin login; it creates a non-root deployer and saves its key only in a local AWS profile.
+
+```sh
+npx --yes @pushkar06/credit-guard@next iam --apply --with-demo-workload --profile team
+npx --yes @pushkar06/credit-guard@next setup --profile credit-guard-guard --scoped-iam --with-demo-workload
+npx --yes @pushkar06/credit-guard@next demo burst  --profile credit-guard-guard   # incident + email in ~4-10 min
+npx --yes @pushkar06/credit-guard@next demo live --minutes 30 --profile credit-guard-guard   # dry-run off, demo Lambda armed
+#   approve in the console with MFA, then Undo
+npx --yes @pushkar06/credit-guard@next demo safe   --profile credit-guard-guard   # disarm, dry-run on
+npx --yes @pushkar06/credit-guard@next uninstall   --profile credit-guard-guard
+npx --yes @pushkar06/credit-guard@next iam --remove --profile team
+```
+
+Under --scoped-iam the role boundary allows Lambda concurrency changes and EC2 Stop/Start only on resources tagged credit-guard:opt-in=true, and denies them on credit-guard:protected=true resources and on the Guard itself. Every action also needs an MFA approval, a Cedar allow and a fresh live check. `demo live` arms for at most 60 minutes. `demo safe` never asks for confirmation because it only makes the install safer. Live-tested Dec 20: `iam --apply` created the three policies and the user on a real account, an IAM simulation confirmed 11 allow/deny cases, and `iam --remove` left nothing behind.
+
+## Manual path: scoped installation from policy files
 
 Use an isolated AWS sandbox in us-east-1. With Node 22+ and npm, run this offline generator after replacing the sample account number. No AWS login is needed to generate the files. Use a fresh output folder each time.
 
@@ -19,9 +36,9 @@ npx --yes @pushkar06/credit-guard@next setup --profile team --with-demo-workload
 npx --yes @pushkar06/credit-guard@next status --profile team
 ```
 
-Match the alias and demo flags on both commands. Omit --with-demo-workload from both for an existing eligible function. The boundary denies Lambda concurrency changes and EC2 Stop/Start, including Undo. Use a fresh install only. No live remediation is available in this mode. Upgrade preserves the boundary. The generator never attaches policies.
+Match the alias and demo flags on both commands. Omit --with-demo-workload from both for an existing eligible function. The boundary allows Lambda concurrency changes and EC2 Stop/Start only on credit-guard:opt-in=true resources and never on protected ones or the Guard itself. Upgrade preserves the boundary. The generator never attaches policies.
 
-Deployment grants are sensitive. Regional discovery reads, dynamic API Gateway and Cognito resources, mapping tags and log delivery permissions have broader scope than named stacks. Use a trusted deployer in an isolated account. Remove Deploy and Services after verification. Reattach temporarily for CLI maintenance or removal. Keep Boundary until all installation roles are gone. This profile has been tested with simulated AWS responses only.
+Deployment grants are sensitive. Regional discovery reads, dynamic API Gateway and Cognito resources, mapping tags and log delivery permissions have broader scope than named stacks. Use a trusted deployer in an isolated account. Remove Deploy and Services after verification. Reattach temporarily for CLI maintenance or removal. Keep Boundary until all installation roles are gone. The policies were created on a real account and checked with the IAM policy simulator on Dec 20; a full scoped install on a second account is still pending (P6).
 
 ## Existing deployment profiles
 

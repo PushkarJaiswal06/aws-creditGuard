@@ -24,6 +24,16 @@ test('installed CLI works outside a checkout with no build tool or AWS connectio
   assert.match(call('iam --account 111122223333 --with-demo-workload --out policies'), /CreditGuard-guard-Boundary/);
   assert.ok(existsSync(join(home,'policies','CreditGuard-guard-Deploy.json')));
   assert.match(call('iam --account 123',1), /12 digits/);
+  // One command creates the deployer; root is accepted only here.
+  assert.match(call('iam --with-demo-workload' + apply,0,{CG_ROOT:'true'}), /Next: npx --yes @pushkar06\/credit-guard@next setup --profile credit-guard-guard --scoped-iam --with-demo-workload/);
+  assert.deepEqual(readFileSync(join(home,'configured'),'utf8').trim().split('\n').map(l=>l.split(' ')[0]), Array(3).fill('credit-guard-guard'));
+  assert.match(call('iam --with-demo-workload' + apply,1,{CG_ROOT:'true'}), /already exists/);
+  assert.match(call('iam --remove' + apply,0,{CG_ROOT:'true'}), /Deleted user credit-guard-deployer-guard/);
+  // The iam step wrote only IAM resources; reset the log so later read-only checks stay strict.
+  assert.deepEqual([...new Set(readFileSync(join(home,'calls'),'utf8').trim().split('\n').map(c=>c.split(' ')[0]))].sort(), ['iam','sts']);
+  writeFileSync(join(home,'calls'), '');
+  assert.match(call('demo arm',1), /Unknown command/);
+  assert.match(call('status --minutes 5',1), /only for demo/);
   assert.match(call('setup --alias s02-pilot',1), /reserved/);
   assert.match(call('status',1,{CG_ROOT:'true'}), /non-root/);
   assert.match(call('discover --apply',1), /Read-only/);
@@ -74,6 +84,16 @@ test('installed CLI works outside a checkout with no build tool or AWS connectio
   assert.ok(bounded.some(r=>r.Type==='AWS::ApiGatewayV2::Stage'));
   assert.equal(bounded.find(r=>r.Type==='AWS::Cognito::UserPool').Properties.UserPoolTags.CreditGuardInstall,'guard');
   assert.equal(bounded.filter(r=>r.Type==='AWS::Lambda::Function' && r.Properties.FunctionName.startsWith('CreditGuardS02-guard_')).length,10);
+  // demo commands: no repository, only the two writing workers and the demo queue.
+  assert.match(call('demo status'), /credit-guard-s02-pilot-rehearsal[^]*lambda=false/);
+  assert.match(call('demo status --apply',1), /Read-only/);
+  assert.match(call('demo live --minutes 61' + apply,1), /1 to 60/);
+  assert.match(call('demo live --minutes 15'), /Preview only/);
+  assert.match(call('demo live --minutes 15' + apply), /ARMED \(read back\)/);
+  assert.match(call('demo status'), /lambda=true/);
+  assert.match(call('demo burst --batches 1' + apply,0,{CG_DEMO:'1'}), /Sent 10 messages/);
+  assert.match(call('demo safe'), /DISARMED and dry-run ON/);
+  assert.match(call('demo status'), /lambda=false[^]*lambda=false/);
   assert.match(call('upgrade' + apply), /Dashboard:/);
   verifyRoles('response-template.json');
   assert.match(call('uninstall' + apply), /Removed AWS/);

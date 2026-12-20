@@ -23,11 +23,13 @@ export interface BootstrapCliOptions {
   readonly configPath: string;
   readonly dryRun?: boolean;
   readonly verifyOnly?: boolean;
+  /** Flip only the trusted control's dryRun flag (read, conditional write, read back). */
+  readonly setDryRun?: boolean;
   readonly storeFactory?: (doc: BootstrapConfigDocument) => DynamoDbResponseStore;
 }
 
 export interface BootstrapCliSummary {
-  readonly mode: 'dry-run' | 'verify-only' | 'applied-verified';
+  readonly mode: 'dry-run' | 'verify-only' | 'applied-verified' | 'control-updated';
   readonly accountAlias: string;
   readonly region: string;
   readonly resourceId: string;
@@ -140,6 +142,32 @@ export async function runBootstrapCli(options: BootstrapCliOptions): Promise<Boo
         expectedAwsAccountId: doc.expectedAwsAccountId,
       });
 
+  if (options.setDryRun !== undefined) {
+    // Narrow control change for the demo commands: never rewrites intent, windows,
+    // actors or prices, so guardrails added from the console are preserved.
+    const scope = [doc.controlState.accountAlias, doc.region, doc.controlState.resourceId] as const;
+    const current = await store.getTrustedControlState(...scope);
+    if (!current) throw new Error('No trusted control state found; run setup first');
+    if (current.dryRun !== options.setDryRun) {
+      await store.putTrustedControlState(
+        parseResponseControlState({ ...current, dryRun: options.setDryRun, updatedAtUtc: new Date().toISOString() }),
+      );
+    }
+    const after = await store.getTrustedControlState(...scope);
+    if (after?.dryRun !== options.setDryRun) throw new Error('Control read-back does not match the requested dry-run setting');
+    return {
+      mode: 'control-updated',
+      accountAlias: after.accountAlias,
+      region: doc.region,
+      resourceId: after.resourceId,
+      priceVersion: doc.priceCatalog.priceVersion,
+      actorCount: 0,
+      dryRunEnforced: after.dryRun,
+      ready: true,
+      missing: [],
+    };
+  }
+
   if (options.verifyOnly) {
     const readiness = await evaluateLiveReadiness({
       store,
@@ -198,6 +226,7 @@ function parseArgs(argv: readonly string[]): BootstrapCliOptions {
   let configPath = '';
   let dryRun = false;
   let verifyOnly = false;
+  let setDryRun: boolean | undefined;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
     if (arg === '--config' && argv[i + 1]) {
@@ -207,12 +236,18 @@ function parseArgs(argv: readonly string[]): BootstrapCliOptions {
       dryRun = true;
     } else if (arg === '--verify-only') {
       verifyOnly = true;
+    } else if (arg === '--set-dry-run' && (argv[i + 1] === 'on' || argv[i + 1] === 'off')) {
+      setDryRun = argv[i + 1] === 'on';
+      i += 1;
     }
   }
   if (!configPath) {
     throw new Error('Usage: node services/response/dist/bootstrap-cli.js --config <path> [--dry-run | --verify-only]');
   }
-  return { configPath, dryRun, verifyOnly };
+  if ([dryRun, verifyOnly, setDryRun !== undefined].filter(Boolean).length > 1) {
+    throw new Error('Use only one of --dry-run, --verify-only or --set-dry-run on|off');
+  }
+  return { configPath, dryRun, verifyOnly, ...(setDryRun !== undefined ? { setDryRun } : {}) };
 }
 
 const entryArg = process.argv[1]?.replace(/\\/g, '/') ?? '';
