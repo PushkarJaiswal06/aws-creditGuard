@@ -99,6 +99,44 @@ function mapSnapshotToProposalStatus(params: {
   return 'pending';
 }
 
+export interface ProtectedWindowSpan {
+  readonly startUtc: string;
+  readonly endUtc: string;
+  readonly active: boolean;
+  readonly label: string;
+}
+
+/**
+ * Current and upcoming protected windows, overlapping ones merged (a repeated save
+ * stores near-identical windows). Expired windows are dropped from the summary only;
+ * the stored records are unchanged.
+ */
+export function summarizeProtectedWindows(
+  windows: readonly { readonly startUtc: string; readonly endUtc: string }[],
+  nowMs: number,
+): ProtectedWindowSpan[] {
+  const live = windows
+    .map((w) => ({ start: Date.parse(w.startUtc), end: Date.parse(w.endUtc) }))
+    .filter((w) => Number.isFinite(w.start) && Number.isFinite(w.end) && w.end > nowMs)
+    .sort((a, b) => a.start - b.start);
+  const merged: { start: number; end: number }[] = [];
+  for (const w of live) {
+    const last = merged[merged.length - 1];
+    if (last && w.start <= last.end) last.end = Math.max(last.end, w.end);
+    else merged.push({ ...w });
+  }
+  const fmt = (ms: number) => new Date(ms).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+  return merged.map((w) => {
+    const active = w.start <= nowMs;
+    return {
+      startUtc: new Date(w.start).toISOString(),
+      endUtc: new Date(w.end).toISOString(),
+      active,
+      label: active ? `Protected now until ${fmt(w.end)}` : `Protected ${fmt(w.start)} – ${fmt(w.end)}`,
+    };
+  });
+}
+
 /**
  * Connects the authenticated operator dashboard directly to durable DynamoDB
  * incident revisions, investigation results, execution handoffs/snapshots,
@@ -225,18 +263,31 @@ export function createDurableDashboardStateProvider(
         resourceId: options.resourceId,
       });
 
+      // Shield and drawer both come from the trusted intent: a permanently protected
+      // workload, or an opted-in one inside a current or upcoming protected window.
+      const windowSpans = intent
+        ? summarizeProtectedWindows(intent.protectedWindows, Date.parse(serviceClock()))
+        : [];
+      const protectedNow =
+        intent !== null && intent !== undefined &&
+        (intent.protectionStatus === 'protected' || windowSpans.some((w) => w.active));
       const protectedWorkloads: ProtectedWorkloadSummary[] =
-        intent && intent.protectionStatus === 'protected'
+        intent && (intent.protectionStatus === 'protected' || windowSpans.length > 0)
           ? [
               {
                 resourceId: intent.resourceId,
-                displayName: intent.resourceId,
+                displayName: intent.resourceId.replace(/^lambda:/, ''),
                 windowLabel:
-                  intent.protectedWindows.length > 0
-                    ? `${intent.protectedWindows[0]!.startUtc}–${intent.protectedWindows[0]!.endUtc}`
+                  windowSpans.length > 0
+                    ? windowSpans.map((w) => w.label).join('; ')
                     : 'Always protected',
-                protectionStatus: 'protected',
-                policyDecision: 'Protected by workload intent',
+                protectionStatus:
+                  protectedNow || intent.protectionStatus === 'guard-infrastructure'
+                    ? 'protected'
+                    : intent.protectionStatus,
+                policyDecision: protectedNow
+                  ? 'Cedar refuses every action while protected'
+                  : 'Protected window scheduled',
                 lastOutcome: 'unverified',
                 unchangedStateConfirmed: false,
               },
@@ -388,6 +439,12 @@ export function createDurableDashboardStateProvider(
           controls?.protectionStatus === 'unmanaged'
             ? controls.protectionStatus
             : baseState.onboarding.protectionStatus,
+        protectedWindowSummary:
+          intent?.protectionStatus === 'protected'
+            ? 'Always protected'
+            : windowSpans.length > 0
+              ? windowSpans.map((w) => w.label).join('; ')
+              : baseState.onboarding.protectedWindowSummary,
         mutationsEnabled: false,
       };
 

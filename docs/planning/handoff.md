@@ -1,5 +1,11 @@
 # Workstream handoffs
 
+## R28 · Claude resume here · December 20 hosted review
+
+Read [the screenshot findings and acceptance checks](hosted-parity.md#r28-hosted-review) before changing the dashboard. The cost display passed. Fix the protected-window summary and duplicate submissions first, then investigate the EC2 inventory and evidence freshness. These are open tasks. No fixes or deploys were made in this review.
+
+**Recording conflict.** The rehearsal Lambda is protected through 22:27:53 IST on December 20, including the 21:15 recording slot. Preserve both windows. Use the protected state to explain the guardrail and use the earlier verified recording for Pause/Undo, or wait until expiry and recheck live eligibility. Do not clear protection, arm workers or trigger load based on this note. The [run sheet](demo-script.md) is subject to this constraint.
+
 ## R27 · Codex takeover after Claude limit
 
 Dec 20 · R27 · Hosted parity and S02 safety. Claude deployed both stacks and the ten-handler script correction reached main in 6d62dc1. Codex updated the existing response stack only (106 s). All ten AWS worker digests match the tested ZIP, Lambda and EC2 writes disarmed, bootstrap ready, dry-run true, five-minute schedule enabled, SNS confirmed. Hosted shell 200, unsigned incidents and approval API 401, foreign origin 403. No workload action, new stack or test burst. Incremental cost unmeasured, within the existing USD 5 authorization scope. Build, typecheck, 43 files / 232 tests, 15 Node preflight and release tests, and offline synth passed. The live tag gate now requires opt-in for Undo too. Removal while paused requires manual review. See [hosted parity](hosted-parity.md) and [recording run sheet](demo-script.md).

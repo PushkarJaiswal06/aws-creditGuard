@@ -76,6 +76,11 @@ export function applyConservativeIntentChange(params: {
     return reject('markProtected may only be set to true');
   }
   const changes: string[] = [];
+  // A retried or double-clicked save carries a window within a minute of one already stored.
+  // Ignore it instead of stacking duplicates; a real extension (later end) is still accepted.
+  const isSameWindow = (a: { readonly startUtc: string; readonly endUtc: string }, b: { readonly startUtc: string; readonly endUtc: string }) =>
+    Math.abs(Date.parse(a.startUtc) - Date.parse(b.startUtc)) <= 60_000 &&
+    Math.abs(Date.parse(a.endUtc) - Date.parse(b.endUtc)) <= 60_000;
   let planned = [...params.current.plannedWorkWindows];
   let protectedWindows = [...params.current.protectedWindows];
   let protectionStatus = params.current.protectionStatus;
@@ -84,6 +89,9 @@ export function applyConservativeIntentChange(params: {
     const err = validateWindow('Planned-work window', change.addPlannedWorkWindow, params.nowUtc);
     if (err) return reject(err);
     const w = normalize(change.addPlannedWorkWindow);
+    if (planned.some((p) => isSameWindow(p, w))) {
+      return reject('Already recorded: a matching planned-work window is in place (repeat submission ignored)');
+    }
     planned = [...planned, w];
     changes.push(`planned-work window ${w.startUtc} to ${w.endUtc}`);
   }
@@ -91,6 +99,9 @@ export function applyConservativeIntentChange(params: {
     const err = validateWindow('Protected window', change.addProtectedWindow, params.nowUtc);
     if (err) return reject(err);
     const w = normalize(change.addProtectedWindow);
+    if (protectedWindows.some((p) => isSameWindow(p, w))) {
+      return reject('Already recorded: a matching protected window is in place (repeat submission ignored)');
+    }
     protectedWindows = [...protectedWindows, w];
     changes.push(`protected window ${w.startUtc} to ${w.endUtc}`);
   }

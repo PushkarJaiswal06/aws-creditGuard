@@ -34,6 +34,7 @@ export function GuardrailsDrawer({
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [windowHours, setWindowHours] = useState<string>('2');
   const [guardrailMessage, setGuardrailMessage] = useState<string | null>(null);
+  const [recording, setRecording] = useState(false);
 
   useEffect(() => {
     setAccountMode(onboarding.accountMode);
@@ -49,6 +50,7 @@ export function GuardrailsDrawer({
 
   // FR-02/FR-17: conservative-only edits written to the trusted workload intent in AWS.
   async function recordGuardrail(kind: 'planned' | 'protected-window' | 'mark-protected') {
+    if (recording) return;
     setGuardrailMessage(null);
     const hours = Number(windowHours);
     if (kind !== 'mark-protected' && (!Number.isFinite(hours) || hours <= 0 || hours > 168)) {
@@ -63,6 +65,7 @@ export function GuardrailsDrawer({
         : kind === 'protected-window'
           ? { addProtectedWindow: { startUtc, endUtc } }
           : { markProtected: true };
+    setRecording(true);
     try {
       const res = await fetch('/api/intent-guardrails', {
         method: 'POST',
@@ -78,6 +81,8 @@ export function GuardrailsDrawer({
       if (body.accepted) onSaved();
     } catch {
       setGuardrailMessage('Network error recording guardrail.');
+    } finally {
+      setRecording(false);
     }
   }
 
@@ -241,7 +246,7 @@ export function GuardrailsDrawer({
               reviewed bootstrap CLI.
             </p>
             <label htmlFor="guardrail-hours" className="block font-semibold text-slate-700">
-              Window length (hours, starting now)
+              Draft window length (hours from now; nothing is saved until you click an action below)
             </label>
             <input
               id="guardrail-hours"
@@ -257,21 +262,24 @@ export function GuardrailsDrawer({
               <button
                 type="button"
                 onClick={() => void recordGuardrail('planned')}
-                className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-800 hover:bg-slate-100"
+                disabled={recording}
+                className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-50"
               >
                 Declare planned work
               </button>
               <button
                 type="button"
                 onClick={() => void recordGuardrail('protected-window')}
-                className="rounded-lg border border-emerald-300 bg-white px-3 py-1.5 font-semibold text-emerald-800 hover:bg-emerald-50"
+                disabled={recording}
+                className="rounded-lg border border-emerald-300 bg-white px-3 py-1.5 font-semibold text-emerald-800 hover:bg-emerald-50 disabled:opacity-50"
               >
                 Add protected window
               </button>
               <button
                 type="button"
                 onClick={() => void recordGuardrail('mark-protected')}
-                className="rounded-lg border border-red-300 bg-white px-3 py-1.5 font-semibold text-red-800 hover:bg-red-50"
+                disabled={recording}
+                className="rounded-lg border border-red-300 bg-white px-3 py-1.5 font-semibold text-red-800 hover:bg-red-50 disabled:opacity-50"
               >
                 Mark workload protected
               </button>
