@@ -665,17 +665,9 @@ function parseVerifiedJwtClaimsCandidate(params: {
         ? rawClaims['cognito:username'].trim()
         : undefined;
   const rolesRaw = rawClaims['roles'] ?? rawClaims['cognito:groups'];
-  const roles = Array.isArray(rolesRaw)
-    ? rolesRaw.map(String)
-    : typeof rolesRaw === 'string'
-      ? rolesRaw.split(',').map((s) => s.trim()).filter(Boolean)
-      : [];
+  const roles = parseClaimList(rolesRaw);
   const amrRaw = rawClaims['amr'] ?? rawClaims['cognito:amr'];
-  const amr = Array.isArray(amrRaw)
-    ? amrRaw.map(String)
-    : typeof amrRaw === 'string'
-      ? amrRaw.split(',').map((s) => s.trim()).filter(Boolean)
-      : [];
+  const amr = parseClaimList(amrRaw);
   const normalizedAmr = amr.map((entry) => {
     const lower = entry.toLowerCase();
     if (lower === 'software_token_mfa' || lower === 'sms_mfa' || lower === 'mfa') return 'mfa';
@@ -761,6 +753,22 @@ export async function resolveAuthenticatedSessionClaims(params: {
     cognitoMfaClient: params.cognitoMfaClient,
   });
   return resolved.claims;
+}
+
+/**
+ * API Gateway HTTP API JWT authorizers flatten array claims into a single
+ * string such as "[credit-guard:approver credit-guard:undo-operator]".
+ * Accept real arrays, that bracketed space-separated form, and comma lists.
+ */
+export function parseClaimList(raw: unknown): string[] {
+  if (Array.isArray(raw)) return raw.map(String).map((s) => s.trim()).filter(Boolean);
+  if (typeof raw !== 'string') return [];
+  let text = raw.trim();
+  if (text.startsWith('[') && text.endsWith(']')) text = text.slice(1, -1);
+  return text
+    .split(/[\s,]+/)
+    .map((s) => s.replace(/^"|"$/g, '').trim())
+    .filter(Boolean);
 }
 
 export async function authenticateServerSessionActor(params: {
@@ -1926,7 +1934,28 @@ export async function initCallbackHandler(
 export async function approvalEndpointHandler(
   event: Parameters<S02WorkerHandlers['approvalEndpointHandler']>[0],
 ) {
-  return getRuntimeHandlers().approvalEndpointHandler(event);
+  try {
+    return await getRuntimeHandlers().approvalEndpointHandler(event);
+  } catch (err) {
+    // Refusals (identity, role, expiry, digest) are expected outcomes: answer 403 with a
+    // safe reason instead of an opaque 500. Anything else stays a server error.
+    const refusal = toApprovalRefusalResponse(err);
+    if (refusal) return refusal;
+    throw err;
+  }
+}
+
+export function toApprovalRefusalResponse(err: unknown) {
+  if (!(err instanceof ContractValidationError)) return null;
+  return {
+    statusCode: 403,
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      accepted: false,
+      outcome: `denied-${err.schemaName}`,
+      error: `Refused: ${err.message}`,
+    }),
+  };
 }
 export async function retryOutboxDeliveryHandler(
   event: Parameters<S02WorkerHandlers['retryOutboxDeliveryHandler']>[0],
