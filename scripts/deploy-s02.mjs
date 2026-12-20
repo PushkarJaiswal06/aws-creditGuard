@@ -212,7 +212,8 @@ await step('Synthesize disarmed response stack', () =>
   run('pnpm', ['dlx', 'aws-cdk@2.1151.0', 'synth', '--app', 'node infra/dist/s02-deploy-app.js', '-o', synthDir, '-q',
     '-c', `accountAlias=${ALIAS}`, '-c', `expectedAwsAccountId=${account}`, '-c', `region=${REGION}`,
     '-c', `targetFunctionName=${TARGET}`, '-c', 'bedrockModelId=amazon.nova-micro-v1:0',
-    '-c', `operatorEmail=${operatorEmail}`, '-c', 'dashboardBaseUrl=http://localhost:4174/',
+    // Alert-email links open the hosted console when one is deployed, else the local console.
+    '-c', `operatorEmail=${operatorEmail}`, '-c', `dashboardBaseUrl=${CONSOLE_URLS.split(',')[0] || 'http://localhost:4174/'}`,
     '-c', 'investigationScheduleEnabled=false'], { CREDIT_GUARD_MANAGED_LOGIN_ENABLED: 'true', CREDIT_GUARD_ACTIONABLE_FUNCTION_NAMES: ACTIONABLE,
       ...(CONSOLE_URLS ? { CREDIT_GUARD_CONSOLE_URLS: CONSOLE_URLS } : {}),
       CREDIT_GUARD_EC2_RESPONSE_ENABLED: EC2, ...(EC2_MIN_AGE ? { CREDIT_GUARD_EC2_MIN_RUNNING_AGE_SECONDS: EC2_MIN_AGE } : {}) }));
