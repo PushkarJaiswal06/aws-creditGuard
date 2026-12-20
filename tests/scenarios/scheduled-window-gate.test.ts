@@ -61,12 +61,21 @@ async function seed(fundingAtUtc: string) {
   return store;
 }
 
-function workers(store: InMemoryDynamoDbResponseStore, clock: { now: string }, windows: { start: string; end: string }[]) {
+function workers(store: InMemoryDynamoDbResponseStore, clock: { now: string; quiet?: boolean }, windows: { start: string; end: string }[]) {
   const metricsClient = {
     async getMetricData(input: { StartTime: Date; EndTime: Date }): Promise<never> {
       windows.push({ start: input.StartTime.toISOString(), end: input.EndTime.toISOString() });
       // One datapoint per meter at the start of the requested (aligned) bucket.
       const ts = new Date(input.StartTime);
+      if (clock.quiet) {
+        // CloudWatch publishes no Lambda datapoints for a bucket without invocations.
+        return {
+          MetricDataResults: [
+            { Id: 'lambda_requests', StatusCode: 'Complete', Timestamps: [], Values: [] },
+            { Id: 'lambda_duration', StatusCode: 'Complete', Timestamps: [], Values: [] },
+          ],
+        } as never;
+      }
       return {
         MetricDataResults: [
           { Id: 'lambda_requests', StatusCode: 'Complete', Timestamps: [ts], Values: [1_200_000] },
@@ -141,5 +150,25 @@ describe('Scheduled sweep window and one open proposal per resource', () => {
       resourceId: REHEARSAL_LAMBDA_ID,
     });
     expect(listed.filter((r) => r.proposal !== null)).toHaveLength(1);
+  });
+
+  it('a quiet bucket after a spike writes no empty incident and keeps the real one current', async () => {
+    const store = await seed('2026-12-18T22:20:00Z');
+    const windows: { start: string; end: string }[] = [];
+    const clock: { now: string; quiet?: boolean } = { now: '2026-12-18T22:27:45.000Z' };
+    const w = workers(store, clock, windows);
+    const spike = await w.scheduledInvestigatorHandler({ source: 'aws.events', 'detail-type': 'Scheduled Event' });
+    clock.now = '2026-12-18T22:32:45.000Z';
+    clock.quiet = true;
+    const quiet = await w.scheduledInvestigatorHandler({ source: 'aws.events', 'detail-type': 'Scheduled Event' });
+    expect(quiet.assessment.proposal).toBeNull();
+    expect(quiet.deduped).toBe(true);
+    expect(quiet.revision.incidentId).toBe(spike.revision.incidentId);
+    const listed = await store.listLatestIncidentRevisions({
+      accountAlias: WINTER_FEST_ACCOUNT,
+      region: WINTER_FEST_REGION,
+      resourceId: REHEARSAL_LAMBDA_ID,
+    });
+    expect(listed).toHaveLength(1);
   });
 });

@@ -308,6 +308,34 @@ export async function runScheduledScopedInvestigation(
     }
   }
 
+  // A quiet sweep (no Lambda usage at all in the evaluated bucket, nothing proposed)
+  // is not an incident. Keep the resource's last real incident current instead of
+  // writing an empty "insufficient evidence" revision every five minutes.
+  if (
+    !assessment.proposal &&
+    assessment.sourceTimestamps.firstUsageBucketStartUtc === null &&
+    params.store.listLatestIncidentRevisions
+  ) {
+    const [last] = await params.store.listLatestIncidentRevisions({
+      accountAlias: params.accountAlias,
+      region: params.region,
+      resourceId: params.resourceId,
+      limit: 1,
+    });
+    if (last && last.incidentId !== assessment.incident.incidentId) {
+      return {
+        assessment,
+        revision: last,
+        deduped: true,
+        wokeInvestigator: false,
+        investigation: null,
+        executionId: null,
+        executionStarted: false,
+        notificationMessageId: null,
+      };
+    }
+  }
+
   const latest = await params.store.getLatestIncidentRevision(assessment.incident.incidentId);
   const currentSignature = computeIncidentRevisionSignature({
     status: assessment.incident.status,

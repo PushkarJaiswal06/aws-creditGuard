@@ -1016,14 +1016,14 @@ export class CreditGuardS02ResponseStack extends Stack {
           String(props.ec2MinRunningAgeSeconds),
         );
       }
-      // Seconds-level discovery of newly running instances (read-only single-instance sweep).
+      // Seconds-level inventory updates when an instance starts or stops (read-only single-instance sweep).
       new events.Rule(this, 'Ec2StateChangeRule', {
         ruleName: `credit-guard-ec2-state-${accountAlias}`,
-        description: 'EC2 instance entered running: record it in the Credit Guard inventory within seconds.',
+        description: 'EC2 instance entered running or stopped: refresh the Credit Guard inventory within seconds.',
         eventPattern: {
           source: ['aws.ec2'],
           detailType: ['EC2 Instance State-change Notification'],
-          detail: { state: ['running'] },
+          detail: { state: ['running', 'stopped'] },
         },
       }).addTarget(new targets.LambdaFunction(this.scheduledInvestigatorFunction));
     }
