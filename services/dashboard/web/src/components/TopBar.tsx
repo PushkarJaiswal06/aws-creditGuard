@@ -1,5 +1,6 @@
 import { KeyRound, Lock, LogOut, ShieldCheck, SlidersHorizontal, Sparkles } from 'lucide-react';
 import type { DashboardState } from '../types';
+import { maskActorId } from '../utils';
 
 interface TopBarProps {
   readonly state: DashboardState;
@@ -61,7 +62,9 @@ export function TopBar({ state, onOpenSettings, onOpenSignIn, onSignOut }: TopBa
             <div className="flex items-center gap-2">
               <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-medium text-emerald-800">
                 <Sparkles className="h-3.5 w-3.5 text-emerald-600" />
-                <span className="font-mono">{state.session.actorId}</span>
+                <span className="font-mono" title="Signed-in operator (identifier masked)">
+                  {maskActorId(state.session.actorId)}
+                </span>
                 <span className="hidden text-emerald-700 sm:inline">
                   · {state.session.mfaAssurance === 'pool-required-totp'
                     ? 'MFA: pool-required-totp'

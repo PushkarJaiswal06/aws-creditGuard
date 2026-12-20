@@ -9,6 +9,7 @@ import { SignInModal } from './components/SignInModal';
 import { TopBar } from './components/TopBar';
 import type { DashboardState, OperatorSessionSummary } from './types';
 import { completeCognitoLogin, resetCognitoCallbackState } from './cognito-login';
+import { INCIDENT_BUCKET_LABELS, formatHumanUtc, type IncidentBucket } from './utils';
 
 interface SafeAuthDiagnosticPayload {
   readonly reasonCode?: string;
@@ -44,7 +45,10 @@ interface DiscoveredIncident {
   readonly status: string;
   readonly recordedAtUtc: string;
   readonly hasProposal: boolean;
+  readonly bucket?: IncidentBucket;
 }
+
+const BUCKET_ORDER: readonly IncidentBucket[] = ['active', 'acted', 'declined', 'expired', 'info'];
 
 export function App() {
   const [publicConfig, setPublicConfig] = useState<PublicConfig | null>(null);
@@ -57,6 +61,7 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [bearerToken, setBearerToken] = useState('');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [bucketFilter, setBucketFilter] = useState<IncidentBucket | 'all'>('all');
   const [signInOpen, setSignInOpen] = useState(false);
   const callbackAttemptedRef = useRef(false);
 
@@ -239,28 +244,50 @@ export function App() {
       <main id="main-content" className="mx-auto max-w-7xl space-y-5 px-4 py-6 sm:px-6">
         {incidents.length > 0 && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
-            <label htmlFor="incident-selector" className="font-semibold text-slate-700">
-              Active Incident ({incidents.length} discovered)
-            </label>
+            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter incidents by where they stand now">
+              <span className="mr-1 font-semibold text-slate-700">Incidents</span>
+              {(['all', ...BUCKET_ORDER] as const).map((b) => {
+                const count = b === 'all' ? incidents.length : incidents.filter((i) => (i.bucket ?? 'info') === b).length;
+                if (b !== 'all' && count === 0) return null;
+                const active = bucketFilter === b;
+                return (
+                  <button
+                    key={b}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setBucketFilter(b)}
+                    className={`rounded-full border px-2.5 py-0.5 font-semibold ${
+                      active ? 'border-slate-900 bg-slate-900 text-white' : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    {b === 'all' ? 'All' : INCIDENT_BUCKET_LABELS[b]} {count}
+                  </button>
+                );
+              })}
+            </div>
             <select
               id="incident-selector"
+              aria-label="Incident"
               value={selectedIncidentId}
               onChange={(e) => {
                 const nextId = e.target.value;
                 setSelectedIncidentId(nextId);
                 void loadState(undefined, nextId);
               }}
-              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900"
+              className="max-w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
             >
-              {incidents.map((inc) => (
-                <option key={inc.incidentId} value={inc.incidentId}>
-                  {inc.incidentId} · rev {inc.revision} · {inc.status}
-                </option>
-              ))}
+              {incidents
+                .filter((inc) => bucketFilter === 'all' || (inc.bucket ?? 'info') === bucketFilter || inc.incidentId === selectedIncidentId)
+                .map((inc) => (
+                  <option key={inc.incidentId} value={inc.incidentId}>
+                    {inc.resourceId.replace(/^lambda:/, '')} · {formatHumanUtc(inc.recordedAtUtc)} ·{' '}
+                    {INCIDENT_BUCKET_LABELS[inc.bucket ?? 'info']}
+                  </option>
+                ))}
             </select>
           </div>
         )}
-        <HeroStrip state={state} />
+        <HeroStrip state={state} onConfigureGuardrails={() => setSettingsOpen(true)} />
 
         <IncidentWorkspace
           state={state}

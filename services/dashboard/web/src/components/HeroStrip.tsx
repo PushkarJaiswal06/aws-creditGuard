@@ -1,12 +1,13 @@
 import { AlertTriangle, Flame, Layers, ShieldAlert, ShieldCheck, Timer } from 'lucide-react';
 import type { DashboardState } from '../types';
-import { formatDurationBetween, formatHumanUtc } from '../utils';
+import { formatDurationBetween, formatHumanUtc, formatUsdAmount } from '../utils';
 
 interface HeroStripProps {
   readonly state: DashboardState;
+  readonly onConfigureGuardrails?: () => void;
 }
 
-export function HeroStrip({ state }: HeroStripProps) {
+export function HeroStrip({ state, onConfigureGuardrails }: HeroStripProps) {
   const forecast = state.forecast;
   const isPaid = state.onboarding.accountMode === 'paid' || forecast?.accountMode === 'paid';
   const freeRunway = forecast?.freeRunway;
@@ -65,10 +66,10 @@ export function HeroStrip({ state }: HeroStripProps) {
   const circumference = 2 * Math.PI * radius;
   const strokeDashoffset = circumference - (ringPercent / 100) * circumference;
 
-  const burnRateUsd =
-    forecast?.estimatedHourlyBurnUsd.displayUsd ??
-    state.incident?.baselineComparison.observedHourlyCostUsd.displayUsd ??
-    null;
+  // Sub-cent burn stays visible ($0.0008/hr) instead of rounding to $0.00.
+  const burnRateUsd = formatUsdAmount(
+    forecast?.estimatedHourlyBurnUsd ?? state.incident?.baselineComparison.observedHourlyCostUsd ?? null,
+  );
 
   const cutoffLabel = freeRunway
     ? formatHumanUtc(freeRunway.effectiveRunwayEndUtc ?? freeRunway.planExpiresAtUtc)
@@ -91,6 +92,17 @@ export function HeroStrip({ state }: HeroStripProps) {
   const waitingImpact = state.proposal?.waitingWorkImpact ?? state.incident?.waitingWorkImpact ?? null;
   const queuedItems = waitingImpact?.queuedItems ?? null;
   const backlogTrend = waitingImpact?.backlogTrend ?? 'not-applicable';
+  // 'halted' is the proposal's prediction (what a pause would do), not the workload's state now.
+  const backlogLabel =
+    backlogTrend === 'growing'
+      ? 'Backlog growing'
+      : backlogTrend === 'halted'
+        ? 'If paused: processing halts'
+        : backlogTrend === 'draining'
+          ? 'Backlog draining'
+          : 'No queue impact';
+  const restoredNow = state.proposalStatus === 'undo-verified';
+  const pausedNow = state.proposalStatus === 'verified-applied';
 
   const primaryBalanceLabel = isPaid
     ? paidExposure
@@ -263,8 +275,18 @@ export function HeroStrip({ state }: HeroStripProps) {
                 No protected workload configured
               </h2>
               <p className="mt-1 text-xs text-slate-600">
-                Configure protected windows or resources in Guardrails Settings to enforce explicit Cedar denies.
+                Mark a workload protected or add a protected window, and Cedar will refuse every action on it.
               </p>
+              {onConfigureGuardrails && (
+                <button
+                  type="button"
+                  onClick={onConfigureGuardrails}
+                  className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+                >
+                  <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
+                  Configure guardrails
+                </button>
+              )}
             </div>
             <div className="mt-3 border-t border-slate-100 pt-3 text-xs text-slate-500">
               Reserve: Unknown / none configured
@@ -288,7 +310,7 @@ export function HeroStrip({ state }: HeroStripProps) {
               }`}
             >
               <AlertTriangle className="h-3 w-3" />
-              {backlogTrend === 'growing' ? 'Backlog Growing' : backlogTrend}
+              {backlogLabel}
             </span>
           </div>
 
@@ -315,8 +337,14 @@ export function HeroStrip({ state }: HeroStripProps) {
               </span>{' '}
               queued SQS messages
             </span>
-            <span className="font-mono text-[11px] font-semibold text-red-600 uppercase">
-              ({backlogTrend})
+            <span className="text-[11px] font-semibold text-slate-600">
+              {restoredNow
+                ? 'Now: restored, processing normally'
+                : pausedNow
+                  ? 'Now: paused, messages wait in the queue'
+                  : backlogTrend === 'halted'
+                    ? 'Predicted if paused'
+                    : backlogLabel}
             </span>
           </div>
           <p className="mt-1 text-xs text-slate-600">

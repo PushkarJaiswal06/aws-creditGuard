@@ -19,6 +19,14 @@ interface Ec2View {
   readonly openCaseId: string | null;
 }
 
+interface Ec2Coverage {
+  readonly region: string;
+  readonly lambdaTargets: number;
+  readonly lambdaCap: number;
+  readonly ec2Instances: number;
+  readonly ec2SweepCap: number;
+}
+
 interface Ec2Case {
   readonly caseId: string;
   readonly instanceRef: string;
@@ -65,6 +73,7 @@ export function Ec2Panel(props: { readonly bearerToken: string; readonly onOpenS
   const { bearerToken, onOpenSignIn } = props;
   const [views, setViews] = useState<readonly Ec2View[]>([]);
   const [cases, setCases] = useState<readonly Ec2Case[]>([]);
+  const [coverage, setCoverage] = useState<Ec2Coverage | null>(null);
   const [loading, setLoading] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -76,9 +85,10 @@ export function Ec2Panel(props: { readonly bearerToken: string; readonly onOpenS
     try {
       const res = await fetch('/api/ec2', { headers: { authorization: `Bearer ${bearerToken}` } });
       if (res.ok) {
-        const data = (await res.json()) as { views?: Ec2View[]; cases?: Ec2Case[] };
+        const data = (await res.json()) as { views?: Ec2View[]; cases?: Ec2Case[]; coverage?: Ec2Coverage };
         setViews(data.views ?? []);
         setCases(data.cases ?? []);
+        setCoverage(data.coverage ?? null);
       }
     } finally {
       setLoading(false);
@@ -139,9 +149,19 @@ export function Ec2Panel(props: { readonly bearerToken: string; readonly onOpenS
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh
         </button>
       </div>
-      <p className="mt-1 text-xs text-slate-600">
-        Every instance in the region is watched. Only instances tagged <code>credit-guard:opt-in=true</code> can be
-        stopped, and each stop needs your MFA approval of the exact proposal. Undo starts the instance again.
+      <p className="mt-1 text-xs text-slate-600" data-testid="coverage">
+        {coverage ? (
+          <>
+            Watching <strong>{coverage.lambdaTargets}</strong> Lambda function{coverage.lambdaTargets === 1 ? '' : 's'} (up to{' '}
+            {coverage.lambdaCap}, x86 priced) and <strong>{coverage.ec2Instances}</strong> EC2 instance
+            {coverage.ec2Instances === 1 ? '' : 's'} (each sweep checks up to {coverage.ec2SweepCap}) in {coverage.region}.
+            Other services are not monitored yet.{' '}
+          </>
+        ) : (
+          'Coverage is loading. '
+        )}
+        Only instances tagged <code>credit-guard:opt-in=true</code> can be stopped, and each stop needs your MFA approval
+        of the exact proposal. Undo starts the instance again.
       </p>
 
       {feedback && (

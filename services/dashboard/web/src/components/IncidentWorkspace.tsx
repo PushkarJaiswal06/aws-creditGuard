@@ -14,8 +14,24 @@ import {
   formatEvidenceSignalLabel,
   formatEvidenceValue,
   formatHumanUtc,
-  formatResourceHeadline,
+  formatIncidentTitle,
+  formatMultiplier,
 } from '../utils';
+
+/** What is true now, separate from the proposal's own (historical) status. */
+const CURRENT_OUTCOME_LABELS: Record<NonNullable<DashboardState['proposalStatus']>, string> = {
+  pending: 'Awaiting a decision',
+  'approval-delivery-pending': 'Approval recorded · delivering to the workflow',
+  'approval-dispatched': 'Approved · execution being verified',
+  'verified-applied': 'Paused · verified by read-back',
+  'action-failed': 'Action failed · target unchanged',
+  'action-held': 'Held for review · no further writes',
+  declined: 'Declined or refused · nothing written',
+  'undo-delivery-pending': 'Undo recorded · delivering',
+  'undo-dispatched': 'Undo running · read-back pending',
+  'undo-verified': 'Restored · prior setting verified',
+  'undo-conflict': 'Undo stopped · owner change preserved',
+};
 
 interface IncidentWorkspaceProps {
   readonly state: DashboardState;
@@ -132,9 +148,14 @@ export function IncidentWorkspace({
     return () => window.removeEventListener('keydown', handleKeyDown);
   });
 
-  const headline = incident
-    ? `${formatResourceHeadline(incident.resourceId)} Spike`
-    : 'No Active Cost Incident';
+  const headline = formatIncidentTitle(incident?.resourceId ?? null);
+  const proposalExpired =
+    proposal !== null && proposalStatus === 'pending' && Date.parse(proposal.expiresAtUtc) <= Date.now();
+  const currentOutcome = proposal
+    ? proposalExpired
+      ? 'Expired without a decision · nothing written'
+      : CURRENT_OUTCOME_LABELS[proposalStatus]
+    : 'Monitoring · no action proposed';
 
   const currentConcurrencyLabel =
     proposal?.observedPreState.reservedConcurrentExecutions === null ||
@@ -160,7 +181,7 @@ export function IncidentWorkspace({
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <span className="inline-flex items-center gap-1 rounded-full border border-red-200 bg-red-50 px-2.5 py-0.5 text-xs font-semibold text-red-700">
-                  Runaway Burn · {incident?.baselineComparison.requestMultiplier ?? '1.0'}x Baseline
+                  Runaway burn · {formatMultiplier(incident?.baselineComparison.requestMultiplier ?? null)} baseline
                 </span>
                 {proposal && (
                   <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-xs font-semibold text-amber-800">
@@ -222,6 +243,12 @@ export function IncidentWorkspace({
               <p className="mt-0.5 font-mono text-xs text-slate-500">
                 {incident?.resourceId ?? '—'} · Observed {formatHumanUtc(incident?.lastObservedUtc)}
               </p>
+              <p className="mt-1 text-xs text-slate-600" data-testid="current-outcome">
+                <span className="font-semibold text-slate-800">Current outcome:</span> {currentOutcome}
+                {proposal && (
+                  <span className="text-slate-500"> · proposal expires {formatHumanUtc(proposal.expiresAtUtc)}</span>
+                )}
+              </p>
             </div>
 
             {proposal && (
@@ -251,7 +278,7 @@ export function IncidentWorkspace({
             {proposal ? (
               <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <div className="rounded-lg border border-slate-200 bg-white p-3">
-                  <div className="text-[11px] font-semibold text-slate-500 uppercase">Current State</div>
+                  <div className="text-[11px] font-semibold text-slate-500 uppercase">At proposal time</div>
                   <div className="mt-1 font-mono text-sm font-bold text-slate-900">
                     {currentConcurrencyLabel}
                   </div>

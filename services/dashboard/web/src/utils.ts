@@ -84,3 +84,62 @@ export function truncateDigest(digest: string | undefined): string {
   if (digest.length <= 16) return digest;
   return `${digest.slice(0, 8)}…${digest.slice(-6)}`;
 }
+
+/** "205.189586628479" -> "205.19×". Unknown or non-numeric input -> "—". */
+export function formatMultiplier(raw: string | number | null | undefined): string {
+  if (raw === null || raw === undefined || raw === '') return '—';
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return '—';
+  return `${n.toFixed(2)}×`;
+}
+
+/**
+ * Keeps sub-cent amounts visible instead of rounding them to "$0.00": prefers the exact value,
+ * shows 4 decimals below one cent and "<0.0001" for anything smaller but non-zero.
+ */
+export function formatUsdAmount(
+  money: { readonly exactUsd?: string; readonly displayUsd?: string } | string | number | null | undefined,
+): string | null {
+  if (money === null || money === undefined) return null;
+  const raw = typeof money === 'object' ? (money.exactUsd ?? money.displayUsd) : money;
+  if (raw === undefined || raw === null || raw === '') return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return null;
+  const abs = Math.abs(n);
+  if (abs === 0) return '0.00';
+  if (abs < 0.0001) return n < 0 ? '-<0.0001' : '<0.0001';
+  if (abs < 0.01) return n.toFixed(4);
+  return n.toFixed(2);
+}
+
+/** Never renders a full Cognito subject: "a4785458-…-9c1e" -> "operator ••••9c1e". */
+export function maskActorId(actorId: string | null | undefined): string {
+  if (!actorId) return 'operator';
+  if (actorId.includes('@')) {
+    const [local, domain] = actorId.split('@');
+    return `${(local ?? '').slice(0, 2)}•••@${domain ?? ''}`;
+  }
+  if (/^(policy|system|standing)[:-]/i.test(actorId)) return actorId;
+  return `operator ••••${actorId.slice(-4)}`;
+}
+
+/** A natural incident title from the real resource: "orders-worker: invocation spike, 205.19× baseline". */
+export function formatIncidentTitle(
+  resourceId: string | null | undefined,
+  requestMultiplier?: string | number | null,
+): string {
+  if (!resourceId) return 'No active cost incident';
+  const name = resourceId.replace(/^lambda:/, '');
+  const mult = formatMultiplier(requestMultiplier ?? null);
+  return mult === '—' ? `${name}: invocation spike` : `${name}: invocation spike, ${mult} baseline`;
+}
+
+export type IncidentBucket = 'active' | 'acted' | 'declined' | 'expired' | 'info';
+
+export const INCIDENT_BUCKET_LABELS: Record<IncidentBucket, string> = {
+  active: 'Active',
+  acted: 'Acted on',
+  declined: 'Declined',
+  expired: 'Expired',
+  info: 'No action needed',
+};

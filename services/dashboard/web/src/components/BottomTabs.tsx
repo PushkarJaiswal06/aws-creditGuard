@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Bell, Clock, FileCode2, Link2, Receipt, ShieldCheck } from 'lucide-react';
 import type { DashboardState } from '../types';
-import { formatHumanUtc, truncateDigest } from '../utils';
+import { formatHumanUtc, maskActorId, truncateDigest } from '../utils';
 
 interface BottomTabsProps {
   readonly state: DashboardState;
@@ -72,12 +72,18 @@ export function BottomTabs({ state, bearerToken }: BottomTabsProps) {
     Math.round((earned.cleanApprovals / Math.max(1, earned.requiredApprovals)) * 100),
   );
 
-  const tabs: { readonly id: TabId; readonly label: string; readonly count: number; readonly icon: typeof ShieldCheck }[] = [
+  const tabs: { readonly id: TabId; readonly label: string; readonly count: number | string; readonly icon: typeof ShieldCheck }[] = [
     { id: 'policies', label: 'Cedar & Standing Policies', count: policies.length, icon: FileCode2 },
     { id: 'timeline', label: 'Incident Timeline', count: revisions.length, icon: Clock },
     { id: 'audit', label: 'Hash-Chained Audit Log', count: auditHistory.length, icon: Link2 },
     { id: 'notifications', label: 'Notifications', count: notifications.length, icon: Bell },
-    { id: 'guard-cost', label: 'Guard Running Cost', count: guardCost?.lines.length ?? 0, icon: Receipt },
+    {
+      id: 'guard-cost',
+      label: 'Guard Running Cost',
+      // The measured 24 h cost once loaded; never a bare 0 that reads as "free".
+      count: guardCost ? '$' + guardCost.knownTotalUsd.toFixed(4) : 'open to measure',
+      icon: Receipt,
+    },
   ];
 
   return (
@@ -257,7 +263,7 @@ export function BottomTabs({ state, bearerToken }: BottomTabsProps) {
                         </span>
                       </td>
                       <td className="px-3 py-2.5 font-mono text-[11px] text-slate-700">
-                        {entry.actorOrPolicyRef ?? 'system'}
+                        {entry.actorOrPolicyRef ? maskActorId(entry.actorOrPolicyRef) : 'system'}
                       </td>
                       <td className="max-w-xs px-3 py-2.5 text-slate-600">{entry.reason}</td>
                       <td className="px-3 py-2.5 font-mono text-[11px] text-slate-500">
