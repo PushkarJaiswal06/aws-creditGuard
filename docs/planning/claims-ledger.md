@@ -10,14 +10,14 @@ Every claim in the README, writeup and demo video must appear here with an evide
 
 **Nature of a number** (kept from the earlier ledger): `MEASURED` (observed), `MODELED` (calculated from versioned rates, not an invoice), `FIXTURE` (synthetic input).
 
-Last reviewed December 20, 2026 (about 04:00 IST) against `6e23f42` plus the uncommitted overnight changes listed in [evidence log R22](evidence-log.md). Live rows R11 to R16, I3, A4 and A7 were measured in the pilot account between 19:20 and 22:30 UTC on December 19. Times are UTC unless marked IST.
+Last reviewed December 20, 2026 (about 14:50 IST) against `main` at `8a702be`. Rows E1 to E8 and P1 to P6 were measured in the pilot account between 07:56 and 09:20 UTC on December 20; earlier live rows R11 to R16, I3, A4 and A7 between 19:20 and 22:30 UTC on December 19. Times are UTC unless marked IST.
 
 ## Local build and test
 
 | # | Claim | Status | Nature | Evidence |
 |---|---|---|---|---|
 | L1 | Clean checkout installs, builds and typechecks with Node 22 and pnpm 10 | Verified locally | MEASURED | Clean Linux checkout, Dec 19: install 2 s (warm store), build 12 s, typecheck 9 s, all exit 0 |
-| L2 | Scenario suite passes: 31 files, 160 tests | Verified locally | MEASURED | `pnpm test` on Windows, Dec 20 ~04:00 IST, including the overnight task-token, queue-snapshot, FR-01/02/26 tests. Supersedes 27 files / 147 tests |
+| L2 | Scenario suite passes: 38 files, 193 tests | Verified locally | MEASURED | `pnpm test` on Windows, Dec 20 ~14:45 IST, including EC2 response, fleet sweep, scheduled window/gate, live funding and setup policy-version tests. Supersedes 31 files / 160 tests |
 | L3 | S02 preflight script tests pass: 13 of 13 | Verified locally | MEASURED | `node --test scripts/s02-preflight.test.mjs`, Dec 19 |
 | L4 | All six demos run | Verified locally | MEASURED | `demo`, `demo:collector`, `demo:view`, `demo:ingest`, `demo:investigate`, `demo:response` all exit 0, Dec 19 |
 | L5 | Three offline CDK synths succeed (EC2 ingestion 8 resources; S02 response 36 resources incl. 9 Lambda workers) | Verified locally | MEASURED | `synth:infra`, `synth-cli.js --s02`, `s02-deploy-app.js`, Dec 19 |
@@ -38,7 +38,7 @@ Last reviewed December 20, 2026 (about 04:00 IST) against `6e23f42` plus the unc
 | D8 | Paid budget exposure with a mid-period expiring grant, eligibility split and no double counting | Verified locally | FIXTURE / MODELED | `pnpm demo` section 4, `s04-s05-funding.test.ts` |
 | D9 | 12-meter price catalog with 10 reference configs within 15% | Verified locally | FIXTURE / MODELED | `catalog-and-reconciliation.ts`, `extended-catalog-reconciliation-policy.test.ts` |
 | D10 | S03 Bedrock token and NAT egress attribution | Verified locally (fixture-based by frozen scope) | FIXTURE | `extended-catalog-reconciliation-policy.test.ts`. No live adapters; label as fixture-based |
-| D11 | Live automated funding read inside the deployed stack | Pending | — | Free Tier API was read manually (A1); runtime ingestion not deployed |
+| D11 | Live automated funding read inside the deployed stack | Verified live | MEASURED | Every scheduled sweep re-reads Free-plan credits with `freetier:GetAccountPlanState` (read-only) and forecasts with that observation; a failed read keeps the stored snapshot so staleness still fails closed. Deployed Dec 20 (`d1709e4`); credits read USD 179.99 at 09:16 UTC |
 | D12 | Forecast-vs-billed reconciliation flags drift over 30% | Verified locally | FIXTURE | `reconcileForecastVsBilled` tests. Live Cost Explorer feed cut from frozen scope |
 
 ## Investigation
@@ -70,6 +70,25 @@ Last reviewed December 20, 2026 (about 04:00 IST) against `6e23f42` plus the unc
 | R13 | Live `CALLBACK#*` AccessDenied for roles other than the callback role | Verified live | MEASURED | Ephemeral probe Lambda under the real investigator role: CONTROL read allowed, synthetic `CALLBACK#` read denied ([live handoff](claude-code-live-handoff.md)). Probe deleted |
 | R14 | Live Cognito MFA sign-in accepted by the live dashboard | Verified live | MEASURED | Operator enrolled TOTP; live dashboard accepted the session with `MFA: pool-required-totp` (server-side AdminGetUser check, not an MFA claim in the token). Trusted actor record written and read back |
 | R15 | SNS email notification arrives with a measured delivery delay | Verified live | MEASURED | Incident persisted ~20:20:12 UTC, published by 20:20:17, inbox shows 01:50 IST (20:20 UTC): under 60 s at minute resolution. Sample of one; standard SNS is at-least-once |
+
+## Production agent: fleet, EC2 and real-time detection (Dec 20)
+
+| # | Claim | Status | Nature | Evidence |
+|---|---|---|---|---|
+| E1 | Every EC2 instance in the region is inventoried and priced live; only instances tagged `credit-guard:opt-in=true` are actionable | Verified live | MEASURED / MODELED | Scheduled sweep and EventBridge state rule on the pilot. Test instance `credit-guard-ec2-demo` (t3.micro, AL2023, no public IP, created and tagged by Credit Guard) priced at USD 0.0104/h compute from the live Price List API; first recorded 365 s after launch by the 5-minute sweep |
+| E2 | A forgotten (idle) opted-in EC2 instance gets a Stop proposal and an email, in Ask mode | Verified live | MEASURED | 08:27:50 UTC, 31 min after launch: CPU 0.2 %, network below threshold, case `awaiting-approval`, "Stopping avoids USD 0.12 compute over 12 h while USD 0.01 EBS residual continues"; SNS email to the operator |
+| E3 | Approved Stop is re-checked by Cedar against live state, executed once and verified by read-back | Verified live | MEASURED | Operator approved with MFA (`pool-required-totp`) 08:43:36; Cedar permit + `StopInstances` 08:43:41; read-back `stopped` 08:44:05 (28 s after approval). AWS `StateTransitionReason` 08:43:42 |
+| E4 | Undo starts the instance again only if Credit Guard stopped it and it is unchanged, verified by read-back | Verified live | MEASURED | Undo with MFA 08:45:37; Cedar permit + `StartInstances` 08:45:41; read-back `running` 08:45:48 (11 s). Case `restored-verified`; re-proposal cooldown 6 h |
+| E5 | EC2 arming is separate from Lambda arming and time-boxed | Verified live | MEASURED | `arm-s02.mjs --ec2 --confirm-ec2 opted-in-only --minutes 30`: EC2 armed 08:36:52 to 09:06:52 with Lambda still disarmed; disarmed by read-back 08:46 |
+| E6 | Executor IAM can Stop/Start only opted-in instances and never protected ones; every other EC2 write is denied | Verified locally | FIXTURE | `ec2-response-iam.test.ts` synth assertions (tag-conditioned allow, protected deny, explicit deny list). The blanket `ec2:*` executor deny was narrowed to this list under the owner decision of Dec 20 |
+| E7 | EC2 refusals: not opted in, ASG/Spot/EKS member, instance store, launch drift, stop protection, disarmed, expired or altered proposal | Verified locally | FIXTURE | `ec2-live-response.test.ts` (11 tests) |
+| E8 | Every Lambda in the region (up to 20) is swept on schedule; per-target failures are isolated | Verified locally; deployed live | FIXTURE / MEASURED | `fleet-sweep.test.ts`; live pilot registry holds the opted-in rehearsal Lambda |
+| P1 | Scheduled detection without any manual step: burst to proposal and email | Verified live | MEASURED | Burst started 08:53:28 UTC; the 08:57:42 scheduled sweep opened a non-dry-run pause proposal and emailed it: 4 min 15 s. Each sweep evaluates the latest settled 5-minute bucket, so worst case is about 10 min. Sample of one |
+| P2 | Quiet buckets before a spike no longer block detection; quiet sweeps write no empty incidents | Verified live and locally | MEASURED | Seen live 08:22 UTC (rolling 15-minute window refused a 528 req/h spike as "partial coverage"); fixed in `d1709e4`/`55ab246`, `scheduled-window-gate.test.ts` |
+| P3 | One open proposal per resource: a sustained spike does not email a new proposal every 5 minutes | Verified locally | FIXTURE | `scheduled-window-gate.test.ts` |
+| P4 | Redeploys keep an enabled schedule; setup refuses a Paid account without a budget before deploying | Verified live (deploy) / locally (setup) | MEASURED | `deploy-s02.mjs` restored the schedule after three redeploys on Dec 20 |
+| P5 | Setup-guard installs and live approvals agree on the policy version | Verified live (refusal) and locally (fix) | MEASURED | 09:13 UTC a real MFA approval was refused by the executor with `denied-digest-mismatch` (A04) because setup had written `setup-ask-v1`; no write, state unchanged by read-back. Fixed in `8a702be` with a regression test |
+| P6 | Teammate install on a second account | Pending | — | `README.md` "Install on your AWS account"; teammate runs it with their own credentials |
 
 ## Account and submission
 

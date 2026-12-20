@@ -227,7 +227,7 @@ export function createDurableDashboardStateProvider(
       // until a new observation supplies measured inputs.
       const mappedIncident: Incident | null = revision?.incident ?? null;
 
-      const proposalStatus: ProposalLifecycleStatus = executionSnapshot
+      let proposalStatus: ProposalLifecycleStatus = executionSnapshot
         ? mapSnapshotToProposalStatus({
             currentState: executionSnapshot.currentState,
             phase: executionSnapshot.lastActionResult?.phase ?? null,
@@ -239,16 +239,49 @@ export function createDurableDashboardStateProvider(
       // Build an action-specific validated UndoRequest strictly from durable verified execution records
       // and current operator authorization; never fabricate placeholder undo requests.
       const resolvedExecutionArn = handoff?.executionArn ?? executionSnapshot?.executionId ?? null;
+      let executeOperationKey: string | null = executionSnapshot?.executeOperationKey ?? null;
+
+      // On AWS the Step Functions workers do not advance the execution snapshot past the
+      // approval wait, so derive the lifecycle from the durable records the executor does
+      // write: the consumed approval points at its operation, whose status is read-back
+      // verified; the consumed undo approval points at the undo operation.
+      const proposalId = revision?.proposal?.proposalId ?? null;
+      if (
+        resolvedExecutionArn &&
+        proposalId &&
+        (proposalStatus === 'pending' || proposalStatus === 'approval-dispatched')
+      ) {
+        const approval = await options.store.getApproval(proposalId);
+        const execOp =
+          approval?.status === 'APPROVED_CONSUMED' && approval.consumedOperationKey
+            ? await options.store.getOperation(approval.consumedOperationKey)
+            : null;
+        if (execOp && execOp.phase === 'execute' && execOp.executionId === resolvedExecutionArn) {
+          executeOperationKey = execOp.operationKey;
+          if (execOp.status === 'VERIFIED_APPLIED') proposalStatus = 'verified-applied';
+          else if (execOp.status === 'DENIED' || execOp.status === 'VERIFIED_NOT_APPLIED') proposalStatus = 'action-failed';
+          else if (execOp.status === 'AMBIGUOUS_HELD') proposalStatus = 'action-held';
+          else proposalStatus = 'approval-dispatched';
+          const undoApproval = await options.store.getUndoApproval(`undo-${proposalId}`);
+          if (undoApproval?.status === 'APPROVED_CONSUMED' && undoApproval.executionId === resolvedExecutionArn) {
+            const undoOp = undoApproval.consumedUndoOperationKey
+              ? await options.store.getOperation(undoApproval.consumedUndoOperationKey)
+              : null;
+            proposalStatus = undoOp?.status === 'VERIFIED_APPLIED' ? 'undo-verified' : 'undo-dispatched';
+          }
+        }
+      }
+
       let derivedUndoRequest: UndoRequest | null = null;
       if (
         proposalStatus === 'verified-applied' &&
         resolvedExecutionArn &&
-        executionSnapshot?.executeOperationKey &&
+        executeOperationKey &&
         controls &&
         !controls.globalPause
       ) {
-        const origOp = await options.store.getOperation(executionSnapshot.executeOperationKey);
-        const targetLock = await options.store.getTargetLock(executionSnapshot.targetKey);
+        const origOp = await options.store.getOperation(executeOperationKey);
+        const targetLock = origOp ? await options.store.getTargetLock(origOp.targetKey) : null;
         const trustedActor = await options.store.getTrustedActorIdentity(claims.subjectId);
         const nowUtc = serviceClock();
         const nowMs = Date.parse(nowUtc);

@@ -401,4 +401,15 @@ describe('EC2 re-proposal cooldown', () => {
     await decideEc2Case({ store, actor: actor(), accountAlias: alias, region, nowUtc: '2026-12-20T10:22:00Z', invokeExecutor: async () => {}, request: { kind: 'ec2', action: 'decline', caseId: again[0]!.caseId!, proposalDigest: (await store.getEc2Case(alias, region, again[0]!.caseId!))!.assessment.proposal!.proposalDigest } });
     expect((await sweepOnce(store, ec2, [], '2026-12-20T12:00:00Z'))[0]!.created).toBe(false);
   });
+
+  it('stays quiet after Undo even though the restart gives the instance a new launch time (live, Dec 20)', async () => {
+    const ec2 = new FakeEc2([instance()]);
+    const { store, record } = await openCase(ec2);
+    // The operator undid a stop: the case is restored-verified and EC2 reports a new LaunchTime.
+    await store.replaceEc2CaseConditionally(record, { ...record, status: 'restored-verified', version: record.version + 1, updatedAtUtc: '2026-12-20T10:05:00Z' });
+    const id = [...ec2.instances.keys()][0]!;
+    ec2.instances.set(id, { ...ec2.instances.get(id)!, launchTimeUtc: '2026-12-20T10:05:00Z' });
+    // Idle again 40 minutes later: a new incident for the detector, but still the same instance.
+    expect((await sweepOnce(store, ec2, [], '2026-12-20T10:45:00Z'))[0]!.created).toBe(false);
+  });
 });
