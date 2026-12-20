@@ -159,22 +159,68 @@ async function reconcileCases(params: {
   readonly liveById: ReadonlyMap<string, LiveEc2Instance>;
   readonly nowUtc: string;
 }): Promise<void> {
+  const nowMs = Date.parse(params.nowUtc);
+  const olderThan = (atUtc: string | null, ms: number) => atUtc !== null && nowMs - Date.parse(atUtc) > ms;
   for (const record of params.cases) {
     const live = params.liveById.get(record.instanceId);
     let next: Ec2CaseRecord | null = null;
+    // Recovery of an interrupted execution is audited; the plain read-back confirmations are not.
+    let recovery: { phase: 'execute' | 'verification' | 'undo'; outcome: Parameters<typeof audit>[0]['outcome']; verification: Parameters<typeof audit>[0]['verification']; actorRef: string } | null = null;
     if (record.status === 'awaiting-approval' &&
-        Date.parse(record.assessment.proposal!.expiresAtUtc) <= Date.parse(params.nowUtc)) {
+        Date.parse(record.assessment.proposal!.expiresAtUtc) <= nowMs) {
       next = appendEvent(record, 'expired', 'Proposal expired without an approval decision.', params.nowUtc);
     } else if (record.status === 'stop-unverified' && live?.state === 'stopped') {
       next = appendEvent(record, 'stopped-verified', 'Later read-back confirmed the instance is stopped.', params.nowUtc);
     } else if (record.status === 'undo-unverified' && live?.state === 'running') {
       next = appendEvent(record, 'restored-verified', 'Later read-back confirmed the instance is running again.', params.nowUtc);
+    } else if (record.status === 'approved' && olderThan(record.approvedAtUtc ?? record.updatedAtUtc, EC2_DISPATCH_WINDOW_MS)) {
+      // The approval was recorded but the executor never claimed it. Nothing was written; it lapses
+      // rather than being re-dispatched later without a fresh human decision.
+      next = appendEvent(record, 'expired', 'Approval lapsed before the stop was dispatched; nothing was written. Approve a new proposal to act.', params.nowUtc);
+      recovery = { phase: 'execute', outcome: 'denied-expired', verification: 'not-attempted', actorRef: record.approvedBy ?? 'system:ec2-sweep' };
+    } else if (record.status === 'stopping' && olderThan(record.updatedAtUtc, EC2_STALE_EXECUTION_MS)) {
+      const actorRef = record.approvedBy ?? 'system:ec2-sweep';
+      if (live?.state === 'stopped') {
+        next = appendEvent(record, 'stopped-verified', 'Recovered an interrupted stop: read-back confirms the instance is stopped.', params.nowUtc);
+        recovery = { phase: 'verification', outcome: 'recovered-readback-verified-applied', verification: 'verified-applied', actorRef };
+      } else if (live?.state === 'running') {
+        next = appendEvent(record, 'refused', 'Recovered an interrupted stop: read-back shows the instance still running, so the stop was not applied. Nothing further is attempted automatically.', params.nowUtc);
+        recovery = { phase: 'verification', outcome: 'recovered-readback-not-applied', verification: 'verified-not-applied', actorRef };
+      } else {
+        next = appendEvent(record, 'stop-unverified', `Interrupted stop: read-back state '${live?.state ?? 'unknown'}'; case held, later sweeps re-check.`, params.nowUtc);
+        recovery = { phase: 'verification', outcome: 'held-ambiguous-write', verification: 'unknown', actorRef };
+      }
+    } else if (record.status === 'starting' && olderThan(record.updatedAtUtc, EC2_STALE_EXECUTION_MS)) {
+      const actorRef = record.undoBy ?? 'system:ec2-sweep';
+      if (live?.state === 'running') {
+        next = appendEvent(record, 'restored-verified', 'Recovered an interrupted Undo: read-back confirms the instance is running.', params.nowUtc);
+        recovery = { phase: 'undo', outcome: 'recovered-readback-verified-applied', verification: 'verified-applied', actorRef };
+      } else if (live?.state === 'stopped') {
+        next = appendEvent(record, 'stopped-verified', 'Recovered an interrupted Undo: read-back shows the instance still stopped, so the start was not applied. Request Undo again.', params.nowUtc);
+        recovery = { phase: 'undo', outcome: 'recovered-readback-not-applied', verification: 'verified-not-applied', actorRef };
+      } else {
+        next = appendEvent(record, 'undo-unverified', `Interrupted Undo: read-back state '${live?.state ?? 'unknown'}'; case held, later sweeps re-check.`, params.nowUtc);
+        recovery = { phase: 'undo', outcome: 'held-ambiguous-write', verification: 'unknown', actorRef };
+      }
+    } else if (record.status === 'undo-requested' && olderThan(record.undoAtUtc ?? record.updatedAtUtc, EC2_STALE_EXECUTION_MS)) {
+      const actorRef = record.undoBy ?? 'system:ec2-sweep';
+      if (live?.state === 'stopped') {
+        next = appendEvent(record, 'stopped-verified', 'Undo request lapsed before it was dispatched; nothing was written. Request Undo again.', params.nowUtc);
+        recovery = { phase: 'undo', outcome: 'denied-expired', verification: 'not-attempted', actorRef };
+      } else if (live?.state === 'running') {
+        next = appendEvent(record, 'restored-verified', 'Undo request lapsed, and read-back shows the instance already running (started outside the Guard).', params.nowUtc);
+        recovery = { phase: 'undo', outcome: 'recovered-readback-verified-applied', verification: 'verified-applied', actorRef };
+      }
     }
     if (next) {
       try {
         await params.store.replaceEc2CaseConditionally(record, next);
       } catch {
         // A concurrent writer moved the case; the next sweep re-reads it.
+        continue;
+      }
+      if (recovery) {
+        await audit({ store: params.store, record: next, actorRef: recovery.actorRef, phase: recovery.phase, outcome: recovery.outcome, verification: recovery.verification, reason: next.lastReason, atUtc: params.nowUtc }).catch(() => {});
       }
     }
   }
@@ -763,12 +809,28 @@ export function isEc2ArmingWindowOpen(arming: Ec2ArmingState, nowUtc: string): b
   return now >= at && now < until;
 }
 
+/** The trusted brake and dry-run switches, read fresh from CONTROL# before every EC2 write. */
+export interface Ec2TrustedControl {
+  readonly globalPause: boolean;
+  readonly dryRun: boolean;
+}
+
+/** An approval (or Undo request) must reach the executor within this window, or it lapses. */
+export const EC2_DISPATCH_WINDOW_MS = 10 * 60 * 1000;
+/** A claimed write (stopping / starting) older than this is resolved by the sweep from live state. */
+export const EC2_STALE_EXECUTION_MS = 15 * 60 * 1000;
+
 export interface Ec2ExecutorDeps {
   readonly store: Ec2ResponseStore;
   readonly ec2: Ec2LiveClient;
   readonly accountAlias: string;
   readonly region: string;
   readonly arming: Ec2ArmingState;
+  /**
+   * Reads the install's trusted control state. `null` (missing) or a throw (unreadable) refuses the
+   * write: the executor fails closed. `globalPause` or `dryRun` also refuse.
+   */
+  readonly loadControl: () => Promise<Ec2TrustedControl | null>;
   readonly clock: () => string;
   readonly sleep?: (ms: number) => Promise<void>;
   readonly pollIntervalMs?: number;
@@ -809,6 +871,30 @@ async function transition(
   return next;
 }
 
+type ControlGate =
+  | { readonly kind: 'open' }
+  | { readonly kind: 'closed'; readonly outcome: 'denied-dry-run-or-paused' | 'denied-missing-trusted-state'; readonly reason: string };
+
+async function checkTrustedControl(deps: Ec2ExecutorDeps): Promise<ControlGate> {
+  let control: Ec2TrustedControl | null;
+  try {
+    control = await deps.loadControl();
+  } catch (error) {
+    const name = error instanceof Error ? error.name : 'error';
+    return { kind: 'closed', outcome: 'denied-missing-trusted-state', reason: `trusted control state could not be read (${name}); failing closed` };
+  }
+  if (!control) {
+    return { kind: 'closed', outcome: 'denied-missing-trusted-state', reason: 'trusted control state is missing; failing closed' };
+  }
+  if (control.globalPause) {
+    return { kind: 'closed', outcome: 'denied-dry-run-or-paused', reason: 'the emergency brake (global pause) is on' };
+  }
+  if (control.dryRun) {
+    return { kind: 'closed', outcome: 'denied-dry-run-or-paused', reason: 'the trusted control is in dry-run' };
+  }
+  return { kind: 'open' };
+}
+
 export async function executeEc2Stop(deps: Ec2ExecutorDeps, caseId: string): Promise<Ec2ExecutionResult> {
   const record = await deps.store.getEc2Case(deps.accountAlias, deps.region, caseId);
   if (!record) return { caseId, status: 'refused', reason: 'Case not found in trusted store.' };
@@ -817,6 +903,27 @@ export async function executeEc2Stop(deps: Ec2ExecutorDeps, caseId: string): Pro
   }
   const actorRef = record.approvedBy;
   const nowUtc = deps.clock();
+  const nowMs = Date.parse(nowUtc);
+  // A03 freshness, re-checked immediately before any write: the proposal must still be live and
+  // the approval must have reached the executor promptly.
+  const expiresMs = Date.parse(record.assessment.proposal!.expiresAtUtc);
+  const approvedMs = record.approvedAtUtc ? Date.parse(record.approvedAtUtc) : Number.NaN;
+  if (!(nowMs < expiresMs) || !Number.isFinite(approvedMs) || nowMs - approvedMs > EC2_DISPATCH_WINDOW_MS) {
+    const reason = !(nowMs < expiresMs)
+      ? `Denied (A03): proposal expired at ${record.assessment.proposal!.expiresAtUtc} before the stop ran; nothing was written.`
+      : 'Denied (A03): the approval lapsed before the stop ran (over 10 minutes); nothing was written. Approve a new proposal to act.';
+    const next = await transition(deps, record, 'expired', reason);
+    await audit({ store: deps.store, record: next, actorRef, phase: 'execute', outcome: 'denied-expired', verification: 'not-attempted', reason, atUtc: nowUtc });
+    return { caseId, status: next.status, reason };
+  }
+  // A02: the emergency brake and dry-run switches are re-read before every write.
+  const gate = await checkTrustedControl(deps);
+  if (gate.kind === 'closed') {
+    const reason = `Dry-run / brake: ${gate.reason}, so the approved stop was recorded but not executed; zero AWS writes.`;
+    const next = await transition(deps, record, 'refused', reason);
+    await audit({ store: deps.store, record: next, actorRef, phase: 'execute', outcome: gate.outcome, verification: 'not-attempted', reason, atUtc: nowUtc });
+    return { caseId, status: next.status, reason };
+  }
   const live = await deps.ec2.describeInstance(record.instanceId);
   if (!live) {
     const next = await transition(deps, record, 'refused', 'Instance no longer exists; nothing executed.');
@@ -877,6 +984,20 @@ export async function executeEc2Start(deps: Ec2ExecutorDeps, caseId: string): Pr
   }
   const actorRef = record.undoBy;
   const nowUtc = deps.clock();
+  const undoMs = record.undoAtUtc ? Date.parse(record.undoAtUtc) : Number.NaN;
+  if (!Number.isFinite(undoMs) || Date.parse(nowUtc) - undoMs > EC2_DISPATCH_WINDOW_MS) {
+    const reason = 'Undo not executed: the Undo request lapsed before it ran (over 10 minutes); nothing was written. The case stays stopped; request Undo again.';
+    const next = await transition(deps, record, 'stopped-verified', reason);
+    await audit({ store: deps.store, record: next, actorRef, phase: 'undo', outcome: 'denied-expired', verification: 'not-attempted', reason, atUtc: nowUtc });
+    return { caseId, status: next.status, reason };
+  }
+  const gate = await checkTrustedControl(deps);
+  if (gate.kind === 'closed') {
+    const reason = `Undo not executed: ${gate.reason}; zero AWS writes. The case stays stopped; clear it and request Undo again.`;
+    const next = await transition(deps, record, 'stopped-verified', reason);
+    await audit({ store: deps.store, record: next, actorRef, phase: 'undo', outcome: gate.outcome, verification: 'not-attempted', reason, atUtc: nowUtc });
+    return { caseId, status: next.status, reason };
+  }
   const live = await deps.ec2.describeInstance(record.instanceId);
   const stoppedByCreditGuard = record.events.some((e) => e.status === 'stopped-verified');
   const armed = isEc2ArmingWindowOpen(deps.arming, nowUtc);

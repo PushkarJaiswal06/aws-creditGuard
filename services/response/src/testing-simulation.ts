@@ -30,7 +30,9 @@ export class SimulatedAwsLambdaTarget implements LambdaConcurrencyControlClient 
   private configVersion: string;
   private nextWriteFault: FakeLambdaWriteFault | null = null;
   private failNextReadBack = false;
-  private liveTags: Record<string, string> = {};
+  // Actionable targets are opted in at setup (setup-guard tags them), so the simulated function
+  // carries credit-guard:opt-in=true unless a test changes its live tags.
+  private liveTags: Record<string, string> = { 'credit-guard:opt-in': 'true' };
   private failTagRead = false;
   public readonly callHistory: FakeLambdaCallRecord[] = [];
 

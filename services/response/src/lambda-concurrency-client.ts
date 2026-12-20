@@ -43,16 +43,19 @@ export const OPT_IN_TAG_KEY = 'credit-guard:opt-in';
 
 export type LiveTagProtection =
   | { readonly kind: 'clear' }
-  | { readonly kind: 'protected' | 'opted-out' | 'unreadable'; readonly detail: string };
+  | { readonly kind: 'protected' | 'opted-out' | 'not-opted-in' | 'unreadable'; readonly detail: string };
 
 /**
  * Fresh tag gate (A01). The trusted intent says the target was actionable at setup; live tags can
  * only narrow that. `credit-guard:protected=true` or an explicit `credit-guard:opt-in=false` refuses
- * the write, and a tag read that fails also refuses (fail closed).
+ * the write, and a tag read that fails also refuses (fail closed). With `requireOptIn` (every new
+ * pause), the live tag `credit-guard:opt-in=true` must still be present: removing it revokes consent.
+ * Undo omits it, because undo only restores the value recorded before the Guard's own change.
  */
 export async function checkLiveTagProtection(
   client: Pick<LambdaConcurrencyControlClient, 'getProtectionTags'>,
   functionName: string,
+  options: { readonly requireOptIn?: boolean } = {},
 ): Promise<LiveTagProtection> {
   let tags: Readonly<Record<string, string>>;
   try {
@@ -68,6 +71,9 @@ export async function checkLiveTagProtection(
   }
   if (String(tags[OPT_IN_TAG_KEY] ?? '').trim().toLowerCase() === 'false') {
     return { kind: 'opted-out', detail: `live tag ${OPT_IN_TAG_KEY}=false` };
+  }
+  if (options.requireOptIn && String(tags[OPT_IN_TAG_KEY] ?? '').trim().toLowerCase() !== 'true') {
+    return { kind: 'not-opted-in', detail: `live tag ${OPT_IN_TAG_KEY}=true is no longer present` };
   }
   return { kind: 'clear' };
 }

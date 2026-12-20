@@ -143,12 +143,12 @@ describe('Lambda fresh protection tags (A01, Codex P1-7)', () => {
   });
 
   it('proceeds when tags are unchanged, then refuses Undo once the function is tagged protected', async () => {
-    const { store, runner, lambda, proposal: p, executionId, res } = await approvedRun({ team: 'clips' });
+    const { store, runner, lambda, proposal: p, executionId, res } = await approvedRun({ team: 'clips', 'credit-guard:opt-in': 'true' });
     expect(res.actionResult?.verificationState).toBe('verified-applied');
     expect(lambda.writeCount()).toBe(1);
     const paused = lambda.currentStateSnapshot('2026-12-18T22:40:00Z');
 
-    lambda.setLiveTags({ team: 'clips', 'credit-guard:protected': 'TRUE' });
+    lambda.setLiveTags({ team: 'clips', 'credit-guard:opt-in': 'true', 'credit-guard:protected': 'TRUE' });
     const fields = {
       undoProposalId: 'undo-fresh-tags-1',
       executionId,
@@ -191,6 +191,59 @@ describe('Lambda fresh protection tags (A01, Codex P1-7)', () => {
     expect((await read({ 'credit-guard:protected': 'True' })).kind).toBe('protected');
     expect((await read({ 'credit-guard:protected': 'false' })).kind).toBe('clear');
     expect((await read({ 'credit-guard:opt-in': 'FALSE' })).kind).toBe('opted-out');
+    // A new pause also needs the opt-in tag to still be there.
+    const readForPause = (tags: Record<string, string>) =>
+      checkLiveTagProtection({ getProtectionTags: async () => tags }, 'fn', { requireOptIn: true });
+    expect((await readForPause({})).kind).toBe('not-opted-in');
+    expect((await readForPause({ 'credit-guard:opt-in': 'yes' })).kind).toBe('not-opted-in');
+    expect((await readForPause({ 'credit-guard:opt-in': 'TRUE' })).kind).toBe('clear');
+    expect((await readForPause({ 'credit-guard:opt-in': 'true', 'credit-guard:protected': 'true' })).kind).toBe('protected');
+  });
+
+  it('refuses a new pause with zero writes once the owner removes the opt-in tag (Codex 15:47)', async () => {
+    const { lambda, res } = await approvedRun({ team: 'clips' });
+    expect(res.actionResult?.outcome).toBe('denied-protected');
+    expect(res.actionResult?.reason).toContain('credit-guard:opt-in=true is no longer present');
+    expect(lambda.writeCount()).toBe(0);
+    expect(lambda.currentStateSnapshot(TIME).reservedConcurrentExecutions).toBeNull();
+  });
+
+  it('still lets Undo restore the recorded value after the opt-in tag is removed (not protected)', async () => {
+    const { store, runner, lambda, proposal: p, executionId, res } = await approvedRun({ 'credit-guard:opt-in': 'true' });
+    expect(lambda.writeCount()).toBe(1);
+    const paused = lambda.currentStateSnapshot('2026-12-18T22:40:00Z');
+    lambda.setLiveTags({});
+    const fields = {
+      undoProposalId: 'undo-fresh-tags-2',
+      executionId,
+      originalOperationKey: res.snapshot.executeOperationKey!,
+      originalProposalId: p.proposalId,
+      originalProposalDigest: p.proposalDigest,
+      accountAlias: p.accountAlias,
+      region: p.region,
+      resourceId: p.resourceId,
+      service: 'aws-lambda' as const,
+      action: 'undo-lambda-concurrency-cap' as const,
+      dryRun: false,
+      expectedCurrentConfig: { reservedConcurrentExecutions: paused.reservedConcurrentExecutions, configVersion: paused.configVersion },
+      restoreTargetConfig: { reservedConcurrentExecutions: null, configVersion: 'cfg-rev-12' },
+      policyVersion: p.policyVersion,
+      expiresAtUtc: '2026-12-19T00:00:00Z',
+    };
+    const undoRequest: UndoRequest = {
+      schemaVersion: SCHEMA_VERSION_V1,
+      ...fields,
+      undoDigest: sha256Hex(canonicalizeUndoForDigest(fields)),
+      actor: actor(),
+      decidedAtUtc: '2026-12-18T22:45:00Z',
+      reason: 'Undo after the owner removed the opt-in tag',
+    };
+    await initializePendingUndoApproval({ store, undoRequest });
+    const undo = await runner.executeUndoInWorkflow({
+      executionId, undoRequest, lambdaClient: lambda, trustedClock: () => '2026-12-18T22:45:00Z',
+    });
+    expect(undo.undoResult.verificationState).toBe('verified-applied');
+    expect(lambda.currentStateSnapshot('2026-12-18T22:46:00Z').reservedConcurrentExecutions).toBeNull();
   });
 
   it('IAM lets the executor read tags and denies concurrency writes to protected-tagged functions', () => {

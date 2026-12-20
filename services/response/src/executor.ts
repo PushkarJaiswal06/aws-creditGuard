@@ -926,7 +926,9 @@ export async function executeAuthorizedProposal(
     const inProtectedWindow = isInstantInProtectedWindow(trustedNowUtc, intent);
     const optedIn = intent.optedInActions.includes(proposal.action);
     // A01 fresh tag gate: live tags can only narrow what setup recorded.
-    const liveTagGate = await checkLiveTagProtection(params.lambdaClient, proposal.resourceId);
+    const liveTagGate = await checkLiveTagProtection(params.lambdaClient, proposal.resourceId, {
+      requireOptIn: true,
+    });
     const liveTagRefusal = liveTagGate.kind === 'clear' ? null : liveTagGate.detail;
     const isProtectedTarget =
       intent.protectionStatus === 'protected' ||

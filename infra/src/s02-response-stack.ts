@@ -982,7 +982,12 @@ export class CreditGuardS02ResponseStack extends Stack {
       'Validates consumed single-use approval and target lock preconditions.',
     );
     const ec2ExecutorEnv: Record<string, string> = ec2Enabled
-      ? { CREDIT_GUARD_EC2_ENABLED: 'true', CREDIT_GUARD_EC2_ARMED: 'false' }
+      ? {
+          CREDIT_GUARD_EC2_ENABLED: 'true',
+          CREDIT_GUARD_EC2_ARMED: 'false',
+          // The EC2 executor re-reads the brake / dry-run switches from this target's CONTROL#.
+          CREDIT_GUARD_TARGET_RESOURCE_ID: `lambda:${targetFunctionName}`,
+        }
       : {};
     this.executeCapFunction = makeWorkerFn(
       'ExecuteCapWorker',

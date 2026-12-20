@@ -1231,6 +1231,14 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
           ...(deps.mutationsArmedAtUtc ? { armedAtUtc: deps.mutationsArmedAtUtc } : {}),
           ...(deps.mutationsArmedUntilUtc ? { armedUntilUtc: deps.mutationsArmedUntilUtc } : {}),
         },
+        // A02: the install's trusted CONTROL# (keyed by the primary target) carries the emergency
+        // brake and dry-run switches for every action type, EC2 included. Missing => refuse.
+        loadControl: async () => {
+          const primary = deps.investigatorConfig?.defaultResourceId;
+          if (!primary) return null;
+          const control = await deps.store.getTrustedControlState(deps.accountAlias, deps.region, primary);
+          return control ? { globalPause: control.globalPause, dryRun: control.dryRun } : null;
+        },
         clock: () => parseWithBoundary('nowUtc', UtcTimestampSchema, deps.serviceClock()),
         ...(deps.ec2.sleep ? { sleep: deps.ec2.sleep } : {}),
         ...(deps.ec2.pollIntervalMs !== undefined ? { pollIntervalMs: deps.ec2.pollIntervalMs } : {}),

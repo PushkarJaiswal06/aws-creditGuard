@@ -451,7 +451,8 @@ describe('S02 Codex safety regressions (FR-14/15/16/18/19/22 · A02-A09)', () =>
           return { ReservedConcurrentExecutions: remoteConcurrency };
         }
         if (name.startsWith('ListTagsCommand')) {
-          return { Tags: {} };
+          // The rehearsal function is opted in, as the live one is.
+          return { Tags: { 'credit-guard:opt-in': 'true' } };
         }
         if (name.startsWith('PutFunctionConcurrencyCommand')) {
           putCount += 1;

@@ -140,6 +140,8 @@ function actor(roles: string[] = ['credit-guard:approver', 'credit-guard:undo-op
 
 const armed = { ec2Armed: true, armedAtUtc: '2026-12-20T09:50:00Z', armedUntilUtc: '2026-12-20T10:40:00Z' };
 const disarmed = { ec2Armed: false };
+// The install's trusted control with the brake off and dry-run off (what the run sheet sets before an EC2 beat).
+const openControl = async () => ({ globalPause: false, dryRun: false });
 
 async function sweepOnce(store: InMemoryDynamoDbResponseStore, ec2: FakeEc2, notified: string[] = [], nowUtc = NOW, cpu = 0.4) {
   return runEc2Sweep({
@@ -250,7 +252,7 @@ describe('EC2 forgotten-instance live path (R14-live, A-EC2)', () => {
     const ec2 = new FakeEc2([instance()]);
     const { store, record } = await openCase(ec2);
     await decideEc2Case({ store, actor: actor(), accountAlias: alias, region, nowUtc: LATER, invokeExecutor: async () => {}, request: { kind: 'ec2', action: 'approve', caseId: record.caseId, proposalDigest: record.assessment.proposal!.proposalDigest } });
-    const result = await executeEc2Stop({ store, ec2, accountAlias: alias, region, arming: disarmed, clock: () => LATER }, record.caseId);
+    const result = await executeEc2Stop({ store, ec2, accountAlias: alias, region, arming: disarmed, loadControl: openControl, clock: () => LATER }, record.caseId);
     expect(result.status).toBe('refused');
     expect(result.reason).toMatch(/Dry-run/);
     expect(ec2.stops).toHaveLength(0);
@@ -261,7 +263,7 @@ describe('EC2 forgotten-instance live path (R14-live, A-EC2)', () => {
     const { store, record } = await openCase(ec2);
     const digest = record.assessment.proposal!.proposalDigest;
     await decideEc2Case({ store, actor: actor(), accountAlias: alias, region, nowUtc: LATER, invokeExecutor: async () => {}, request: { kind: 'ec2', action: 'approve', caseId: record.caseId, proposalDigest: digest } });
-    const deps = { store, ec2, accountAlias: alias, region, arming: armed, clock: () => LATER, sleep: async () => {}, pollIntervalMs: 1, maxWaitMs: 10 };
+    const deps = { store, ec2, accountAlias: alias, region, arming: armed, loadControl: openControl, clock: () => LATER, sleep: async () => {}, pollIntervalMs: 1, maxWaitMs: 10 };
     const stopped = await executeEc2Stop(deps, record.caseId);
     expect(stopped.status).toBe('stopped-verified');
     expect(ec2.stops).toEqual(['i-0123456789abcdef0']);
@@ -294,7 +296,7 @@ describe('EC2 forgotten-instance live path (R14-live, A-EC2)', () => {
       const { store, record } = await openCase(ec2);
       await decideEc2Case({ store, actor: actor(), accountAlias: alias, region, nowUtc: LATER, invokeExecutor: async () => {}, request: { kind: 'ec2', action: 'approve', caseId: record.caseId, proposalDigest: record.assessment.proposal!.proposalDigest } });
       ec2.instances.set(record.instanceId, { ...instance(), ...drift });
-      const result = await executeEc2Stop({ store, ec2, accountAlias: alias, region, arming: armed, clock: () => LATER }, record.caseId);
+      const result = await executeEc2Stop({ store, ec2, accountAlias: alias, region, arming: armed, loadControl: openControl, clock: () => LATER }, record.caseId);
       expect(result.status, label).toBe('refused');
       expect(ec2.stops, label).toHaveLength(0);
     }
@@ -305,7 +307,7 @@ describe('EC2 forgotten-instance live path (R14-live, A-EC2)', () => {
     const { store, record } = await openCase(ec2);
     await decideEc2Case({ store, actor: actor(), accountAlias: alias, region, nowUtc: LATER, invokeExecutor: async () => {}, request: { kind: 'ec2', action: 'approve', caseId: record.caseId, proposalDigest: record.assessment.proposal!.proposalDigest } });
     ec2.afterStopState = 'stopping';
-    const result = await executeEc2Stop({ store, ec2, accountAlias: alias, region, arming: armed, clock: () => LATER, sleep: async () => {}, pollIntervalMs: 1, maxWaitMs: 5 }, record.caseId);
+    const result = await executeEc2Stop({ store, ec2, accountAlias: alias, region, arming: armed, loadControl: openControl, clock: () => LATER, sleep: async () => {}, pollIntervalMs: 1, maxWaitMs: 5 }, record.caseId);
     expect(result.status).toBe('stop-unverified');
     ec2.instances.set(record.instanceId, { ...instance(), state: 'stopped' });
     await sweepOnce(store, ec2, [], '2026-12-20T10:10:00Z');
@@ -393,7 +395,7 @@ describe('EC2 re-proposal cooldown', () => {
     const { store, record } = await openCase(ec2);
     const digest = record.assessment.proposal!.proposalDigest;
     await decideEc2Case({ store, actor: actor(), accountAlias: alias, region, nowUtc: LATER, invokeExecutor: async () => {}, request: { kind: 'ec2', action: 'approve', caseId: record.caseId, proposalDigest: digest } });
-    await executeEc2Stop({ store, ec2, accountAlias: alias, region, arming: disarmed, clock: () => LATER }, record.caseId);
+    await executeEc2Stop({ store, ec2, accountAlias: alias, region, arming: disarmed, loadControl: openControl, clock: () => LATER }, record.caseId);
     expect((await sweepOnce(store, ec2, [], '2026-12-20T10:15:00Z'))[0]!.created).toBe(false);
     const again = await sweepOnce(store, ec2, [], '2026-12-20T10:21:00Z');
     expect(again[0]!.created).toBe(true);
@@ -411,5 +413,162 @@ describe('EC2 re-proposal cooldown', () => {
     ec2.instances.set(id, { ...ec2.instances.get(id)!, launchTimeUtc: '2026-12-20T10:05:00Z' });
     // Idle again 40 minutes later: a new incident for the detector, but still the same instance.
     expect((await sweepOnce(store, ec2, [], '2026-12-20T10:45:00Z'))[0]!.created).toBe(false);
+  });
+});
+
+describe('EC2 execution-time safety (Codex 15:47 findings)', () => {
+  const fast = { sleep: async () => {}, pollIntervalMs: 1, maxWaitMs: 10 };
+  type ControlLoader = () => Promise<{ globalPause: boolean; dryRun: boolean } | null>;
+  const deps = (store: InMemoryDynamoDbResponseStore, ec2: FakeEc2, clock: string, loadControl: ControlLoader = openControl) => ({
+    store, ec2, accountAlias: alias, region, arming: armed, loadControl, clock: () => clock, ...fast,
+  });
+  const approve = (store: InMemoryDynamoDbResponseStore, record: { caseId: string; assessment: { proposal?: { proposalDigest: string } | null } }, nowUtc = LATER) =>
+    decideEc2Case({ store, actor: actor(), accountAlias: alias, region, nowUtc, invokeExecutor: async () => {}, request: { kind: 'ec2', action: 'approve', caseId: record.caseId, proposalDigest: record.assessment.proposal!.proposalDigest } });
+  const requestUndo = (store: InMemoryDynamoDbResponseStore, record: { caseId: string; assessment: { proposal?: { proposalDigest: string } | null } }, nowUtc = LATER) =>
+    decideEc2Case({ store, actor: actor(['credit-guard:undo-operator']), accountAlias: alias, region, nowUtc, invokeExecutor: async () => {}, request: { kind: 'ec2', action: 'undo', caseId: record.caseId, proposalDigest: record.assessment.proposal!.proposalDigest } });
+  const lastOutcome = async (store: InMemoryDynamoDbResponseStore) => (await store.listAuditEntries()).at(-1)!.outcome;
+
+  it('refuses an armed, approved stop when the trusted control is in dry-run or the brake is on', async () => {
+    for (const [label, control] of [['dry-run', { globalPause: false, dryRun: true }], ['brake', { globalPause: true, dryRun: false }]] as const) {
+      const ec2 = new FakeEc2([instance()]);
+      const { store, record } = await openCase(ec2);
+      await approve(store, record);
+      const result = await executeEc2Stop(deps(store, ec2, LATER, async () => control), record.caseId);
+      expect(result.status, label).toBe('refused');
+      expect(result.reason, label).toMatch(label === 'brake' ? /emergency brake/ : /dry-run/);
+      expect(ec2.stops, label).toHaveLength(0);
+      expect(await lastOutcome(store), label).toBe('denied-dry-run-or-paused');
+    }
+  });
+
+  it('fails closed when the trusted control is missing or unreadable', async () => {
+    const loaders: ControlLoader[] = [async () => null, async () => { throw Object.assign(new Error('throttled'), { name: 'ProvisionedThroughputExceededException' }); }];
+    for (const loadControl of loaders) {
+      const ec2 = new FakeEc2([instance()]);
+      const { store, record } = await openCase(ec2);
+      await approve(store, record);
+      const result = await executeEc2Stop(deps(store, ec2, LATER, loadControl), record.caseId);
+      expect(result.status).toBe('refused');
+      expect(result.reason).toMatch(/failing closed/);
+      expect(ec2.stops).toHaveLength(0);
+      expect(await lastOutcome(store)).toBe('denied-missing-trusted-state');
+    }
+  });
+
+  it('keeps a stopped instance stopped when Undo runs under the brake, and lets a later Undo through', async () => {
+    const ec2 = new FakeEc2([instance()]);
+    const { store, record } = await openCase(ec2);
+    await approve(store, record);
+    expect((await executeEc2Stop(deps(store, ec2, LATER), record.caseId)).status).toBe('stopped-verified');
+    await requestUndo(store, record);
+    const braked = await executeEc2Start(deps(store, ec2, LATER, async () => ({ globalPause: true, dryRun: false })), record.caseId);
+    expect(braked.status).toBe('stopped-verified');
+    expect(ec2.starts).toHaveLength(0);
+    await requestUndo(store, record, '2026-12-20T10:06:00Z');
+    const restored = await executeEc2Start(deps(store, ec2, '2026-12-20T10:06:00Z'), record.caseId);
+    expect(restored.status).toBe('restored-verified');
+    expect(ec2.starts).toHaveLength(1);
+  });
+
+  it('re-checks proposal expiry and approval freshness immediately before the write', async () => {
+    // Proposal expired (TTL 1 h from 10:00) by the time the executor runs.
+    let ec2 = new FakeEc2([instance()]);
+    let opened = await openCase(ec2);
+    await approve(opened.store, opened.record, '2026-12-20T10:59:00Z');
+    let result = await executeEc2Stop(deps(opened.store, ec2, '2026-12-20T11:00:30Z'), opened.record.caseId);
+    expect(result.status).toBe('expired');
+    expect(result.reason).toMatch(/expired/);
+    expect(ec2.stops).toHaveLength(0);
+    expect(await lastOutcome(opened.store)).toBe('denied-expired');
+
+    // Approval older than the 10-minute dispatch window.
+    ec2 = new FakeEc2([instance()]);
+    opened = await openCase(ec2);
+    await approve(opened.store, opened.record);
+    result = await executeEc2Stop(deps(opened.store, ec2, '2026-12-20T10:16:00Z'), opened.record.caseId);
+    expect(result.status).toBe('expired');
+    expect(result.reason).toMatch(/lapsed/);
+    expect(ec2.stops).toHaveLength(0);
+  });
+
+  it('lets a lapsed Undo request fall back to stopped instead of starting late', async () => {
+    const ec2 = new FakeEc2([instance()]);
+    const { store, record } = await openCase(ec2);
+    await approve(store, record);
+    await executeEc2Stop(deps(store, ec2, LATER), record.caseId);
+    await requestUndo(store, record);
+    const result = await executeEc2Start(deps(store, ec2, '2026-12-20T10:16:00Z'), record.caseId);
+    expect(result.status).toBe('stopped-verified');
+    expect(result.reason).toMatch(/lapsed/);
+    expect(ec2.starts).toHaveLength(0);
+  });
+
+  it('expires an approval the executor never claimed, without re-dispatching it', async () => {
+    const ec2 = new FakeEc2([instance()]);
+    const { store, record } = await openCase(ec2);
+    await approve(store, record);
+    // 10:10 is inside the dispatch window: untouched.
+    await sweepOnce(store, ec2, [], '2026-12-20T10:10:00Z');
+    expect((await store.getEc2Case(alias, region, record.caseId))!.status).toBe('approved');
+    await sweepOnce(store, ec2, [], '2026-12-20T10:16:00Z');
+    const after = (await store.getEc2Case(alias, region, record.caseId))!;
+    expect(after.status).toBe('expired');
+    expect(after.lastReason).toMatch(/nothing was written/);
+    expect(ec2.stops).toHaveLength(0);
+    expect(await lastOutcome(store)).toBe('denied-expired');
+  });
+
+  it('resolves stuck stopping / starting / undo-requested cases from live state', async () => {
+    type Row = [string, 'stopping' | 'starting' | 'undo-requested', LiveEc2Instance['state'], string, string];
+    const rows: Row[] = [
+      ['stopping, now stopped', 'stopping', 'stopped', 'stopped-verified', 'recovered-readback-verified-applied'],
+      ['stopping, still running', 'stopping', 'running', 'refused', 'recovered-readback-not-applied'],
+      ['stopping, still stopping', 'stopping', 'stopping', 'stop-unverified', 'held-ambiguous-write'],
+      ['starting, now running', 'starting', 'running', 'restored-verified', 'recovered-readback-verified-applied'],
+      ['starting, still stopped', 'starting', 'stopped', 'stopped-verified', 'recovered-readback-not-applied'],
+      ['starting, pending', 'starting', 'pending', 'undo-unverified', 'held-ambiguous-write'],
+      ['undo lapsed, stopped', 'undo-requested', 'stopped', 'stopped-verified', 'denied-expired'],
+    ];
+    for (const [label, stuck, liveState, expected, outcome] of rows) {
+      const ec2 = new FakeEc2([instance()]);
+      const { store, record } = await openCase(ec2);
+      await store.replaceEc2CaseConditionally(record, {
+        ...record,
+        status: stuck,
+        approvedBy: 'operator-alpha',
+        approvedAtUtc: LATER,
+        undoBy: stuck === 'stopping' ? null : 'operator-alpha',
+        undoAtUtc: stuck === 'stopping' ? null : LATER,
+        version: record.version + 1,
+        updatedAtUtc: LATER,
+      });
+      ec2.instances.set(record.instanceId, { ...instance(), state: liveState });
+      // Not stale yet at 10:15: untouched.
+      await sweepOnce(store, ec2, [], '2026-12-20T10:15:00Z');
+      expect((await store.getEc2Case(alias, region, record.caseId))!.status, label).toBe(stuck);
+      await sweepOnce(store, ec2, [], '2026-12-20T10:21:00Z');
+      expect((await store.getEc2Case(alias, region, record.caseId))!.status, label).toBe(expected);
+      expect(await lastOutcome(store), label).toBe(outcome);
+      expect(ec2.stops.length + ec2.starts.length, label).toBe(0);
+    }
+  });
+
+  it('leaves the case and the audit log alone when the recovery write loses a race', async () => {
+    const ec2 = new FakeEc2([instance()]);
+    const { store, record } = await openCase(ec2);
+    await approve(store, record);
+    const auditBefore = (await store.listAuditEntries()).length;
+    const original = store.replaceEc2CaseConditionally.bind(store);
+    let failNext = true;
+    store.replaceEc2CaseConditionally = async (prev, next) => {
+      if (failNext && next.caseId === record.caseId) {
+        failNext = false;
+        throw Object.assign(new Error('version moved'), { name: 'ConditionalCheckFailedException' });
+      }
+      return original(prev, next);
+    };
+    await sweepOnce(store, ec2, [], '2026-12-20T10:16:00Z');
+    expect((await store.getEc2Case(alias, region, record.caseId))!.status).toBe('approved');
+    expect((await store.listAuditEntries()).length).toBe(auditBefore);
   });
 });
