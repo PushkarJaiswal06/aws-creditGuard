@@ -59,6 +59,7 @@ import {
   type Ec2LiveClient,
   type Ec2PriceCatalogReader,
 } from './ec2-live.js';
+import { createAwsSdkFreePlanStateReader, refreshFreePlanFunding, type FreePlanStateReader } from './funding-live.js';
 import {
   computeExpectedProposalDigest,
   computeExpectedUndoDigest,
@@ -936,6 +937,8 @@ export interface S02WorkerDependencies {
   readonly allowedMutationArn?: string;
   readonly mutationsArmedAtUtc?: string;
   readonly mutationsArmedUntilUtc?: string;
+  /** Live Free-plan credit reader: scheduled sweeps forecast with a fresh balance. */
+  readonly freePlanReader?: FreePlanStateReader;
   readonly telemetryClients?: {
     readonly metricsClient: CloudWatchMetricsClient;
     readonly lambdaConfigClient: LambdaConfigClient;
@@ -1913,8 +1916,13 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
       const nowUtc = parseWithBoundary('nowUtc', UtcTimestampSchema, deps.serviceClock());
       const nowMs = Date.parse(nowUtc);
       const settleMs = (event?.settleDelaySeconds ?? 60) * 1000;
-      const settledEndMs = nowMs - settleMs;
-      const lookbackMs = (event?.lookbackMinutes ?? 15) * 60_000;
+      // Evaluate the latest settled 5-minute CloudWatch bucket, aligned to the metric
+      // period. A rolling window would include quiet buckets before a spike, and
+      // the collector (correctly) never reads a missing bucket as zero, so a spike
+      // from idle would never be proposed on schedule.
+      const bucketMs = 300_000;
+      const settledEndMs = Math.floor((nowMs - settleMs) / bucketMs) * bucketMs;
+      const lookbackMs = (event?.lookbackMinutes ?? 5) * 60_000;
       const forecastMs = (event?.forecastHours ?? 12) * 3_600_000;
       const queryWindow = event?.queryWindow ?? {
         startUtc: new Date(settledEndMs - lookbackMs).toISOString(),
@@ -1948,6 +1956,19 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
           [{ path: 'resourceId', message: 'Target configuration required' }],
         );
       }
+      // Refresh the Free-plan credit observation once per sweep; a failed read keeps
+      // the stored snapshot, which the forecaster then reports as stale.
+      let sweepFunding: Funding | undefined = event?.funding;
+      if (!sweepFunding && deps.freePlanReader) {
+        const stored = await deps.store.getTrustedFundingSnapshot(deps.accountAlias);
+        if (stored && stored.accountMode === 'free') {
+          try {
+            sweepFunding = refreshFreePlanFunding(stored, await deps.freePlanReader.read(), nowUtc);
+          } catch {
+            sweepFunding = undefined;
+          }
+        }
+      }
       const telemetry = deps.telemetryClients;
       const runTarget = async (resourceId: string, functionName: string) => {
       const trustedControls = await deps.store.getTrustedControlState(
@@ -1968,7 +1989,7 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
         region: deps.region,
         resourceId,
         functionName,
-        funding: event?.funding,
+        funding: sweepFunding,
         priceCatalog: event?.priceCatalog ?? telemetry.priceCatalog,
         priceVersion:
           event?.priceVersion ?? deps.investigatorConfig?.defaultPriceVersion ?? 'lambda-rates-v1.0.0',
@@ -2166,6 +2187,9 @@ function buildRuntimeHandlersFromEnv(): S02WorkerHandlers {
         },
       } : {}),
     },
+    ...(process.env['CREDIT_GUARD_LIVE_FUNDING'] === 'true'
+      ? { freePlanReader: createAwsSdkFreePlanStateReader() }
+      : {}),
     telemetryClients: {
       metricsClient,
       lambdaConfigClient,

@@ -11,7 +11,8 @@
 // bucket, creates or updates the DISARMED stack (mutations off, schedule
 // disabled), creates the untagged $default API stage and the operator email
 // subscription when missing, then runs the read-only bootstrap readiness check.
-// It never arms mutations, enables the schedule, or applies bootstrap config.
+// It never arms mutations or applies bootstrap config. A schedule that was enabled
+// (or --enable-schedule) is re-enabled after the bootstrap reads back ready.
 // Identifiers are written only to ignored cdk.out/s02-private.
 
 import { execFileSync } from 'node:child_process';
@@ -162,11 +163,19 @@ await step('Verify caller identity', () => {
   return 'account matches';
 });
 
+// Production installs keep their investigation schedule across redeploys: the template
+// always ships the rule DISABLED, and the rule is re-enabled afterwards only if it was
+// enabled before (or --enable-schedule) and the trusted bootstrap reads back ready.
+const SCHEDULE_RULE = `credit-guard-scheduled-investigator-${ALIAS}`;
+const scheduleWasEnabled = (() => {
+  const r = aws(['events', 'describe-rule', '--name', SCHEDULE_RULE], { allowFail: true });
+  return !r.__error && r.State === 'ENABLED';
+})();
 const plan = await step('Read current state', () => {
   const bucketState = aws(['s3api', 'head-bucket', '--bucket', bucket], { allowFail: true }).__error ? 'absent' : 'present';
   const target = aws(['lambda', 'get-function-configuration', '--function-name', TARGET], { allowFail: true });
   if (target.__error && !(PILOT && flag('with-workload'))) throw new Error(`Target Lambda ${TARGET} not found in this account/region`);
-  return `target=${target.__error ? 'absent' : target.State} response=${stackStatus(RESPONSE_STACK)} bucket=${bucketState}`;
+  return `target=${target.__error ? 'absent' : target.State} response=${stackStatus(RESPONSE_STACK)} bucket=${bucketState} schedule=${scheduleWasEnabled ? 'enabled' : 'disabled'}`;
 });
 
 if (!apply) {
@@ -260,19 +269,30 @@ await step('Ensure operator email subscription', () => {
   return 'created: confirm the email link';
 });
 
+let bootstrapReady = false;
 if (existsSync(join(PRIV, 'bootstrap.json'))) {
   await step('Bootstrap readiness (read-only)', () => {
     try {
       run('node', ['services/response/dist/bootstrap-cli.js', '--config', join(PRIV, 'bootstrap.json'), '--verify-only'],
         profile ? { AWS_PROFILE: profile, AWS_REGION: REGION } : { AWS_REGION: REGION });
+      bootstrapReady = true;
       return 'ready';
     } catch {
       return 'not ready: run prepare-s02-live-config.mjs then bootstrap:s02';
     }
   });
 }
+let scheduleOn = false;
+if (scheduleWasEnabled || flag('enable-schedule')) {
+  await step('Restore 5-minute investigation schedule', () => {
+    if (!bootstrapReady) return 'left disabled: trusted bootstrap is not ready';
+    aws(['events', 'enable-rule', '--name', SCHEDULE_RULE]);
+    scheduleOn = true;
+    return 'enabled';
+  });
+}
 
 const totalMs = Date.now() - t0;
 writeFileSync(join(PRIV, 'deploy-run.json'), JSON.stringify({ atUtc: new Date().toISOString(), totalMs, timings }, null, 2));
-console.log(`\nDisarmed S02 pilot deployed in ${(totalMs / 1000).toFixed(0)}s. Mutations remain off and the schedule disabled.`);
+console.log(`\nDisarmed S02 pilot deployed in ${(totalMs / 1000).toFixed(0)}s. Mutations remain off; schedule ${scheduleOn ? 'enabled (every 5 minutes)' : 'disabled'}.`);
 console.log('Next: apply trusted bootstrap (docs/planning/s02-live-pilot-runbook.md section 4) and sign in to the live dashboard.');

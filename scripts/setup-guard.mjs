@@ -146,6 +146,18 @@ if (ec2Enabled) {
     console.log(`    ${(i.name || '(no Name tag)').slice(0, 30).padEnd(32)} ${String(i.type).padEnd(12)} ${String(i.state).padEnd(9)} ${i.protectedTag ? 'PROTECTED (never acted on)' : i.managed ? 'ASG/Spot member (alert only)' : optedIn ? 'OPT-IN (may be stopped after approval)' : 'monitor + alert only'}`);
   }
 }
+// Account mode (read-only): Free plans track credit runway; Paid accounts need a monthly budget.
+const plan = aws(['freetier', 'get-account-plan-state'], { allowFail: true });
+const freePlan = !plan.__error && plan.accountPlanType === 'FREE' && plan.accountPlanRemainingCredits?.unit === 'USD'
+  ? { remainingCreditsUsd: String(plan.accountPlanRemainingCredits.amount), expiresAtUtc: new Date(plan.accountPlanExpirationDate).toISOString() }
+  : null;
+const budgetArg = opt('monthly-budget');
+if (budgetArg !== undefined && !(/^\d+(\.\d+)?$/.test(budgetArg) && Number(budgetArg) > 0)) throw new Error('--monthly-budget must be a positive USD amount');
+log(`Account plan: ${freePlan ? `Free (USD ${freePlan.remainingCreditsUsd} credits left)` : budgetArg ? `Paid (monthly budget USD ${budgetArg})` : 'Paid'}`);
+if (!freePlan && !budgetArg) {
+  console.error('This account is not on the Free plan (or the plan could not be read). Re-run with --monthly-budget <USD> so Credit Guard can track budget exposure.');
+  process.exit(2);
+}
 if (!apply) {
   console.log('\nPlan only. Re-run with --apply to deploy the disarmed Guard, learn baselines, invite the operator and write trusted config.');
   process.exit(0);
@@ -180,11 +192,6 @@ for (const t of targets.filter((x) => x.pending)) {
 const outputs = JSON.parse(readFileSync(resolve(PRIV, 'response-outputs.json'), 'utf8'));
 
 // 3. Live facts per target.
-const plan = aws(['freetier', 'get-account-plan-state'], { allowFail: true });
-const freePlan = !plan.__error && plan.accountPlanType === 'FREE' && plan.accountPlanRemainingCredits?.unit === 'USD'
-  ? { remainingCreditsUsd: String(plan.accountPlanRemainingCredits.amount), expiresAtUtc: new Date(plan.accountPlanExpirationDate).toISOString() }
-  : null;
-log(`Account plan: ${freePlan ? `Free (USD ${freePlan.remainingCreditsUsd} credits)` : 'Paid (budget from --monthly-budget)'}`);
 
 function gatherFacts(name) {
   const observedAtUtc = new Date().toISOString();
@@ -312,4 +319,4 @@ if (flag('enable-schedule')) {
 writeFileSync(resolve(PRIV, 'setup-run.json'), JSON.stringify({ atUtc: new Date().toISOString(), totalMs: Date.now() - t0, targets: summary.length }, null, 2));
 console.log(`\nCredit Guard is installed and watching ${summary.length} Lambda function(s) in Ask mode with dry-run ON (${((Date.now() - t0) / 1000).toFixed(0)} s):`);
 for (const s of summary) console.log(`    ${s.name.padEnd(48)} ${s.protection.padEnd(10)} baseline ${s.baselinePerHour} req/h`);
-console.log(`Sign in: ${outputs.OperatorLoginDomainUrl ?? 'see stack outputs'}. Mutations stay disarmed until you run scripts/arm-s02.mjs.`);
+console.log(`\nNext:\n  1. Confirm the SNS subscription email (incident alerts) and open the Cognito invite email.\n  2. Start the console: node scripts/start-live-dashboard.mjs${alias === 's02-pilot' ? '' : ` --alias ${alias}`}${profile ? ` --profile ${profile}` : ''}\n  3. Open http://localhost:4174, sign in, set your password and TOTP MFA.\nMutations stay disarmed until you run scripts/arm-s02.mjs; the schedule is ${flag('enable-schedule') ? 'ON (every 5 minutes)' : 'OFF (re-run with --enable-schedule)'}.`);

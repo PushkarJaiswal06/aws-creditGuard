@@ -275,6 +275,39 @@ export async function runScheduledScopedInvestigation(
     expectedAwsAccountId: params.expectedAwsAccountId,
   });
 
+  // One open proposal per resource: a sustained spike spans several sweeps (each
+  // bucket is a new incident). While an earlier proposal for this resource still
+  // awaits a decision and has not expired, do not raise or email another one.
+  if (assessment.proposal && params.store.listLatestIncidentRevisions) {
+    const nowMs = Date.parse(nowUtc);
+    const open = (
+      await params.store.listLatestIncidentRevisions({
+        accountAlias: params.accountAlias,
+        region: params.region,
+        resourceId: params.resourceId,
+        limit: 10,
+      })
+    ).find(
+      (r) =>
+        r.incidentId !== assessment.incident.incidentId &&
+        r.status === 'awaiting-approval' &&
+        r.proposal !== null &&
+        Date.parse(r.proposal.expiresAtUtc) > nowMs,
+    );
+    if (open) {
+      return {
+        assessment,
+        revision: open,
+        deduped: true,
+        wokeInvestigator: false,
+        investigation: null,
+        executionId: null,
+        executionStarted: false,
+        notificationMessageId: null,
+      };
+    }
+  }
+
   const latest = await params.store.getLatestIncidentRevision(assessment.incident.incidentId);
   const currentSignature = computeIncidentRevisionSignature({
     status: assessment.incident.status,

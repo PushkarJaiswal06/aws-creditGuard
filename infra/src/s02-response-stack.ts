@@ -304,6 +304,15 @@ export class CreditGuardS02ResponseStack extends Stack {
         }),
       );
     }
+    // Live Free-plan credit balance for every sweep (read-only; the API has no resource ARNs).
+    this.investigatorRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'InvestigatorFreePlanStateRead',
+        effect: iam.Effect.ALLOW,
+        actions: ['freetier:GetAccountPlanState'],
+        resources: ['*'],
+      }),
+    );
     this.investigatorRole.addToPolicy(
       new iam.PolicyStatement({
         sid: 'DenyCallbackTokenAccessOnInvestigator',
@@ -924,6 +933,7 @@ export class CreditGuardS02ResponseStack extends Stack {
       300,
       {
         CREDIT_GUARD_BEDROCK_ENABLED: props.bedrockModelId ? 'true' : 'false',
+        CREDIT_GUARD_LIVE_FUNDING: 'true',
         CREDIT_GUARD_TARGET_RESOURCE_ID: `lambda:${targetFunctionName}`,
         CREDIT_GUARD_TARGET_FUNCTION_NAME: targetFunctionName,
         CREDIT_GUARD_SQS_BASE_URL: `https://sqs.${region}.amazonaws.com/${props.expectedAwsAccountId}`,
