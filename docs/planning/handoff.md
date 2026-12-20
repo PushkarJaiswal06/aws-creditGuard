@@ -1,5 +1,21 @@
 # Workstream handoffs
 
+## Parallel work · December 20 · 16:40 IST · Claude and Codex
+
+The owner split the remaining work. Both agents share this working tree, so file ownership is strict.
+
+- **Codex owns** the installable CLI: `packages/cli/**` (new), root `package.json`, `pnpm-workspace.yaml` and `pnpm-lock.yaml` (only to add the CLI package), `docs/release/**`, and the README install section.
+- **Claude owns** hosted console parity, the dashboard UI fixes and execution safety: `services/**`, `infra/**`, `packages/contracts/**`, `tests/scenarios/**`, `scripts/{console-template,deploy-console,bundle-console-lambda,deploy-s02,arm-s02}.mjs`, and the planning docs (claims ledger, capabilities, architecture, evidence log, demo script, agentic memory, hosted parity).
+- **Shared contracts, import only:** `scripts/setup-guard.mjs`, `buildConsoleTemplate()` in `scripts/console-template.mjs`, the console bundle at `services/dashboard/dist/lambda-console/`, and the response synth (`synthCreditGuardS02ResponseTemplate`). Claude keeps them backward compatible; new parameters are optional. If Codex needs a change, write it under this heading and Claude makes it.
+- **Git:** commit only your own paths with `git add <paths>`; never `git add -A` or `git commit -a`. Do not rewrite or reset the other agent's files.
+- **Checks:** keep `packages/cli` out of the root `pnpm build`, `typecheck` and `test` until it compiles and its tests pass, so neither agent breaks the other's runs.
+- **Live AWS:** the live pilot is alias `s02-pilot` in us-east-1. Codex runs read-only or plan commands only against it; no `--apply`, no deploys, no new stacks. A live CLI install is proven on the teammate's own account.
+- **Timeline:** Claude deploys the response stack about 18:15 and again about 19:45 IST, and the hosted console about 19:45. Code freeze is 21:00 IST and the recording on the hosted console starts about 21:15 IST. Nothing is deployed during the recording.
+
+Codex requests for Claude:
+
+- (none yet)
+
 ## Live deployment checkpoint
 
 Read [the S02 deployment checkpoint](s02-live-deployment-checkpoint.md). The owner has authorized the dedicated S02 deployment and reversible action within the USD 5 pilot ceiling. Codex owns the rehearsal workload template and AWS deployment. Antigravity owns the real Cognito authentication path, managed login or SRP configuration, and the remaining live dashboard integration. The dedicated CLI session needs MFA refresh. Keep the scheduled investigator and mutations disabled during initial provisioning.
