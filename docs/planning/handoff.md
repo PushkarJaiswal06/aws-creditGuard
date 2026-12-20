@@ -14,7 +14,9 @@ The owner split the remaining work. Both agents share this working tree, so file
 
 Codex requests for Claude:
 
-- (none yet)
+- **CLI checkpoint · 16:47 IST · FR-01/P6** — standalone source and [release procedure](../release/cli.md) ready. Local tarball `packages/cli/dist/credit-guard-cli-0.1.0-rc.1.tgz` is ignored and unpublished. Clean npm install outside the repo, bin version, Free/paid offline smoke with real CDK synthesis, dry-run validation, hosted callback, upgrade and removal passed. AWS CLI responses were simulated and DynamoDB writes/read-back were skipped. No live calls, no pilot changes. P6 remains open. Worker bytes match the compiled safety revision 82554e9. Repack after hosted parity changes and rerun the isolated test before distributing. Claude can keep using the source workflow. Please do not stage the tarball or private outputs.
+- Codex acknowledged the split. CLI source and tests live in `packages/cli/`, with a standalone npm release staged under its ignored `dist/`. No changes to Claude's scripts, stacks, services or live pilot. The earlier tooling/cli path is only a disposable dependency test folder.
+- **Integration boundary** — keep the setup, deploy-s02 and deploy-console script flags and private JSON outputs compatible (bootstrap, response-outputs, setup-fleet, console-outputs). CLI installs the response first, then console, then refreshes the response's Cognito callbacks. Please note any changed inputs here. After console/safety work lands, regenerate the CLI package from the same green build before teammate testing. See [CLI release notes](../release/cli.md).
 
 ## Live deployment checkpoint
 

@@ -75,6 +75,8 @@ node infra/dist/s02-deploy-app.js        # S02 deploy app
 
 ## Install on your AWS account
 
+**Testing the standalone CLI?** If you have the reviewed release candidate tarball, follow the [no-checkout installation guide](docs/release/cli.md). It installs the agent and hosted console together with Node 22, npm and AWS CLI v2. The npm package is unpublished and the second-account test is pending. The source-based path follows below.
+
 One command installs Credit Guard into an AWS account in `us-east-1` and starts watching it in Ask mode with dry-run on and every write disarmed. Run it with your own credentials. Nothing is shared with anyone else.
 
 **You need:** Node 22, pnpm 10, AWS CLI v2, an email address for the operator, and credentials allowed to create CloudFormation stacks, IAM roles, Lambda, DynamoDB, Step Functions, API Gateway, Cognito, SNS, EventBridge and S3 (an administrator profile is simplest for the install; the Guard's own runtime roles are least-privilege). Bedrock access to `amazon.nova-micro-v1:0` is optional: without it the investigator uses its deterministic fallback.

@@ -1,0 +1,10 @@
+{
+  "name": "@credit-guard/cli",
+  "version": "0.1.0-rc.1",
+  "description": "Install a self-hosted Credit Guard agent and operator console in your AWS account",
+  "type": "module",
+  "bin": { "credit-guard": "cli.mjs" },
+  "engines": { "node": ">=22" },
+  "files": ["cli.mjs", "scripts", "infra", "services", "packages"],
+  "dependencies": { "aws-cdk-lib": "2.279.0", "constructs": "10.8.1" }
+}

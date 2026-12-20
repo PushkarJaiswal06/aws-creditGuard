@@ -1,0 +1,50 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { join, resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+const here = dirname(fileURLToPath(import.meta.url));
+const cli = resolve(process.argv[2], 'cli.mjs');
+const home = mkdtempSync(resolve(here,'../dist/isolated test '));
+writeFileSync(join(home, 'offline-test'), '');
+const call = (args, status = 0, extra = {}) => {
+  const r = spawnSync(process.execPath, [cli,...args.split(' ')], {
+    cwd: home, env: { ...process.env, CG_TEST_HOME:home, ...extra,
+      NODE_OPTIONS:'--require "' + join(here,'mock-aws.cjs').replaceAll('\\','/') + '"' },
+    encoding:'utf8', maxBuffer: 16 * 1024 * 1024,
+  });
+  const result = (r.stdout + r.stderr).split('\n').filter(l=>l.length < 600).join('\n');
+  assert.equal(r.status, status, result.slice(0,2500));
+  return result;
+};
+const apply = ' --apply --confirm 111122223333';
+test('installed CLI works outside a checkout with no build tool or AWS connection', () => {
+  assert.match(call('--help'), /setup/);
+  assert.match(call('setup --alias s02-pilot',1), /reserved/);
+  assert.match(call('status',1,{CG_ROOT:'true'}), /non-root/);
+  assert.match(call('discover --apply',1), /Read-only/);
+  assert.match(call('setup --apply --confirm 000000000000',1), /active AWS account/);
+  assert.match(call('discover',1,{CG_PAID:'true'}), /monthly-budget/);
+  assert.match(call('discover --monthly-budget 20',0,{CG_PAID:'true'}), /Paid/);
+  assert.match(call('setup --email test@example.org'), /Preview only/);
+  assert.match(call('setup --email test@example.org' + apply,1,{CG_PILOT:'1'}), /existing live pilot/);
+  assert.doesNotMatch(readFileSync(join(home,'calls'),'utf8'), /create-|update-|put-|enable-|delete-/);
+  assert.match(call('setup --email test@example.org' + apply), /Dashboard: https:\/\/mock/);
+  const privateDir = join(home,'.credit-guard','111122223333','us-east-1','guard','cdk.out','private-guard');
+  const template = JSON.parse(readFileSync(join(privateDir,'response-template.json')));
+  assert.match(JSON.stringify(template), /mock.lambda-url.us-east-1.on.aws/);
+  const workers = Object.values(template.Resources).filter(r=>r.Type==='AWS::Lambda::Function');
+  assert.equal(workers.length,9);
+  for (const w of workers) assert.equal(w.Properties.Environment.Variables.CREDIT_GUARD_MUTATIONS_ENABLED, 'false');
+  assert.ok(existsSync(join(privateDir,'bootstrap.json')));
+  assert.match(call('status'), /ENABLED/);
+  assert.match(call('dashboard'), /https:\/\/mock/);
+  assert.match(call('setup --email test@example.org' + apply,1), /Existing installation/);
+  assert.match(call('upgrade' + apply), /Dashboard:/);
+  assert.match(call('uninstall' + apply,1,{CG_OTHER:'true'}), /Unexpected bucket/);
+  assert.match(call('uninstall' + apply), /Removed AWS/);
+  assert.match(call('status'), /absent/);
+  assert.match(call('setup --email test@example.org --with-demo-workload --no-schedule --monthly-budget 20' + apply,0,{CG_PAID:'1'}), /schedule: DISABLED/);
+  assert.match(call('uninstall' + apply), /Removed AWS/);
+});
