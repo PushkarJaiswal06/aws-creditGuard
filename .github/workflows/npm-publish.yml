@@ -83,8 +83,11 @@ jobs:
           DIGEST: ${{ needs.check.outputs.digest }}
           CHANNEL: ${{ needs.check.outputs.channel }}
           VERSION: ${{ needs.check.outputs.version }}
+          # npm rejects Sigstore provenance while the source GitHub repo is private (E422).
+          # Flip back to --provenance once PushkarJaiswal06/aws-creditGuard is public.
+          NPM_CONFIG_PROVENANCE: 'false'
         shell: bash
         run: |
           echo "$DIGEST  credit-guard.tgz" | sha256sum --check -
-          npm publish ./credit-guard.tgz --registry=https://registry.npmjs.org/ --access public --tag "$CHANNEL" --ignore-scripts --provenance
+          npm publish ./credit-guard.tgz --registry=https://registry.npmjs.org/ --access public --tag "$CHANNEL" --ignore-scripts
           echo "Submitted @pushkar06/credit-guard@$VERSION to npm ($CHANNEL). Verify registry availability after validation." >> "$GITHUB_STEP_SUMMARY"
