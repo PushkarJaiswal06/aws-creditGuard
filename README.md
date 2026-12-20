@@ -38,7 +38,7 @@ Requires Node 22 and pnpm 10. Everything below uses fixture prices and synthetic
 pnpm install --frozen-lockfile
 pnpm build
 pnpm typecheck
-pnpm test                                  # 39 files, 196 tests
+pnpm test                                  # 40 files, 203 tests
 node --test scripts/s02-preflight.test.mjs # 13 tests
 ```
 
@@ -85,19 +85,20 @@ pnpm install --frozen-lockfile && pnpm build
 
 # 1. Plan (read-only): shows every Lambda and EC2 instance it will watch and the account mode.
 node scripts/setup-guard.mjs --account <12-digit-id> --operator-email <you@example.com> \
-     --with-demo-workload --enable-schedule --profile <your-profile>
+     --with-demo-workload --profile <your-profile>
 
 # 2. Install (about 4-5 minutes): add --apply to the same command.
 node scripts/setup-guard.mjs --account <12-digit-id> --operator-email <you@example.com> \
-     --with-demo-workload --enable-schedule --profile <your-profile> --apply
+     --with-demo-workload --profile <your-profile> --apply
 
 # 3. Open the console on http://localhost:4174 (Cognito sign-in with password + TOTP MFA).
 node scripts/start-live-dashboard.mjs --profile <your-profile>
 ```
 
 - **Account mode** is read from the Free Tier API. Free-plan accounts track credit runway automatically. On a Paid account add `--monthly-budget <USD>`; setup refuses to continue without it.
-- **What it watches:** every x86 Lambda in the region (up to 20) and every EC2 instance. `--with-demo-workload` adds Credit Guard's own demo Lambda + SQS queue so you can trigger a spike safely.
-- **What it may act on:** only resources you opt in. `--opt-in fn1,fn2` and `--opt-in-ec2 i-...` tag them `credit-guard:opt-in=true`. Anything tagged `credit-guard:protected=true`, ASG/Spot members and the Guard's own resources are never acted on.
+- **What it watches (coverage limits):** `us-east-1` only; up to 20 x86 Lambda functions (opted-in ones first; arm64 functions are listed but not priced yet, so they are skipped); up to 20 EC2 instances per sweep. Setup prints exactly what is monitored and what was skipped. It does not claim account-wide coverage beyond these caps. `--with-demo-workload` adds Credit Guard's own demo Lambda + SQS queue so you can trigger a spike safely.
+- **Automatic monitoring vs automatic remediation:** the 5-minute investigation schedule is **on** after install (it only reads; `--no-schedule` leaves it off). Detection, investigation, pricing, incident memory and email alerts run unattended. **No write runs unattended:** pausing a Lambda, stopping an EC2 instance and every Undo need a time-boxed arming window (at most 60 minutes) plus your MFA approval of the exact proposal, and the executor re-checks live state, live tags and Cedar policy right before writing.
+- **What it may act on:** only resources you opt in. `--opt-in fn1,fn2` and `--opt-in-ec2 i-...` tag them `credit-guard:opt-in=true`. Anything tagged `credit-guard:protected=true` (checked again live just before every write, and also denied by IAM), ASG/Spot members and the Guard's own resources are never acted on. Tagging a function or instance `credit-guard:protected=true` at any time, even after a proposal was approved, stops the Guard from writing to it.
 - **After install:** confirm the SNS subscription email (incident alerts), then sign in with the temporary password from the Cognito invite and set up TOTP.
 - **Arming a live action** is a separate, time-boxed step (at most 60 minutes): `node scripts/arm-s02.mjs --account <id> --arm --minutes 30 --ec2 --confirm-ec2 opted-in-only` for EC2 Stop/Start, or `--confirm-arn <exact Lambda ARN>` for a Lambda pause. Each action still needs your MFA approval of the exact proposal in the console. `--disarm` ends it early.
 - **Remove it:** `node scripts/uninstall-guard.mjs --account <id> --include-demo-workload --apply` deletes the stacks and the private bucket. Your own workloads are not changed. Use `--alias <name>` with `arm-s02`, `start-live-dashboard` and `uninstall-guard` if setup printed a non-default alias.

@@ -15,6 +15,35 @@ Proposed implementation stack: TypeScript, AWS CDK, AWS SDK v3 and a browser das
 
 These are design choices pending live validation. The [system design notebook](system-design.ipynb) gives the rehearsal example and evaluation criteria.
 
+### As built and run live (Dec 20)
+
+One CDK stack, `CreditGuardS02ResponseStack-<alias>`, deployed by `scripts/setup-guard.mjs` (or `scripts/deploy-s02.mjs` for the pilot), runs in the operator's own account in `us-east-1`.
+
+```text
+EventBridge 5-min rule ─► Scheduled investigator Lambda (read-only role)
+EventBridge EC2 running/stopped ─┘   │  live Free-plan credits (freetier:GetAccountPlanState)
+                                     │  CloudWatch per target, settled 5-min bucket
+          ┌──────────────────────────┴───────────────────────────┐
+   Lambda fleet (≤20, x86)                                EC2 fleet (≤20 per sweep)
+   deterministic spike detector                           deterministic idle/forgotten detector
+   + Strands agent on Bedrock (Nova Micro, read tools)    (age, CPU, network, live Price List rate)
+   incident + proposal in DynamoDB                        EC2 case in DynamoDB
+   Step Functions Standard: wait for approval             SNS email
+   SNS email                                              │
+          │                                               │
+   Console (Cognito, TOTP MFA) ─► API Gateway JWT route ─► Approval Lambda (no AWS write rights)
+          │                                               │
+   Step Functions callback ─► Executor Lambda            direct invoke ─► Executor Lambda
+   Cedar + fresh state + live tags + arming window        Cedar + DescribeInstances re-check + arming window
+   PutFunctionConcurrency(0) ─► read-back ─► follow-up    StopInstances ─► read-back stopped
+   Undo: explicit, digest-bound ─► exact prior value      Undo: StartInstances ─► read-back running
+```
+
+- **Two response paths, stated plainly.** Lambda incidents use the Strands investigator plus Step Functions Standard (approval wait, settled-metric follow-up, explicit undo, ambiguous-write recovery). EC2 cases use a separate **deterministic** path: evidence and pricing are computed, the case is stored in DynamoDB, and approval invokes the executor directly. EC2 has no Strands step and no Step Functions. Both paths share Cognito MFA approval, Cedar evaluation, the arming window, the protected-tag rules and the hash-chained audit records. The Bible allows deterministic explanations; the model is optional enrichment.
+- **Automatic vs approved.** Detection, investigation, pricing, incident memory and alerts run unattended on the schedule. Every write, including Undo, needs an arming window (at most 60 minutes, auto-expiring, set by `scripts/arm-s02.mjs`) and a per-proposal MFA approval. For Lambda, dry-run in the trusted control state refuses the write even when armed; EC2 Stop/Start is gated by its own separate arming window (disarmed means the approval is recorded but nothing is written).
+- **Protection.** Lambda: the executor role may write only to the exact actionable ARNs. Right before each write it re-reads live tags, and `credit-guard:protected=true` or `credit-guard:opt-in=false` refuses the write (fail closed if the tags cannot be read). IAM also denies concurrency writes to protected-tagged functions and to the Guard's own functions. EC2: IAM allows Stop/Start only on instances tagged `credit-guard:opt-in=true` and denies them on `credit-guard:protected=true`. The executor re-reads the instance and refuses ASG/Spot members, instance-store roots and stop-protected instances.
+- **Coverage limits.** `us-east-1`, up to 20 x86 Lambda functions per install, up to 20 EC2 instances per sweep. CloudWatch is queried per target (not yet batched). Detection latency is about 4–10 minutes, because the sweep waits for a settled 5-minute bucket.
+
 ### Building the event-driven agent
 
 | Integration | Deliverable and acceptance check |

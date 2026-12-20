@@ -119,3 +119,12 @@
 - Current live state: both stacks deployed, mutations disarmed (read back), trusted control dry-run ON, 5-minute schedule ENABLED, EC2 state rule ENABLED, demo t3.micro running (terminate at teardown). Dashboard: `node scripts/start-live-dashboard.mjs --profile credit-guard-deployer`.
 - Teammate path: README "Install on your AWS account" (`setup-guard.mjs`, `start-live-dashboard.mjs`, `arm-s02.mjs --alias`, `uninstall-guard.mjs`). Not yet run on a second account (P6).
 - Known gaps: cloud workers still do not update the execution snapshot (dashboard derives around it); one-open-proposal gate holds until expiry after a decline; Phase 5 informational detectors (NAT, Logs, API Gateway) not built; Paid-plan path not exercised live.
+
+## 8. Finish-line checkpoint (Dec 20, ~16:10 IST)
+
+- Codex reviews (12:48 and 15:32 IST) were addressed by the finish-line plan: fresh Lambda tag gate at execution (claims P7), stated coverage limits (P8), cost against the USD 5 cap (P9), install defaults (schedule on, `--no-schedule` to opt out), two-path architecture section (Lambda = Strands + Step Functions; EC2 = deterministic + DynamoDB case + Cedar re-check), capability register rows refreshed to R23/R24/R25.
+- Live deploy lesson (R25): CloudFormation could not resolve `GetAtt Arn` on the EC2 state rule after worker code changed and rolled back twice; the invoke permission now uses the literal rule ARN (`ec2-response-iam.test.ts`).
+- Teammate kit: `docs/planning/teammate-install-checklist.md` + `scripts/send-demo-burst.mjs` (bounded burst to Credit Guard's own demo queue).
+- Live state: disarmed, dry-run on, 5-minute schedule enabled, no EC2 running. Recording session planned ~19:30 IST; a fresh tagged t3.micro is to be launched ~18:45 IST so its idle proposal lands by ~19:20 IST.
+- Run tests with `TEMP`/`TMP` on `D:\cg-tmp`: parallel CDK synths under the default Windows temp folder hit an EPERM rename flake.
+

@@ -4,7 +4,10 @@
 //
 //   node scripts/setup-guard.mjs --account <12-digit> --operator-email <email> \
 //        [--opt-in fn1,fn2] [--monitor fn1,fn2,...|all] [--target-function <primary>] \
-//        [--alias <name>] [--profile p] [--monthly-budget <USD>] [--enable-schedule] [--apply]
+//        [--alias <name>] [--profile p] [--monthly-budget <USD>] [--no-schedule] [--apply]
+//
+// Coverage limits (stated, not hidden): us-east-1 only; up to 20 x86 Lambda functions
+// (opted-in first; arm64 is not priced yet); EC2 sweeps up to 20 instances per run.
 //
 // Discovery: every x86 Lambda in us-east-1 is monitored (up to 20), except the
 // Guard's own functions. Functions tagged credit-guard:protected=true are kept
@@ -21,7 +24,8 @@
 //   4. fetches live Lambda rates from the AWS Price List API,
 //   5. invites the operator in Cognito (they set their own password and MFA),
 //   6. writes the trusted bootstrap + FLEET registry (keeping existing actors),
-//   7. optionally enables the 5-minute investigation schedule.
+//   7. turns on the 5-minute investigation schedule (detection is read-only; opt out
+//      with --no-schedule). Remediation stays disarmed and needs MFA approval.
 // It never arms mutations (see scripts/arm-s02.mjs) and never changes a workload.
 // Identifiers are written only to git-ignored cdk.out/ folders.
 
@@ -49,7 +53,7 @@ const region = 'us-east-1';
 const apply = flag('apply');
 const MAX_TARGETS = 20;
 if (!/^\d{12}$/.test(account)) {
-  console.error('usage: node scripts/setup-guard.mjs --account <12-digit> --operator-email <email> [--opt-in fn1,fn2] [--monitor all|fn,...] [--target-function primary] [--alias a] [--profile p] [--monthly-budget USD] [--opt-in-ec2 i-a,i-b] [--with-demo-workload] [--no-ec2] [--enable-schedule] [--apply]');
+  console.error('usage: node scripts/setup-guard.mjs --account <12-digit> --operator-email <email> [--opt-in fn1,fn2] [--monitor all|fn,...] [--target-function primary] [--alias a] [--profile p] [--monthly-budget USD] [--opt-in-ec2 i-a,i-b] [--with-demo-workload] [--no-ec2] [--no-schedule] [--apply]');
   process.exit(2);
 }
 const redact = (s) => String(s).replaceAll(account, '<acct>').replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, '<email>');
@@ -128,7 +132,10 @@ const eligible = discovered.filter((d) => {
 // Opted-in targets first so they are never cut by the cap.
 eligible.sort((a, b) => Number(b.optedIn) - Number(a.optedIn));
 const targets = eligible.slice(0, MAX_TARGETS);
-if (eligible.length > MAX_TARGETS) warn(`${eligible.length - MAX_TARGETS} functions beyond the ${MAX_TARGETS}-target limit are not monitored`);
+const skippedArch = discovered.length - eligible.length;
+const skippedCap = Math.max(0, eligible.length - MAX_TARGETS);
+if (skippedCap) warn(`${skippedCap} functions beyond the ${MAX_TARGETS}-target limit are not monitored`);
+const coverageNote = `Lambda coverage: ${targets.length} monitored, ${skippedArch} skipped (arm64, not priced yet), ${skippedCap} over the ${MAX_TARGETS}-function cap`;
 const primaryName = opt('target-function') ?? targets.find((t) => t.optedIn)?.name ?? targets[0]?.name;
 if (!primaryName || !targets.some((t) => t.name === primaryName)) throw new Error('No monitorable Lambda function found: re-run with --with-demo-workload to install the Credit Guard demo Lambda as the first target');
 const alias = opt('alias') ?? (primaryName === 'credit-guard-s02-pilot-rehearsal' ? 's02-pilot' : 'guard');
@@ -139,8 +146,9 @@ log(`Account verified. Discovered ${all.length} Lambda functions; monitoring ${t
 for (const t of targets) {
   console.log(`    ${t.name.padEnd(48)} ${t.protectedTag ? 'PROTECTED (never acted on)' : t.optedIn ? 'OPT-IN (may be capped after approval)' : 'monitor + alert only'}${t.name === primaryName ? '  [primary]' : ''}`);
 }
+log(coverageNote);
 if (ec2Enabled) {
-  log(`Discovered ${ec2Instances.length} EC2 instances (all watched for forgotten/idle cost):`);
+  log(`Discovered ${ec2Instances.length} EC2 instances (each sweep checks up to 20 for forgotten/idle cost):`);
   for (const i of ec2Instances) {
     const optedIn = i.tagged || optInEc2.includes(i.id);
     console.log(`    ${(i.name || '(no Name tag)').slice(0, 30).padEnd(32)} ${String(i.type).padEnd(12)} ${String(i.state).padEnd(9)} ${i.protectedTag ? 'PROTECTED (never acted on)' : i.managed ? 'ASG/Spot member (alert only)' : optedIn ? 'OPT-IN (may be stopped after approval)' : 'monitor + alert only'}`);
@@ -310,10 +318,12 @@ node('services/response/dist/bootstrap-cli.js', ['--config', bootstrapPath, '--d
 node('services/response/dist/bootstrap-cli.js', ['--config', bootstrapPath]);
 node('services/response/dist/bootstrap-cli.js', ['--config', bootstrapPath, '--verify-only']);
 
-// 7. Optional schedule.
-if (flag('enable-schedule')) {
+// 7. Schedule: on by default. Detection only reads; every write still needs arming + MFA approval.
+if (flag('no-schedule')) {
+  log('Scheduled investigation left OFF (--no-schedule); enable later with: aws events enable-rule --name credit-guard-scheduled-investigator-' + alias);
+} else {
   aws(['events', 'enable-rule', '--name', `credit-guard-scheduled-investigator-${alias}`]);
-  log('Scheduled investigation enabled (every 5 minutes)');
+  log('Scheduled investigation ON (every 5 minutes, read-only). Mutations stay disarmed.');
 }
 
 writeFileSync(resolve(PRIV, 'setup-run.json'), JSON.stringify({ atUtc: new Date().toISOString(), totalMs: Date.now() - t0, targets: summary.length }, null, 2));

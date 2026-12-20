@@ -55,3 +55,28 @@ Run window 15:34:59–15:42:58 UTC, exit 0. The script reports observedLive=true
 
 - Lambda quota remains 10. A request for 120 was rejected because the Service Quotas API requires a value above the default 1,000. The minimum valid request, 1,001 concurrent executions, was submitted using account-administration authentication, with status PENDING. Keep dedicated workload bounds and the $5 pilot ceiling independent of the quota. Recheck the applied quota before attempting a positive concurrency cap.
 - Account administration successfully listed the Bedrock catalog in us-east-1. Amazon Nova Micro and Lite have on-demand entries. GetFoundationModelAvailability reported region, agreement and entitlement available, but authorization NOT_AUTHORIZED for both. No inference request was made. The live investigator requires a separate least-privilege runtime identity and verified model access. Use explicit fallback if unavailable.
+
+## Cost and resource inventory · December 20, 10:30 UTC
+
+Spend is read from the Free Tier API because Cost Explorer is not enabled on this Free-plan account (`GetCostAndUsage` returns "User not enabled for cost explorer access").
+
+| Measure | Value |
+| --- | --- |
+| Credits earned | USD 180 (USD 100 at sign-up + four completed USD 20 activities: Bedrock playground, DynamoDB table, EC2 launch, Lambda web app) |
+| Credits remaining | USD 179.995 (`freetier get-account-plan-state`) |
+| Billed since the account opened | about USD 0.0045 |
+| Not yet billed (estimate) | under USD 0.05: about 2.5 t3.micro instance-hours on Dec 20 (USD 0.0104/h) plus Guard Lambda, Step Functions, DynamoDB, CloudWatch and Bedrock calls. Billing lags up to about 24 h |
+| Owner cap | USD 5 total for the pilot: well inside it |
+
+Credit Guard-owned resources in `us-east-1` (no identifiers):
+
+| Resource | State |
+| --- | --- |
+| `CreditGuardS02ResponseStack-s02-pilot` | UPDATE_COMPLETE: 9 worker Lambdas, Step Functions Standard, DynamoDB table, API Gateway JWT route, Cognito pool, SNS topic, two EventBridge rules (5-minute schedule enabled, EC2 state changes) |
+| `CreditGuardS02PilotWorkload` | CREATE_COMPLETE: demo Lambda + SQS queue |
+| Private bundle bucket `credit-guard-s02-pilot-<account>` | Present |
+| EC2 instances | None running. The Dec 20 demo t3.micro was terminated at 10:18 UTC. A fresh tagged demo instance is planned for the recording session |
+| CloudWatch log groups | 11 Credit Guard log groups |
+| Temporary IAM managed policies | `CreditGuardS02PilotProvisioning`, `CreditGuardS02PilotServices`, `CreditGuardScopedPilotDeployment` (each attached once, to the deployer). Remove after teardown |
+
+Teardown after submission: `node scripts/uninstall-guard.mjs --account <id> --include-demo-workload --apply`, then delete the log groups and the three temporary policies.
