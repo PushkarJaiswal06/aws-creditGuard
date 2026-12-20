@@ -1,0 +1,90 @@
+name: Credit Guard CLI
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: credit-guard-cli-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      artifact: credit-guard-${{ github.run_attempt }}
+      channel: ${{ steps.pack.outputs.channel }}
+      version: ${{ steps.pack.outputs.version }}
+      digest: ${{ steps.pack.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - run: npm install --global pnpm@10.27.0
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: node --test scripts/s02-preflight.test.mjs packages/cli/test/ci-release.test.mjs
+      - run: pnpm synth:infra > "$RUNNER_TEMP/infra.txt"
+      - name: Install the npm archive and test with mock AWS
+        id: pack
+        shell: bash
+        run: |
+          stage=$(node packages/cli/build.mjs)
+          node packages/cli/ci-release.mjs "$stage" >> "$GITHUB_OUTPUT"
+          name=$(npm pack "$stage" --pack-destination "$RUNNER_TEMP" --ignore-scripts --silent)
+          file="$RUNNER_TEMP/credit-guard.tgz"
+          mv "$RUNNER_TEMP/$name" "$file"
+          echo "digest=$(sha256sum "$file" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+          trial="$RUNNER_TEMP/trial"
+          npm install --prefix "$trial" --ignore-scripts --no-audit --no-fund "$file"
+          "$trial/node_modules/.bin/credit-guard" --help
+          node packages/cli/test/smoke.mjs "$trial/node_modules/@pushkar06/credit-guard"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: credit-guard-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/credit-guard.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: check
+    if: >-
+      github.repository == 'PushkarJaiswal06/aws-creditGuard' &&
+      github.event_name != 'pull_request' &&
+      (github.ref == 'refs/heads/main' ||
+       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')))
+    runs-on: ubuntu-latest
+    environment: npm
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.check.outputs.artifact }}
+      - name: Publish tested archive through npm trusted publishing
+        env:
+          DIGEST: ${{ needs.check.outputs.digest }}
+          CHANNEL: ${{ needs.check.outputs.channel }}
+          VERSION: ${{ needs.check.outputs.version }}
+        shell: bash
+        run: |
+          echo "$DIGEST  credit-guard.tgz" | sha256sum --check -
+          npm publish ./credit-guard.tgz --registry=https://registry.npmjs.org/ --access public --tag "$CHANNEL" --ignore-scripts --provenance
+          echo "Submitted @pushkar06/credit-guard@$VERSION to npm ($CHANNEL). Verify registry availability after validation." >> "$GITHUB_STEP_SUMMARY"
