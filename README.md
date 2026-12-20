@@ -38,7 +38,7 @@ Requires Node 22 and pnpm 10. Everything below uses fixture prices and synthetic
 pnpm install --frozen-lockfile
 pnpm build
 pnpm typecheck
-pnpm test                                  # 40 files, 203 tests
+pnpm test                                  # 41 files, 210 tests
 node --test scripts/s02-preflight.test.mjs # 13 tests
 ```
 
@@ -101,7 +101,8 @@ node scripts/start-live-dashboard.mjs --profile <your-profile>
 - **What it may act on:** only resources you opt in. `--opt-in fn1,fn2` and `--opt-in-ec2 i-...` tag them `credit-guard:opt-in=true`. Anything tagged `credit-guard:protected=true` (checked again live just before every write, and also denied by IAM), ASG/Spot members and the Guard's own resources are never acted on. Tagging a function or instance `credit-guard:protected=true` at any time, even after a proposal was approved, stops the Guard from writing to it.
 - **After install:** confirm the SNS subscription email (incident alerts), then sign in with the temporary password from the Cognito invite and set up TOTP.
 - **Arming a live action** is a separate, time-boxed step (at most 60 minutes): `node scripts/arm-s02.mjs --account <id> --arm --minutes 30 --ec2 --confirm-ec2 opted-in-only` for EC2 Stop/Start, or `--confirm-arn <exact Lambda ARN>` for a Lambda pause. Each action still needs your MFA approval of the exact proposal in the console. `--disarm` ends it early.
-- **Remove it:** `node scripts/uninstall-guard.mjs --account <id> --include-demo-workload --apply` deletes the stacks and the private bucket. Your own workloads are not changed. Use `--alias <name>` with `arm-s02`, `start-live-dashboard` and `uninstall-guard` if setup printed a non-default alias.
+- **Hosted console (optional):** `node scripts/deploy-console.mjs --account <id> --profile <p> --apply`, then `node scripts/deploy-s02.mjs --account <id> --apply` once (adds the hosted origin to the Cognito callbacks). It runs the same console in one Lambda behind an HTTPS Function URL, so you can open incidents from the alert email on any device. Sign-in is the same Cognito password + TOTP MFA. Its role can only read the response table (never the callback-token vault) and look up your MFA setting; every AWS write is explicitly denied. Approve and Undo still go through the JWT-protected API and the armed executor. The URL is written to the private `cdk.out` folder.
+- **Remove it:** `node scripts/uninstall-guard.mjs --account <id> --include-demo-workload --apply` deletes the stacks and the private bucket (including the hosted console stack, if deployed). Your own workloads are not changed. Use `--alias <name>` with `arm-s02`, `start-live-dashboard` and `uninstall-guard` if setup printed a non-default alias.
 
 ## Deploying the pilot
 

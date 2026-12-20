@@ -53,6 +53,8 @@ export interface CreditGuardS02ResponseStackProps extends StackProps {
   readonly dashboardBaseUrl?: string;
   readonly investigationScheduleEnabled?: boolean;
   readonly enableManagedLogin?: boolean;
+  /** Extra Cognito callback/logout URLs for a hosted operator console (https only). */
+  readonly consoleUrls?: readonly string[];
   /**
    * EC2 forgotten-instance detection plus Stop/Start-with-undo (owner decision Dec 20).
    * Stop/Start are allowed only on instances tagged credit-guard:opt-in=true and are
@@ -812,6 +814,12 @@ export class CreditGuardS02ResponseStack extends Stack {
     let resolvedCognitoUserPoolArn: string | undefined;
 
     if (!resolvedIssuer) {
+      const consoleUrls = (props.consoleUrls ?? []).map((u) => {
+        if (!/^https:\/\/[a-z0-9.-]+\/$/.test(u)) {
+          throw new Error(`consoleUrls entries must be https origins ending in '/': ${u}`);
+        }
+        return u;
+      });
       const operatorPool = new cognito.UserPool(this, 'OperatorIdentityPool', {
         userPoolName: `credit-guard-operators-${accountAlias}`,
         mfa: cognito.Mfa.REQUIRED,
@@ -829,8 +837,8 @@ export class CreditGuardS02ResponseStack extends Stack {
               oAuth: {
                 flows: { authorizationCodeGrant: true, implicitCodeGrant: false },
                 scopes: [cognito.OAuthScope.OPENID, cognito.OAuthScope.EMAIL, cognito.OAuthScope.PROFILE],
-                callbackUrls: ['http://localhost:4174/'],
-                logoutUrls: ['http://localhost:4174/'],
+                callbackUrls: ['http://localhost:4174/', ...consoleUrls],
+                logoutUrls: ['http://localhost:4174/', ...consoleUrls],
               },
             }
           : { disableOAuth: true }),
@@ -1147,6 +1155,8 @@ export function synthCreditGuardS02ResponseTemplate(params: {
   readonly targetFunctionName?: string;
   readonly stackName?: string;
   readonly enableEc2Response?: boolean;
+  readonly enableManagedLogin?: boolean;
+  readonly consoleUrls?: readonly string[];
 }): Record<string, unknown> {
   const app = new App({ analyticsReporting: false });
   const stackName = params.stackName ?? 'CreditGuardS02ResponseStack';
@@ -1156,6 +1166,8 @@ export function synthCreditGuardS02ResponseTemplate(params: {
     region: params.region,
     targetFunctionName: params.targetFunctionName,
     ...(params.enableEc2Response ? { enableEc2Response: true } : {}),
+    ...(params.enableManagedLogin ? { enableManagedLogin: true } : {}),
+    ...(params.consoleUrls ? { consoleUrls: params.consoleUrls } : {}),
   });
   const assembly = app.synth();
   const artifact = assembly.getStackByName(stackName);

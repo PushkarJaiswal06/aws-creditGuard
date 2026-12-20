@@ -86,6 +86,10 @@ export function buildS02DeployApp(overrides?: {
     investigationScheduleEnabled,
     enableManagedLogin: overrides?.enableManagedLogin ??
       (process.env['CREDIT_GUARD_MANAGED_LOGIN_ENABLED'] === 'true'),
+    consoleUrls: (process.env['CREDIT_GUARD_CONSOLE_URLS'] ?? '')
+      .split(',')
+      .map((u) => u.trim())
+      .filter(Boolean),
     enableEc2Response: overrides?.enableEc2Response ??
       (process.env['CREDIT_GUARD_EC2_RESPONSE_ENABLED'] === 'true'),
     ...((overrides?.ec2MinRunningAgeSeconds ?? process.env['CREDIT_GUARD_EC2_MIN_RUNNING_AGE_SECONDS'])

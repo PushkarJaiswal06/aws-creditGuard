@@ -200,6 +200,13 @@ const operatorEmail = opt('operator-email') ?? (() => {
   return email;
 })();
 
+// A hosted operator console (scripts/deploy-console.mjs) adds its https origin to the Cognito
+// callback list; keep it on every redeploy so sign-in there keeps working.
+const consoleOutputsPath = join(PRIV, 'console-outputs.json');
+const CONSOLE_URLS = existsSync(consoleOutputsPath)
+  ? [JSON.parse(readFileSync(consoleOutputsPath, 'utf8')).ConsoleUrl].filter((u) => typeof u === 'string' && /^https:\/\/[a-z0-9.-]+\/$/.test(u)).join(',')
+  : '';
+
 const synthDir = mkdtempSync(join(tmpdir(), 'cg-synth-'));
 await step('Synthesize disarmed response stack', () =>
   run('pnpm', ['dlx', 'aws-cdk@2.1151.0', 'synth', '--app', 'node infra/dist/s02-deploy-app.js', '-o', synthDir, '-q',
@@ -207,6 +214,7 @@ await step('Synthesize disarmed response stack', () =>
     '-c', `targetFunctionName=${TARGET}`, '-c', 'bedrockModelId=amazon.nova-micro-v1:0',
     '-c', `operatorEmail=${operatorEmail}`, '-c', 'dashboardBaseUrl=http://localhost:4174/',
     '-c', 'investigationScheduleEnabled=false'], { CREDIT_GUARD_MANAGED_LOGIN_ENABLED: 'true', CREDIT_GUARD_ACTIONABLE_FUNCTION_NAMES: ACTIONABLE,
+      ...(CONSOLE_URLS ? { CREDIT_GUARD_CONSOLE_URLS: CONSOLE_URLS } : {}),
       CREDIT_GUARD_EC2_RESPONSE_ENABLED: EC2, ...(EC2_MIN_AGE ? { CREDIT_GUARD_EC2_MIN_RUNNING_AGE_SECONDS: EC2_MIN_AGE } : {}) }));
 
 const key = await step('Package content-addressed worker bundle', () => {

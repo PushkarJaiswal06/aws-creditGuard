@@ -174,6 +174,7 @@ export function buildLiveDashboardServerFromEnv(env: NodeJS.ProcessEnv = process
     expectedAwsAccountId,
     simulatorLoopbackOnly: false,
     devDiagnostics: env['CREDIT_GUARD_AUTH_DIAGNOSTICS'] === 'true',
+    ...(env['CREDIT_GUARD_WEB_DIST_DIR'] ? { webDistDir: env['CREDIT_GUARD_WEB_DIST_DIR'] } : {}),
     ...(allowedOrigins.length > 0 ? { allowedOrigins } : {}),
     ...(cognitoDomain ? { cognitoDomain } : {}),
     ...(cognitoRedirectUri ? { cognitoRedirectUri } : {}),

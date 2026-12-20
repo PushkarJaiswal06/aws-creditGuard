@@ -127,4 +127,4 @@
 - Teammate kit: `docs/planning/teammate-install-checklist.md` + `scripts/send-demo-burst.mjs` (bounded burst to Credit Guard's own demo queue).
 - Live state: disarmed, dry-run on, 5-minute schedule enabled, no EC2 running. Recording session planned ~19:30 IST; a fresh tagged t3.micro is to be launched ~18:45 IST so its idle proposal lands by ~19:20 IST.
 - Run tests with `TEMP`/`TMP` on `D:\cg-tmp`: parallel CDK synths under the default Windows temp folder hit an EPERM rename flake.
-
+- Hosted console (P10, R26): `scripts/deploy-console.mjs` deploys `CreditGuardConsole-<alias>` (read-only Lambda + Function URL running the same dashboard server via `services/dashboard/src/lambda-host.ts`); `deploy-s02.mjs` reads `console-outputs.json` and keeps the hosted origin in the Cognito callbacks on every redeploy. Deploy the console with the admin profile (the scoped deployer policy does not cover it). Operator MFA sign-in on the hosted URL still to be recorded.

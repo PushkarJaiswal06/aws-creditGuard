@@ -74,6 +74,7 @@ Credit Guard-owned resources in `us-east-1` (no identifiers):
 | --- | --- |
 | `CreditGuardS02ResponseStack-s02-pilot` | UPDATE_COMPLETE: 9 worker Lambdas, Step Functions Standard, DynamoDB table, API Gateway JWT route, Cognito pool, SNS topic, two EventBridge rules (5-minute schedule enabled, EC2 state changes) |
 | `CreditGuardS02PilotWorkload` | CREATE_COMPLETE: demo Lambda + SQS queue |
+| `CreditGuardConsole-s02-pilot` | CREATE_COMPLETE (10:43 UTC): hosted read-only console Lambda + Function URL + log group |
 | Private bundle bucket `credit-guard-s02-pilot-<account>` | Present |
 | EC2 instances | None running. The Dec 20 demo t3.micro was terminated at 10:18 UTC. A fresh tagged demo instance is planned for the recording session |
 | CloudWatch log groups | 11 Credit Guard log groups |

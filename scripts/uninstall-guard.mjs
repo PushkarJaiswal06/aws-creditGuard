@@ -46,7 +46,7 @@ function aws(cmd, { allowFail = false } = {}) {
 const id = aws(['sts', 'get-caller-identity']);
 if (id.Account !== account) throw new Error('Caller account does not match --account');
 
-const stacks = [`CreditGuardS02ResponseStack-${alias}`, ...(flag('include-demo-workload') ? ['CreditGuardS02PilotWorkload'] : [])];
+const stacks = [`CreditGuardConsole-${alias}`, `CreditGuardS02ResponseStack-${alias}`, ...(flag('include-demo-workload') ? ['CreditGuardS02PilotWorkload'] : [])];
 const present = stacks.filter((s) => !aws(['cloudformation', 'describe-stacks', '--stack-name', s], { allowFail: true }).__error);
 const bucket = `credit-guard-${alias}-${account}`;
 const bucketPresent = !aws(['s3api', 'head-bucket', '--bucket', bucket], { allowFail: true }).__error;
