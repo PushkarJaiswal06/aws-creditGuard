@@ -93,6 +93,21 @@ export function formatMultiplier(raw: string | number | null | undefined): strin
   return `${n.toFixed(2)}×`;
 }
 
+/** Compact token counts: 950, 12.4k, 1.2M. */
+export function formatTokens(n: number | null | undefined): string {
+  if (n === null || n === undefined || !Number.isFinite(n)) return '—';
+  if (n < 1000) return String(Math.round(n));
+  if (n < 1_000_000) return `${(n / 1000).toFixed(n < 10_000 ? 1 : 0)}k`;
+  return `${(n / 1_000_000).toFixed(1)}M`;
+}
+
+/** Bedrock $/hr with sub-cent precision kept visible. */
+export function formatBedrockRate(usd: number | null | undefined): string {
+  if (usd === null || usd === undefined) return 'unpriced';
+  const s = formatUsdAmount(usd);
+  return s === null ? '—' : `$${s}/hr`;
+}
+
 /**
  * Keeps sub-cent amounts visible instead of rounding them to "$0.00": prefers the exact value,
  * shows 4 decimals below one cent and "<0.0001" for anything smaller but non-zero.

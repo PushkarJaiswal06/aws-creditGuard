@@ -72,6 +72,8 @@ export interface DashboardServerOptions {
       readonly ec2SweepCap: number;
     };
   }>;
+  /** Alert-only Bedrock token-spend view and recent alerts (read-only). */
+  readonly bedrockProvider?: () => Promise<{ readonly view: unknown; readonly alerts: readonly unknown[] }>;
   /** FR-02: records a conservative-only workload guardrail edit (planned/protected window, mark protected). */
   readonly intentGuardrailHandler?: (params: {
     readonly claims: VerifiedSessionClaims;
@@ -568,6 +570,24 @@ export function createDashboardHttpServer(options: DashboardServerOptions): {
           sendJson(res, cors.headers, 200, await options.ec2Provider());
         } catch {
           sendJson(res, cors.headers, 200, { views: [], cases: [], reason: 'ec2-read-failed' });
+        }
+        return;
+      }
+
+      if (method === 'GET' && urlPath === '/api/bedrock') {
+        const auth = await authenticateRequest(req);
+        if (!auth.ok) {
+          sendAuthError(res, cors.headers, auth);
+          return;
+        }
+        if (!options.bedrockProvider) {
+          sendJson(res, cors.headers, 200, { view: null, alerts: [], reason: 'bedrock-unavailable' });
+          return;
+        }
+        try {
+          sendJson(res, cors.headers, 200, await options.bedrockProvider());
+        } catch {
+          sendJson(res, cors.headers, 200, { view: null, alerts: [], reason: 'bedrock-read-failed' });
         }
         return;
       }

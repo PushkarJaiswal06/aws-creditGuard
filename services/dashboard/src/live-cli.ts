@@ -10,6 +10,7 @@ import {
   createAwsSdkDynamoDbResponseStore,
   extractCognitoUserPoolIdFromIssuer,
   isEc2Store,
+  isBedrockStore,
 } from '@credit-guard/response';
 import { createInitialDashboardState } from './dashboard-model.js';
 import { createDurableDashboardStateProvider } from './durable-state-provider.js';
@@ -102,6 +103,16 @@ export function buildLiveDashboardServerFromEnv(env: NodeJS.ProcessEnv = process
         });
         guardCostCache = { atMs: nowMs, report };
         return report;
+      }
+    : undefined;
+
+  const bedrockProvider = isBedrockStore(store)
+    ? async () => {
+        const [view, alerts] = await Promise.all([
+          store.getBedrockSpendView(accountAlias, region),
+          store.listBedrockAlerts(accountAlias, region),
+        ]);
+        return { view, alerts };
       }
     : undefined;
 
@@ -224,6 +235,7 @@ export function buildLiveDashboardServerFromEnv(env: NodeJS.ProcessEnv = process
   return createDashboardHttpServer({
     ...(guardCostProvider ? { guardCostProvider } : {}),
     ...(ec2Provider ? { ec2Provider } : {}),
+    ...(bedrockProvider ? { bedrockProvider } : {}),
     settingsPersistence,
     intentGuardrailHandler: ({ claims, change, authorizationHeader }) =>
       operatorWritesDirect

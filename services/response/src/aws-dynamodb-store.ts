@@ -15,6 +15,7 @@ import {
 } from '@credit-guard/contracts';
 import { AwsAccountIdSchema, createSdkScopeExecutor, type StsCallerIdentityClientFactory } from '@credit-guard/collectors';
 import { Ec2CaseRecordSchema, Ec2InventoryViewSchema, type Ec2CaseRecord, type Ec2InventoryView } from './ec2-case-schema.js';
+import { BedrockSpendAlertSchema, BedrockSpendViewSchema, type BedrockSpendAlert, type BedrockSpendView } from './bedrock-spend.js';
 import { buildTargetKey, ConditionalCheckFailedError, GENESIS_AUDIT_DIGEST, TargetWriteHoldError, type DynamoDbResponseStore, type ExecutionHandoffRecord } from './dynamodb-store.js';
 
 type Key = { pk: string; sk: string };
@@ -29,6 +30,7 @@ const fleetKey = (accountAlias: string, region: string) => key(`FLEET#${accountA
 const actorKey = (id: string) => key('ACTOR#' + id);
 const settingsKey = (accountAlias: string, actorId: string) => key(`SETTINGS#${accountAlias}::${actorId}`);
 const ec2Pk = (accountAlias: string, region: string) => `EC2#${accountAlias}::${region}`;
+const bedrockPk = (accountAlias: string, region: string) => `BEDROCK#${accountAlias}::${region}`;
 const policyKey = (id: string) => key('POLICY#' + id);
 const operationKey = (id: string) => key('OP#' + id);
 const approvalKey = (id: string) => key('PROPOSAL#' + id, 'APPROVAL');
@@ -153,6 +155,27 @@ export class AwsDynamoDbResponseStore implements DynamoDbResponseStore {
   }
   getOperatorSettings(accountAlias: string, actorId: string) {
     return this.read(settingsKey(accountAlias, actorId), OperatorSettingsSchema);
+  }
+  async putBedrockSpendView(view: BedrockSpendView) {
+    const parsed = BedrockSpendViewSchema.parse(view);
+    await this.overwrite(key(bedrockPk(parsed.accountAlias, parsed.region), 'VIEW'), parsed);
+  }
+  getBedrockSpendView(accountAlias: string, region: string) {
+    return this.read(key(bedrockPk(accountAlias, region), 'VIEW'), BedrockSpendViewSchema);
+  }
+  async putBedrockAlertIfAbsent(alert: BedrockSpendAlert) {
+    const parsed = BedrockSpendAlertSchema.parse(alert);
+    try {
+      await this.tx([this.put(key(bedrockPk(parsed.accountAlias, parsed.region), 'ALERT#' + parsed.alertId), parsed, null)]);
+      return true;
+    } catch (error) {
+      if (error instanceof ConditionalCheckFailedError) return false;
+      throw error;
+    }
+  }
+  async listBedrockAlerts(accountAlias: string, region: string) {
+    const rows = await this.query(bedrockPk(accountAlias, region), BedrockSpendAlertSchema, 'ALERT#');
+    return rows.sort((a, b) => b.raisedAtUtc.localeCompare(a.raisedAtUtc)).slice(0, 20);
   }
   async putEc2InventoryView(view: Ec2InventoryView) {
     const parsed = Ec2InventoryViewSchema.parse(view);

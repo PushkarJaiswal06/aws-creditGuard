@@ -100,6 +100,7 @@ import {
 } from './mfa-assurance.js';
 import { prepareInvestigatorProposalForWorkflow } from './workflow.js';
 import { writeConservativeIntentChange } from './intent-guardrails.js';
+import { createAwsBedrockMetricsReader, isBedrockStore, runBedrockSweep, type BedrockMetricsReader } from './bedrock-spend.js';
 
 /**
  * A console write forwarded by the authenticated approval endpoint to the scoped operator-write
@@ -960,6 +961,8 @@ export function isEc2Store(store: DynamoDbResponseStore): store is Ec2ResponseSt
 export interface S02WorkerDependencies {
   readonly store: DynamoDbResponseStore;
   readonly ec2?: S02Ec2Dependencies;
+  /** Alert-only Bedrock token-spend sweep (read-only CloudWatch metrics). */
+  readonly bedrock?: { readonly reader: BedrockMetricsReader };
   /** Invokes the scoped operator-write worker (approval endpoint only). */
   readonly operatorWrite?: { invoke(payload: OperatorWritePayload): Promise<OperatorWriteResult> };
   readonly lambdaClient: LambdaConcurrencyControlClient;
@@ -1087,6 +1090,9 @@ export interface S02WorkerHandlers {
     readonly instanceId?: string;
     readonly detectedVia?: 'eventbridge' | 'sweep';
   }): Promise<{ readonly ec2: readonly Ec2SweepOutcome[]; readonly skipped?: string }>;
+
+  /** Alert-only Bedrock token-spend sweep. Never writes to a customer resource. */
+  bedrockSweepHandler(): Promise<{ readonly bedrockAlerts: number; readonly bedrockModels: number; readonly skipped?: string }>;
 
   /**
    * Scoped writer for console guardrail edits (conservative INTENT# changes) and display
@@ -1261,6 +1267,46 @@ export function createS02WorkerHandlers(deps: S02WorkerDependencies): S02WorkerH
           : {}),
       });
       return { ec2: outcomes };
+    },
+
+    async bedrockSweepHandler() {
+      if (!deps.bedrock || !isBedrockStore(deps.store)) {
+        return { bedrockAlerts: 0, bedrockModels: 0, skipped: 'bedrock-not-configured' };
+      }
+      const nowUtc = parseWithBoundary('nowUtc', UtcTimestampSchema, deps.serviceClock());
+      const notification = deps.investigatorConfig?.notification;
+      const result = await runBedrockSweep({
+        reader: deps.bedrock.reader,
+        store: deps.store,
+        accountAlias: deps.accountAlias,
+        region: deps.region,
+        nowUtc,
+        ...(notification
+          ? {
+              notify: async (alert) => {
+                const base = notification.dashboardBaseUrl ?? 'http://localhost:4174/';
+                await notification.snsClient.publish({
+                  topicArn: notification.topicArn,
+                  subject: 'Credit Guard: Bedrock token spend spike',
+                  message: JSON.stringify({
+                    kind: 'bedrock-token-spend',
+                    alertId: alert.alertId,
+                    region: alert.region,
+                    model: alert.label,
+                    currentUsdPerHour: alert.currentUsdPerHour,
+                    baselineUsdPerHour: alert.baselineUsdPerHour,
+                    multiplier: alert.multiplier,
+                    summary: alert.explanation,
+                    action: 'alert-only',
+                    authenticatedActionUrl: `${base}${base.includes('?') ? '&' : '?'}panel=bedrock`,
+                    deliverySemantics: 'standard-sns-at-least-once',
+                  }),
+                });
+              },
+            }
+          : {}),
+      });
+      return { bedrockAlerts: result.alerts.length, bedrockModels: result.view.models.length };
     },
 
     async operatorWriteHandler(event) {
@@ -2286,9 +2332,11 @@ function buildRuntimeHandlersFromEnv(): S02WorkerHandlers {
       }
     : undefined;
 
+  const bedrockEnabled = process.env['CREDIT_GUARD_BEDROCK_SWEEP'] !== 'false';
   return createS02WorkerHandlers({
     store,
     ...(ec2Deps ? { ec2: ec2Deps } : {}),
+    ...(bedrockEnabled ? { bedrock: { reader: createAwsBedrockMetricsReader({ region }) } } : {}),
     ...(operatorWrite ? { operatorWrite } : {}),
     lambdaClient,
     callbackClient,
@@ -2474,8 +2522,25 @@ export async function routeScheduledInvestigatorEvent(
       };
     }
   }
+  // Bedrock spend is alert-only and isolated: its failure never blocks the Lambda or EC2 paths.
+  let bedrock: Awaited<ReturnType<S02WorkerHandlers['bedrockSweepHandler']>> | null = null;
+  if (runEc2) {
+    try {
+      bedrock = await handlers.bedrockSweepHandler();
+    } catch (error) {
+      bedrock = {
+        bedrockAlerts: 0,
+        bedrockModels: 0,
+        skipped: `bedrock-sweep-error: ${error instanceof Error ? error.message.slice(0, 200) : 'unknown'}`,
+      };
+    }
+  }
   if (lambdaError) throw lambdaError;
-  return { ...lambdaResult!, ...(ec2 ? { ec2: ec2.ec2, ...(ec2.skipped ? { ec2Skipped: ec2.skipped } : {}) } : {}) };
+  return {
+    ...lambdaResult!,
+    ...(ec2 ? { ec2: ec2.ec2, ...(ec2.skipped ? { ec2Skipped: ec2.skipped } : {}) } : {}),
+    ...(bedrock ? { bedrockAlerts: bedrock.bedrockAlerts, bedrockModels: bedrock.bedrockModels, ...(bedrock.skipped ? { bedrockSkipped: bedrock.skipped } : {}) } : {}),
+  };
 }
 
 export async function scheduledInvestigatorHandler(

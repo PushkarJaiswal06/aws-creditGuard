@@ -155,7 +155,7 @@ export function Ec2Panel(props: { readonly bearerToken: string; readonly onOpenS
             Watching <strong>{coverage.lambdaTargets}</strong> Lambda function{coverage.lambdaTargets === 1 ? '' : 's'} (up to{' '}
             {coverage.lambdaCap}, x86 priced) and <strong>{coverage.ec2Instances}</strong> EC2 instance
             {coverage.ec2Instances === 1 ? '' : 's'} (each sweep checks up to {coverage.ec2SweepCap}) in {coverage.region}.
-            Other services are not monitored yet.{' '}
+            Bedrock token spend is watched below (alert-only); other services are not monitored yet.{' '}
           </>
         ) : (
           'Coverage is loading. '

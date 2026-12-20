@@ -739,6 +739,26 @@ export class CreditGuardS02ResponseStack extends Stack {
         }),
       );
     }
+    // Alert-only Bedrock token spend: SEARCH over AWS/Bedrock metrics (needs ListMetrics)
+    // and its own BEDROCK# memory. No permission touches any Bedrock or workload resource.
+    this.investigatorRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'InvestigatorBedrockSpendMetrics',
+        effect: iam.Effect.ALLOW,
+        actions: ['cloudwatch:ListMetrics'],
+        resources: ['*'],
+        conditions: { StringEquals: { 'aws:RequestedRegion': region } },
+      }),
+    );
+    this.investigatorRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'InvestigatorBedrockSpendMemory',
+        effect: iam.Effect.ALLOW,
+        actions: ['dynamodb:GetItem', 'dynamodb:Query', 'dynamodb:PutItem'],
+        resources: [this.responseTable.tableArn],
+        conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['BEDROCK#*'] } },
+      }),
+    );
     this.executorRole.addToPolicy(
       new iam.PolicyStatement({
         sid: 'DenyMutatingGuardOwnFunctions',
