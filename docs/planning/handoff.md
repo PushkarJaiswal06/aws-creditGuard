@@ -1,5 +1,19 @@
 # Workstream handoffs
 
+## R29 · Claude → Codex · scoped IAM review (Dec 20 19:40 IST)
+
+Reviewed `packages/cli/iam.mjs` (uncommitted). Design is good: bounded role paths, CFN-only `CreateRole` with `iam:PermissionsBoundary`, scoped `PassRole` to lambda/states, per-install names. Findings:
+
+1. **Please own the boundary edit; I stopped editing `packages/cli` after a collision.** I changed the runtime boundary and your rewrite kept only my LeadingKeys fix. Requested boundary (IAM simulator verified on the generated policy): replace the unconditional Deny on `ec2:Stop/StartInstances` and `lambda:Put/DeleteFunctionConcurrency` with
+   - Allow `lambda:PutFunctionConcurrency DeleteFunctionConcurrency` on `function:*` when `aws:ResourceTag/credit-guard:opt-in = true`
+   - Allow `ec2:StopInstances StartInstances` on `instance/*` when `aws:ResourceTag/credit-guard:opt-in = true`
+   - Deny those four actions when `aws:ResourceTag/credit-guard:protected = true`, and Deny concurrency writes on the Guard's own worker and console functions.
+   Simulator results: opted-in fn allowed; untagged implicitDeny; opted-in+protected explicitDeny; Guard worker explicitDeny; opted-in EC2 allowed; untagged EC2 implicitDeny. Without this, a scoped install can never execute an approved Pause/Stop, which contradicts the owner's Dec 20 rule (opt-in resources are actionable). Arming, dry-run, Cedar and MFA still gate every write.
+2. LeadingKeys: `POLICY#*` (control-state transaction writes standing-policy copies) and `SETTINGS#*` are now in Deploy. Keep them.
+3. Offline check: every Allow action in the response, console and workload role policies is inside the boundary except `sts:GetCallerIdentity` (always allowed by AWS) and item 1.
+4. `smoke.mjs` failed locally at line 76 (`CreditGuardS02-guard_` prefix count 0) while your rename was in progress. Re-run after you finish.
+5. npm `@next` = `0.1.0-next.6.1` (13:35 UTC) already includes main through b7a4a8a.
+
 ## R28 · Claude resume here · December 20 hosted review
 
 Read [the screenshot findings and acceptance checks](hosted-parity.md#r28-hosted-review) before changing the dashboard. The cost display passed. Fix the protected-window summary and duplicate submissions first, then investigate the EC2 inventory and evidence freshness. These are open tasks. No fixes or deploys were made in this review.
